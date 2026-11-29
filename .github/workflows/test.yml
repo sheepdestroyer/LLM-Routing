@@ -17,32 +17,68 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Classify Changed Paths
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=true
+          if [ "$EVENT" = "pull_request" ] && git rev-parse -q --verify HEAD^1 >/dev/null 2>&1; then
+            mapfile -t files < <(git diff --name-only HEAD^1 HEAD)
+            if [ "${#files[@]}" -gt 0 ]; then
+              code=false
+              for f in "${files[@]}"; do
+                case "$f" in
+                  *.md|docs/*|.gitignore) ;;
+                  *) code=true; break ;;
+                esac
+              done
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "CI plan: code=$code"
 
       - name: Set up Python
+        if: steps.classify.outputs.code == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
 
+      - name: Set up uv
+        if: steps.classify.outputs.code == 'true'
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version: '0.12.19'
+          enable-cache: true
+
       - name: Install dependencies
+        if: steps.classify.outputs.code == 'true'
         run: |
-          pip install httpx==0.28.1 pytest pytest-asyncio pytest-xdist anyio pyyaml fastapi "pydantic>=2.0,<3.0" uvicorn python-multipart asyncpg langfuse redis aiofiles==25.1.0 jinja2 orjson playwright ruff mypy pytest-cov coverage
-          playwright install --with-deps chromium
+          uv venv .venv --python "$pythonLocation/bin/python"
+          uv pip install --python .venv/bin/python httpx==0.28.1 pytest pytest-asyncio pytest-xdist anyio pyyaml fastapi "pydantic>=2.0,<3.0" uvicorn python-multipart asyncpg langfuse redis aiofiles==25.1.0 jinja2 orjson playwright ruff mypy pytest-cov coverage
+          .venv/bin/playwright install --with-deps chromium
 
       - name: Run Ruff Lint & Format Check
+        if: steps.classify.outputs.code == 'true'
         run: |
-          ruff check .
-          ruff format --check .
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
 
       - name: Run Mypy Type Check
-        run: |
-          mypy
+        if: steps.classify.outputs.code == 'true'
+        run: .venv/bin/mypy
 
       - name: Run Unit Tests with 100% Coverage Gate
+        if: steps.classify.outputs.code == 'true'
         run: |
-          CONFIG_PATH=router/config.yaml PYTHONPATH=".:scripts" pytest --cov=router --cov=host_agy_daemon --cov=litellm_secrets --cov=langfuse_read_auth --cov-branch --cov-report=term-missing --cov-fail-under=100
+          CONFIG_PATH=router/config.yaml PYTHONPATH=".:scripts" COVERAGE_CORE=sysmon .venv/bin/pytest -n auto --dist loadfile --cov=router --cov=host_agy_daemon --cov=litellm_secrets --cov=langfuse_read_auth --cov-branch --cov-report=term-missing --cov-fail-under=100
 
       - name: Run Breaker Verification
-        run: PYTHONPATH=. python3 scripts/verification/verify_breaker.py
+        if: steps.classify.outputs.code == 'true'
+        run: PYTHONPATH=. .venv/bin/python scripts/verification/verify_breaker.py
 
       - name: Run Integration Verification
-        run: PYTHONPATH=. python3 tests/test_a2_verify.py
+        if: steps.classify.outputs.code == 'true'
+        run: PYTHONPATH=. .venv/bin/python tests/test_a2_verify.py
