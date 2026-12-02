@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "llm-routing"
 version = "0.1.79"
 description = "FastAPI LLM Triage Gateway & Multi-Model Proxy"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
@@ -35,6 +35,8 @@ dev = [
 
 [tool.ruff]
 line-length = 120
+# Keep py313: litellm/entrypoint.py runs inside upstream LiteLLM's Python 3.13 container
+# (py314+/py315 would rewrite `except (A, B):` to PEP 758 `except A, B:`, a 3.13 SyntaxError).
 target-version = "py313"
 exclude = [
     ".git",
@@ -76,7 +78,7 @@ ignore = [
 "litellm/entrypoint.py" = ["E402"]
 
 [tool.mypy]
-python_version = "3.13"
+python_version = "3.15"
 files = ["router", "scripts/host_agy_daemon.py", "scripts/litellm_secrets.py", "scripts/langfuse_read_auth.py"]
 ignore_missing_imports = true
 follow_imports = "silent"
