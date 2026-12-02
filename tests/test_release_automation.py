@@ -95,7 +95,8 @@ def test_docker_publish_supports_workflow_call():
     checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
     assert checkout["with"]["ref"] == "${{ inputs.tag || github.ref }}"
     pkg = next(s for s in steps if s.get("name", "").startswith("Package deployment bundle"))
-    assert "github.event_name == 'workflow_call'" in pkg["if"]
+    assert "inputs.tag != ''" in pkg["if"]
+    assert "github.event_name == 'workflow_call'" not in pkg["if"]
     assert pkg["env"]["REF_NAME"] == "${{ steps.rel.outputs.tag }}"
 
 
