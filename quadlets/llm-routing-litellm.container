@@ -12,6 +12,12 @@ Pod=llm-routing.pod
 # play-kube injected <pod-name> -> 127.0.0.1 into /etc/hosts; replicate for apps
 # (langfuse 3.222+) that resolve the pod hostname for self/intra-pod calls.
 AddHost=POD_NAME_PLACEHOLDER:127.0.0.1
+# Upstream litellm >= 1.112.0 switched to USER 65532:65532 (nonroot), which maps to an
+# unprivileged subuid under rootless Podman and cannot read 0600/0700 host-owned bind
+# mounts (/config/.env, /config/gemini_auth). Container UID/GID 0 maps to unprivileged
+# host user `boy` inside the pod's shared rootless user namespace (SELinux container_t).
+User=0
+Group=0
 # Image entrypoint is docker/prod_entrypoint.sh (litellm CLI); pod.yaml used
 # command: python3 /app/entrypoint.py which replaced it. Quadlet Exec= only sets
 # args, so override Entrypoint= with the venv python (matches play-kube behavior).
