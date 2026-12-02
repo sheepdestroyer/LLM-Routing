@@ -42,6 +42,8 @@ def test_quadlet_container_healthcmds_and_aligned_versions():
     )
     assert "HealthTimeout=10s" in litellm
     assert "Image=LITELLM_IMAGE_PLACEHOLDER" in litellm
+    assert "User=0" in litellm
+    assert "Group=0" in litellm
     assert "Label=wud.tag.include=^v[0-9]+[.][0-9]+[.][0-9]+$" in litellm
     assert "Label=wud.tag.exclude=.*(dev|nightly|rc|beta).*" in litellm
 
