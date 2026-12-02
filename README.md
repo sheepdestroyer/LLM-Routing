@@ -25,7 +25,7 @@ graph TD
     Client["goose-cli Client"] -->|Port 5000| Router["FastAPI Triage Router"]
 
     subgraph FastAPIRouter ["FastAPI Router Pod Context"]
-        Router -->|1. Complexity Triage| LlamaServer["Local Llama Classifier\n(Port 8086 - local-qwen-routing)"]
+        Router -->|1. Complexity Triage| LlamaServer["Local Classifier\n(Port 8086 - local-classifier)"]
         Router -->|"2. agy Proxy (Gemini/Claude)"| AgyProxy["agy Proxy Module\n(agy_proxy.py)"]
 
         AgyProxy -->|Tier 1| AgyGemini["agy --print\n(Gemini 3.5 Flash)"]
@@ -49,7 +49,7 @@ graph TD
         LiteLLM -->|Tier 2 - Paid Ollama| OllamaTier["ollama_chat Provider\n(deepseek-v4-pro)"]
         OpenRouter -.->|API Call| OpenRouterAPI["api.openrouter.ai"]
         OllamaTier -.->|API Call| OllamaAPI["api.ollama.com"]
-        LiteLLM -.->|"Local GPU Safety Net"| QwenLocal["Local Qwen\n(local-qwen)\n(Strata x570 :8087)"]
+        LiteLLM -.->|"Local LAN Safety Net"| QwenLocal["Local LLM Pool\n(x570-llm :8087 / gx10-llm :8080)"]
     end
 
     subgraph Observability ["Observability Backend (Langfuse v3)"]
@@ -117,7 +117,7 @@ sequenceDiagram
     Router->>Router: Check model name → decide route
 
     alt Model = llm-routing-auto-free / auto-agy / auto-ollama / auto-agy-ollama
-        Router->>Llama: POST /v1/chat/completions (Complexity triage via local-qwen-routing)
+        Router->>Llama: POST /v1/chat/completions (Complexity triage via local-classifier)
         Llama-->>Router: JSON Response (5-tier: simple / medium / complex / reasoning / advanced)
     else Model = direct tier (agent-*-core / llm-routing-agy / llm-routing-ollama)
         Note over Router: Skip classifier, use model as tier
@@ -274,13 +274,17 @@ Exposes the entry endpoint (`http://localhost:5000/v1`) and evaluates prompt com
 | `llm-routing-auto-agy-ollama` | ✅ | agy → Ollama (gated: reasoning/advanced/complex) | LiteLLM with classified tier | 512K |
 | `llm-routing-agy` | ❌ | agy (Gemini/Claude) — unconditional | LiteLLM agent-advanced-core | 1M |
 | `llm-routing-ollama` | ✅ | Ollama (gated: reasoning & advanced → ollama-deepseek-v4-pro, complex & below → ollama-deepseek-v4-flash) | LiteLLM openrouter-auto | 512K |
-| `local-qwen` (aliases: `local-qwen-hass`, `gpt-4o-mini`, `gpt-4o`) | ❌ | Local GPU Strata (`Qwen3.8-Flash-Next` UD-Q4_K_XL on `strata-x570 :8087`) | Direct local Strata server | 262K (262,144 tok) |
-| `strata-qwen-vl` | ❌ | Strata on the GX10 (`Qwen3.8-Flash-Next`, vision) | LiteLLM `locallama-qwen-vl` only (never cloud) | 262K |
-| `local-qwen-vl` (alias: `locallama-qwen-vl`) | ❌ | Local GPU Strata (`Qwen3.8-Flash-Next` on `strata-x570 :8087`, thinking on with vl sampling `temperature 1.0`, `top_p 0.95`, `seed 3407` sent by LiteLLM as request defaults; a client's own value wins) | None (direct local multimodal vision) | 64K (65,536 tok) |
-| `local-qwen-routing` | ❌ | Local CPU llama.cpp (`Qwen3.5-4B`) | Direct local classifier | 8K (8,192 tok) |
+| `local-llm` | ❌ | Pooled LAN LLM (`x570-llm` sticky 1-slot primary + `gx10-llm` concurrent overflow) | LAN-only (`x570-llm` ↔ `gx10-llm`) | 262K (262,144 tok) |
+| `local-llm-vl` | ❌ | Pooled LAN Vision/OCR (`gx10-llm` primary, 500 s timeout) | LiteLLM `x570-llm-vl` only (never cloud) | 262K |
+| `local-llm-hass` | ❌ | Pooled LAN Home Assistant Assist (`gx10-llm-hass` primary, thinking off) | LAN-only (`x570-llm-hass`) | 262K |
+| `x570-llm` / `x570-llm-vl` / `x570-llm-hass` | ❌ | Direct x570 Strata (`:8087`, no cross-host fallback) | None (direct single-host) | 262K |
+| `gx10-llm` / `gx10-llm-vl` / `gx10-llm-hass` | ❌ | Direct GX10 Basalt (`192.168.0.31:8080`, no cross-host fallback) | None (direct single-host) | 262K |
+| `local-classifier` | ❌ | Local CPU llama.cpp classifier (`:8086`) | Direct local classifier | 8K (8,192 tok) |
+| `local-embed` | ❌ | Local CPU embeddings (`:8083`) | Direct local embeddings | 8K |
+| `local-stt` | ❌ | Local CUDA speech-to-text (`:8084`) | Direct local STT | 32K |
 | `openrouter-gpt-5.6-luna` (aliases: `openrouter-gpt-5.6-luna-max`, `gpt-5.6-luna`) | ❌ | OpenRouter (`openai/gpt-5.6-luna`, max reasoning) | Direct OpenRouter | 1.05M |
 | `ollama/GPT-5.6 Luna (max)` (aliases: `ollama-gpt-5.6-luna-max`, `ollama/gpt-5.6-luna`, `ollama-gpt-5.6-luna`) | ❌ | Ollama (`gpt-5.6-luna`, max reasoning) | Direct Ollama | 1.05M |
-| `agent-advanced-core` | ❌ | — | LiteLLM `local-qwen` → `llm-routing-ollama` → `openrouter-auto` | 262K |
+| `agent-advanced-core` | ❌ | — | LiteLLM `x570-llm` → `gx10-llm` → `ollama-deepseek-v4-pro` → `openrouter-auto` | 262K |
 | `agent-reasoning-core` | ❌ | — | LiteLLM fallback chain | 262K |
 | `agent-complex-core` | ❌ | — | LiteLLM fallback chain | 262K |
 | `agent-medium-core` | ❌ | — | LiteLLM fallback chain | 262K |
@@ -299,13 +303,13 @@ Orchestrates routing fallback chains, Redis caching, and telemetry callbacks:
 - **Local Embedding Model (`local-nomic-embed`)**: A zero-cost embedding model (`nomic-embed-text-v1.5-Q4_K_M`, ~137MB GGUF) running on llama-server. Configured in `litellm/config.yaml` with `api_base` set via `LLAMA_CLASSIFIER_URL` env var (resolved at deploy time from `.env`). Used by `vector_store_settings` for semantic cache similarity search, replacing paid OpenRouter embeddings.
 - **`vector_store_settings`**: PostgreSQL-backed vector store for semantic caching, configured in `litellm/config.yaml`:
   - `store_type: "postgres"` — pgvector extension on the local PostgreSQL instance
-  - `embedding_model: "local-nomic-embed"` — uses the local nomic-embed model (no API costs)
+  - `embedding_model: "local-embed"` — uses the local embedding model (no API costs)
   - `collection_name: "litellm_semantic_cache"` — stores embeddings for similarity-based cache lookups
 - **Shared agy daemon isolation**: only the `llm-routing-prod` deployment namespace manages `agy-daemon.service`. Dev deployments probe the existing daemon without rewriting its unit or restarting it. Start/restore that shared host dependency separately when required.
-- **Gemini delegation fallbacks**: `agy-gemini` → `strata-qwen` → `locallama-qwen` (canonical local Qwen model). This chain is local-only after Gemini: no Opus, free-tier groups, Ollama, or OpenRouter fallback. `agy-opus` falls back through `agy-gemini` → `strata-qwen` → `locallama-qwen`, with no return edge from Gemini to Opus. SSE variants and other model chains remain unchanged.
-- **Vision route (`strata-qwen-vl`)**: Strata on the GX10 first (`request_timeout` 500 s, leaving the thinking-on local fallback time inside a 600 s client budget; one retry on a connection error or 5xx, none on a timeout; 60 s deployment cooldown), then only `locallama-qwen-vl`, which has no fallback of its own. Since v0.1.98 `locallama-qwen-vl` and `local-qwen-vl` have the same retry policy, so a timeout is never retried on any hop: a request that times out everywhere makes 2 attempts (`tests/test_vision_retry_policy.py`). Case-document page images never leave the LAN. `tests/test_agy_fallback_policy.py` asserts the fallback closure, that every deployment in it is local, and that no default, generic `*`, context-window or content-policy fallback exists.
+- **Gemini delegation fallbacks**: `agy-gemini` → `local-llm` (`x570-llm` → `gx10-llm`). This chain is local-only after Gemini: no Opus, free-tier groups, Ollama, or OpenRouter fallback. `agy-opus` falls back through `agy-gemini` → `local-llm`, with no return edge from Gemini to Opus. SSE variants and other model chains remain unchanged.
+- **Vision route (`local-llm-vl`)**: GX10 Basalt first (`request_timeout` 500 s, leaving the thinking-on `x570-llm-vl` fallback time inside a 600 s client budget; one retry on a connection error or 5xx, none on a timeout; 60 s deployment cooldown), then only `x570-llm-vl`, which has no fallback of its own. `local-llm-vl`, `x570-llm-vl`, and `gx10-llm-vl` all share the zero-timeout-retry policy (`tests/test_vision_retry_policy.py`). Case-document page images never leave the LAN. `tests/test_agy_fallback_policy.py` asserts the fallback closure, that every deployment in it is local, and that no default, generic `*`, context-window or content-policy fallback exists.
 - **Cascading Fallback Chains** (configured in `litellm_settings.fallbacks`):
-  Each tier escalates through increasingly capable free models, then the local llama.cpp safety net (`local-qwen`), then the paid/remote Ollama tier, and finally falls back to `openrouter-auto` (LiteLLM's internal fallback to OpenRouter `/auto`).
+  Each tier escalates through increasingly capable free models, then the local LAN safety net (`x570-llm` → `gx10-llm`), then the paid/remote Ollama tier, and finally falls back to `openrouter-auto` (LiteLLM's internal fallback to OpenRouter `/auto`).
 
   ```mermaid
   graph TD
@@ -323,7 +327,7 @@ Orchestrates routing fallback chains, Redis caching, and telemetry callbacks:
           SM --> SC[agent-complex-core]:::complex
           SC --> SR[agent-reasoning-core]:::reasoning
           SR --> SA[agent-advanced-core]:::advanced
-          SA --> SL[local-qwen]:::local
+          SA --> SL[x570-llm]:::local
           SL --> SO1[llm-routing-ollama]:::premium
           SO1 --> SAU[openrouter-auto]:::auto
       end
@@ -332,7 +336,7 @@ Orchestrates routing fallback chains, Redis caching, and telemetry callbacks:
           M[agent-medium-core]:::medium --> MC[agent-complex-core]:::complex
           MC --> MR[agent-reasoning-core]:::reasoning
           MR --> MA[agent-advanced-core]:::advanced
-          MA --> ML[local-qwen]:::local
+          MA --> ML[x570-llm]:::local
           ML --> MO1[llm-routing-ollama]:::premium
           MO1 --> MAU[openrouter-auto]:::auto
       end
@@ -340,30 +344,30 @@ Orchestrates routing fallback chains, Redis caching, and telemetry callbacks:
       subgraph Complex["agent-complex-core Fallback Tree"]
           C[agent-complex-core]:::complex --> CR[agent-reasoning-core]:::reasoning
           CR --> CA[agent-advanced-core]:::advanced
-          CA --> CL[local-qwen]:::local
+          CA --> CL[x570-llm]:::local
           CL --> CO1[llm-routing-ollama]:::premium
           CO1 --> CAU[openrouter-auto]:::auto
       end
 
       subgraph Reasoning["agent-reasoning-core Fallback Tree"]
           R[agent-reasoning-core]:::reasoning --> RA[agent-advanced-core]:::advanced
-          RA --> RL[local-qwen]:::local
+          RA --> RL[x570-llm]:::local
           RL --> RO1[llm-routing-ollama]:::premium
           RO1 --> RAU[openrouter-auto]:::auto
       end
 
       subgraph Advanced["agent-advanced-core Fallback Tree"]
-          A[agent-advanced-core]:::advanced --> AL[local-qwen]:::local
+          A[agent-advanced-core]:::advanced --> AL[x570-llm]:::local
           AL --> AO1[llm-routing-ollama]:::premium
           AO1 --> AAU[openrouter-auto]:::auto
       end
   ```
 
-  - **`agent-simple-core`**: medium-core → complex-core → reasoning-core → advanced-core → `local-qwen` → `llm-routing-ollama` → `openrouter-auto`
-  - **`agent-medium-core`**: complex-core → reasoning-core → advanced-core → `local-qwen` → `llm-routing-ollama` → `openrouter-auto`
-  - **`agent-complex-core`**: reasoning-core → advanced-core → `local-qwen` → `llm-routing-ollama` → `openrouter-auto`
-  - **`agent-reasoning-core`**: advanced-core → `local-qwen` → `llm-routing-ollama` → `openrouter-auto`
-  - **`agent-advanced-core`**: `local-qwen` → `llm-routing-ollama` → `openrouter-auto`
+  - **`agent-simple-core`**: medium-core → complex-core → reasoning-core → advanced-core → `x570-llm` → `gx10-llm` → `ollama-deepseek-v4-pro` → `openrouter-auto`
+  - **`agent-medium-core`**: complex-core → reasoning-core → advanced-core → `x570-llm` → `gx10-llm` → `ollama-deepseek-v4-pro` → `openrouter-auto`
+  - **`agent-complex-core`**: reasoning-core → advanced-core → `x570-llm` → `gx10-llm` → `ollama-deepseek-v4-pro` → `openrouter-auto`
+  - **`agent-reasoning-core`**: advanced-core → `x570-llm` → `gx10-llm` → `ollama-deepseek-v4-pro` → `openrouter-auto`
+  - **`agent-advanced-core`**: `x570-llm` → `gx10-llm` → `ollama-deepseek-v4-pro` → `openrouter-auto`
   - **`llm-routing-ollama`** (classifier-gated proxy): `reasoning & advanced` → `ollama-deepseek-v4-pro`, `complex & below` → `ollama-deepseek-v4-flash`. Note: Ollama cooldowns are managed by the triage router internally (5-minute window on failure); during cooldown the router returns 429 immediately so LiteLLM skips to `openrouter-auto`.
   All tiers ultimately land on OpenRouter auto/free model pools or the local Speculative MoE when enabled.
 *Note: Premium routing is controlled by the model name, not by the tier. `llm-routing-agy` and `llm-routing-auto-agy` trigger the agy proxy (Google/Claude via Cloud Code Assist) — but auto models only trigger agy if the classifier returns `agent-advanced-core`. `llm-routing-ollama` and `llm-routing-auto-ollama` route through Ollama.com (deepseek-v4-pro via LiteLLM's ollama_chat provider) — same gating for auto models. `llm-routing-auto-agy-ollama` chains both: agy first, then Ollama if agy is exhausted, both gated on advanced classification. The `agent-advanced-core` tier itself is a plain LiteLLM tier with no premium trigger. See §2 for the full routing table.*
@@ -655,9 +659,10 @@ For convenient access, the unified stack binds all dashboard controls, status ch
 | **System Control Dashboard** | [http://localhost:5000/dashboard](http://localhost:5000/dashboard) | `5000` | Real-time health-checks, triage stats, cache hits, and navigation shortcuts. |
 | **Langfuse Monitoring UI** | [http://localhost:3001](http://localhost:3001) | `3001` | Nested spans, detailed trace logs, latency tracking, and cost analysis. |
 | **LiteLLM Admin Console** | [http://localhost:4000/ui](http://localhost:4000/ui) | `4000` | Gateway fallback configurations, models inventory, and active proxy stats. |
-| **Llama-Router GPU UI** | [http://localhost:8083](http://localhost:8083) | `8083` | On-demand llama.cpp GPU UI + live CPU `locallama-nomic-embed` embeddings endpoint. |
-| **Strata x570 API** | [http://localhost:8087/health](http://localhost:8087/health) | `8087` | Primary local GPU Strata endpoint (`Qwen3.8-Flash-Next` UD-Q4_K_XL, `local-qwen*` aliases). |
-| **Llama-Classifier API** | [http://localhost:8086/health](http://localhost:8086/health) | `8086` | Dedicated local CPU classifier endpoint (`local-qwen-routing`). |
+| **Llama-Router GPU UI** | [http://localhost:8083](http://localhost:8083) | `8083` | On-demand llama.cpp GPU UI + live CPU `local-embed` embeddings endpoint. |
+| **x570 LLM API (`strata-x570`)** | [http://localhost:8087/health](http://localhost:8087/health) | `8087` | Primary x570 GPU Strata endpoint (`https://x570-llm.vendeuvre.lan`, served model `x570-llm`). |
+| **GX10 LLM API (`basalt`)** | [http://192.168.0.31:8080/health](http://192.168.0.31:8080/health) | `8080` | GX10 Basalt endpoint (`https://gx10-llm.vendeuvre.lan`, served model `gx10-llm`). |
+| **Llama-Classifier API** | [http://localhost:8086/health](http://localhost:8086/health) | `8086` | Dedicated local CPU classifier endpoint (`local-classifier`). |
 | **Minio S3 Console** | [http://localhost:9001](http://localhost:9001) | `9001` | S3-compatible object storage browser (Langfuse v3 event upload target). |
 | **ClickHouse HTTP** | [http://localhost:8123](http://localhost:8123) | `8123` | ClickHouse HTTP interface (Langfuse v3 trace/observation storage). |
 | **Host agy Daemon** | [http://127.0.0.1:5005/run](http://127.0.0.1:5005/run) | `5005` | Host-side PTY execution bridge for `agy` CLI proxy routes. Runs as a systemd user service (`agy-daemon.service`) with security hardening. |
@@ -923,15 +928,14 @@ LLM-Routing provides full compatibility with Home Assistant's `openai_conversati
 * **Base URL**: `https://llm-routing.vendeuvre.lan/v1` (or direct `https://litellm.vendeuvre.lan/v1`) (Production) or `https://llm-routing.dev.vendeuvre.lan/v1` (Dev)
 * **API Key**: Any valid LiteLLM key or master key
 * **Supported Models for Home Assistant**:
-  * `local-qwen-hass` (Recommended: dedicated local Qwen model with thinking disabled for fast Assist action responses)
-  * `local-qwen` (Local Qwen model with preserve_thinking enabled)
-  * `gpt-4o-mini` (Model alias routed to local-qwen-hass with thinking disabled for fast Home Assistant Assist actions & AI configuration flows)
-  * `gpt-4o` (Model alias routed to local-qwen-hass with thinking disabled for high-capability task options)
+  * `local-llm-hass` (Recommended: pooled LAN Assist model with thinking disabled — GX10 primary + x570 failover)
+  * `local-llm` (Pooled LAN chat model — sticky x570 primary + GX10 overflow)
+  * `local-stt` (Local CUDA speech-to-text)
   * `llm-routing-auto-free` (Automatic complexity classification across free tiers)
 
 ### Responses API & Tools Compatibility
 * **Endpoints**: Exposed on both `POST /v1/responses` and `POST /responses`.
-* **Home Location Lookup**: `client.responses.create` calls issued during HA configuration using `gpt-4o-mini` succeed without `Invalid model name` errors.
+* **Home Location Lookup**: `client.responses.create` calls issued during HA configuration using `local-llm-hass` succeed without `Invalid model name` errors.
 * **Assist Tools / Function Calling**: Fully supported. Home Assistant tool definitions (`HassTurnOn`, `HassTurnOff`, custom intent schemas) are correctly formatted and returned as `function_call` output items.
 * **Code Interpreter**: Supported; request/response events pass through to compatible backends without schema rejection.
 * **Web Search**: Passed through gracefully to backends supporting web search; local models return informative responses if search capability is not enabled on the underlying model.
@@ -974,7 +978,7 @@ Tests cover:
 | LiteLLM direct | 1 completion directly to LiteLLM |
 | Canonical URLs | 7 GET + 1 POST through public HTTPS (graceful DNS skip) |
 
-Requires `PUBLIC_BASE_URL` in `.env` for canonical URL tests (defaults to `https://llm-routing.vendeuvre.lan`). The router derives clean service URLs from its host: `https://litellm.<host>/ui/`, `https://langfuse.<host>/`, and `https://llama.<host>/health`. Dev `.env.dev` overlays the base `.env` during `--dev` verification (defaulting to `PUBLIC_BASE_URL="https://llm-routing.dev.vendeuvre.lan"`). The dev local-model safety net uses host-networked local listeners: `LLAMA_CLASSIFIER_URL=http://127.0.0.1:8086/v1`, `LLAMA_SERVER_URL=http://127.0.0.1:8083`, and `LOCAL_STRATA_URL=http://127.0.0.1:8087`; it must not depend on TLS-terminated dev or production hostnames.
+Requires `PUBLIC_BASE_URL` in `.env` for canonical URL tests (defaults to `https://llm-routing.vendeuvre.lan`). The router derives clean service URLs from its host: `https://litellm.<host>/ui/`, `https://langfuse.<host>/`, and `https://llama.<host>/health`. Dev `.env.dev` overlays the base `.env` during `--dev` verification (defaulting to `PUBLIC_BASE_URL="https://llm-routing.dev.vendeuvre.lan"`). The dev local-model safety net uses host-networked local listeners: `LLAMA_CLASSIFIER_URL=http://127.0.0.1:8086/v1`, `LLAMA_SERVER_URL=http://127.0.0.1:8083`, `X570_LLM_URL=http://127.0.0.1:8087`, and `GX10_LLM_URL=http://192.168.0.31:8080`; it must not depend on TLS-terminated dev or production hostnames.
 
 ## Environment-isolated Quadlet deployment
 

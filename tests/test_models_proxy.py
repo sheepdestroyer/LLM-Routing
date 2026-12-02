@@ -171,44 +171,27 @@ def test_litellm_config_local_model_context_limits():
 
     models_by_name = {m["model_name"]: m for m in config.get("model_list", []) if "model_name" in m}
 
-    assert "locallama-qwen" in models_by_name
-    assert models_by_name["locallama-qwen"]["model_info"]["max_tokens"] == 262144
-    assert models_by_name["locallama-qwen"]["model_info"]["max_input_tokens"] == 262144
+    for name in (
+        "local-llm",
+        "local-llm-hass",
+        "local-llm-vl",
+        "x570-llm",
+        "x570-llm-hass",
+        "x570-llm-vl",
+        "gx10-llm",
+        "gx10-llm-hass",
+        "gx10-llm-vl",
+    ):
+        assert name in models_by_name
+        assert models_by_name[name]["model_info"]["max_tokens"] == 262144
+        assert models_by_name[name]["model_info"]["max_input_tokens"] == 262144
+        assert models_by_name[name]["model_info"]["supports_vision"] is True
 
-    assert "locallama-qwen-hass" in models_by_name
-    assert models_by_name["locallama-qwen-hass"]["model_info"]["max_tokens"] == 262144
-    assert models_by_name["locallama-qwen-hass"]["model_info"]["max_input_tokens"] == 262144
+    assert "local-classifier" in models_by_name
+    assert models_by_name["local-classifier"]["model_info"]["max_tokens"] == 8192
 
-    assert "gpt-4o-mini" in models_by_name
-    assert models_by_name["gpt-4o-mini"]["model_info"]["max_tokens"] == 262144
+    assert "local-embed" in models_by_name
+    assert models_by_name["local-embed"]["model_info"]["mode"] == "embedding"
 
-    assert "gpt-4o" in models_by_name
-    assert models_by_name["gpt-4o"]["model_info"]["max_tokens"] == 262144
-
-    assert "locallama-qwen-routing" in models_by_name
-    assert models_by_name["locallama-qwen-routing"]["model_info"]["max_tokens"] == 8192
-
-    assert "locallama-qwen-vl" in models_by_name
-    assert models_by_name["locallama-qwen-vl"]["model_info"]["max_tokens"] == 65536
-    assert models_by_name["locallama-qwen-vl"]["model_info"]["supports_vision"] is True
-
-    assert "local-qwen" in models_by_name
-    assert models_by_name["local-qwen"]["model_info"]["max_tokens"] == 262144
-    assert models_by_name["local-qwen"]["model_info"]["max_input_tokens"] == 262144
-
-    assert "local-qwen-hass" in models_by_name
-    assert models_by_name["local-qwen-hass"]["model_info"]["max_tokens"] == 262144
-    assert models_by_name["local-qwen-hass"]["model_info"]["max_input_tokens"] == 262144
-
-    assert "local-qwen-routing" in models_by_name
-    assert models_by_name["local-qwen-routing"]["model_info"]["max_tokens"] == 8192
-
-    assert "locallama-nomic-embed" in models_by_name
-    assert models_by_name["locallama-nomic-embed"]["model_info"]["mode"] == "embedding"
-
-    assert "local-nomic-embed" in models_by_name
-    assert models_by_name["local-nomic-embed"]["model_info"]["mode"] == "embedding"
-
-    assert "local-qwen-vl" in models_by_name
-    assert models_by_name["local-qwen-vl"]["model_info"]["max_tokens"] == 65536
-    assert models_by_name["local-qwen-vl"]["model_info"]["supports_vision"] is True
+    for legacy in ("gpt-4o", "gpt-4o-mini", "strata-qwen", "locallama-qwen", "local-qwen", "whisper-1"):
+        assert legacy not in models_by_name

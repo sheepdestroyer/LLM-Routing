@@ -1,6 +1,6 @@
 import os
 import pytest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 from router.main import app
 
@@ -365,3 +365,51 @@ def test_sanitize_proxy_path_multi_unquote():
     # %252561 -> %2561 -> %61 -> a (exhausts the 3 iterations of decoding)
     res = _sanitize_proxy_path("%252561", "/v1/test")
     assert res == "/a"
+
+
+def test_virtual_key_alias_resolution_for_chat_and_responses(client):
+    """Virtual-key model aliases (e.g. florent's legacy strata-qwen -> local-llm) resolve transparently."""
+    from types import SimpleNamespace
+    from router.main import _resolve_key_alias
+
+    # Unit checks for edge branches
+    req_none = SimpleNamespace(state=SimpleNamespace())
+    assert _resolve_key_alias(req_none, "strata-qwen") == "strata-qwen"
+    assert _resolve_key_alias(req_none, 123) == 123
+    req_blank = SimpleNamespace(state=SimpleNamespace(auth_aliases={"strata-qwen": "   "}))
+    assert _resolve_key_alias(req_blank, "strata-qwen") == "strata-qwen"
+    req_valid = SimpleNamespace(state=SimpleNamespace(auth_aliases={"strata-qwen": " local-llm "}))
+    assert _resolve_key_alias(req_valid, "strata-qwen") == "local-llm"
+    assert _resolve_key_alias(req_valid, "other-model") == "other-model"
+
+    # End-to-end /v1/chat/completions through sticky router via key-level alias
+    mock_ok = MagicMock(status_code=200)
+    mock_ok.json.return_value = {
+        "choices": [{"message": {"content": "hello"}}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+    }
+    mock_http_client = AsyncMock()
+    mock_http_client.post.return_value = mock_ok
+    vkey_info = {
+        "user_id": "florent",
+        "key_alias": "florent",
+        "metadata": {},
+        "aliases": {"strata-qwen": "local-llm"},
+    }
+    with (
+        patch("router.main.get_http_client", return_value=mock_http_client),
+        patch("router.main._validate_litellm_virtual_key", AsyncMock(return_value=vkey_info)),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=None),
+        patch("router.main.save_persisted_stats", new=AsyncMock()),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch("router.main.record_tool_usage"),
+    ):
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-florent-key"},
+            json={"model": "strata-qwen", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["x-llm-backend"] == "x570"
+        assert mock_http_client.post.call_args.kwargs["json"]["model"] == "x570-llm"

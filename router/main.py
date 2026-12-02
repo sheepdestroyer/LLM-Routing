@@ -771,8 +771,8 @@ def _resolve_llama_endpoints() -> tuple[str, str]:
 
 
 LLAMA_SERVER_URL, LLAMA_CLASSIFIER_URL = _resolve_llama_endpoints()
-STRATA_SERVER_URL = os.getenv("STRATA_SERVER_URL", "http://127.0.0.1:8087").rstrip("/")
-LOCAL_STRATA_URL = (os.getenv("LOCAL_STRATA_URL") or LLAMA_SERVER_URL).rstrip("/")
+GX10_LLM_URL = (os.getenv("GX10_LLM_URL") or os.getenv("STRATA_SERVER_URL") or "http://192.168.0.31:8080").rstrip("/")
+X570_LLM_URL = (os.getenv("X570_LLM_URL") or os.getenv("LOCAL_STRATA_URL") or "http://127.0.0.1:8087").rstrip("/")
 router_api_base = LLAMA_CLASSIFIER_URL
 
 router_api_key = router_model_conf.get("api_key")
@@ -788,7 +788,7 @@ if router_api_key.startswith("os.environ/"):  # pragma: no cover
             router_api_key = "local-token"
         else:  # pragma: no cover
             raise RuntimeError(f"Configuration error: Environment variable '{env_var}' is missing or empty.")
-router_model_name = router_model_conf.get("model", "locallama-qwen-routing")
+router_model_name = router_model_conf.get("model", "local-classifier")
 
 system_prompt = config.get("classification_rules", {}).get("system_prompt", "")
 backends = {b["name"]: b for b in config.get("backends", [])}
@@ -1492,45 +1492,36 @@ async def _register_ollama_models_in_db(master_key: str):
 
 LANGFUSE_MANAGED_MODELS = [
     (
-        "locallama-qwen-model-def",
-        "locallama-qwen",
-        "(?i)^(openai/)?(locallama-qwen|local-qwen)$",
+        "local-llm-model-def",
+        "local-llm",
+        "(?i)^(openai/)?(local-llm|x570-llm|gx10-llm)(-(vl|hass))?$",
         "TOKENS",
         0.0,
         0.0,
         0.0,
     ),
     (
-        "locallama-qwen-hass-model-def",
-        "locallama-qwen-hass",
-        "(?i)^(openai/)?(locallama-qwen-hass|local-qwen-hass)$",
+        "local-classifier-model-def",
+        "local-classifier",
+        "(?i)^(openai/)?local-classifier$",
         "TOKENS",
         0.0,
         0.0,
         0.0,
     ),
     (
-        "locallama-qwen-routing-model-def",
-        "locallama-qwen-routing",
-        "(?i)^(openai/)?(locallama-qwen-routing|local-qwen-routing)$",
+        "local-embed-model-def",
+        "local-embed",
+        "(?i)^(openai/)?local-embed$",
         "TOKENS",
         0.0,
         0.0,
         0.0,
     ),
     (
-        "locallama-qwen-vl-model-def",
-        "locallama-qwen-vl",
-        r"(?i)^(openai/)?(locallama-qwen-vl|local-qwen-vl)$",
-        "TOKENS",
-        0.0,
-        0.0,
-        0.0,
-    ),
-    (
-        "strata-qwen-model-def",
-        "strata-qwen",
-        "(?i)^(openai/)?(strata-qwen|strata-qwen-hass|locallama-strata|gb10-strata|qwen3.8-flash-next)$",
+        "local-stt-model-def",
+        "local-stt",
+        "(?i)^(openai/)?local-stt$",
         "TOKENS",
         0.0,
         0.0,
@@ -1692,8 +1683,8 @@ async def _periodic_model_sync():
                     llama_server_url=LLAMA_SERVER_URL,
                     whisper_server_url=whisper_url,
                     classifier_url=classifier_url,
-                    strata_server_url=STRATA_SERVER_URL,
-                    local_strata_url=LOCAL_STRATA_URL,
+                    gx10_llm_url=GX10_LLM_URL,
+                    x570_llm_url=X570_LLM_URL,
                     client=get_http_client(),
                 )
                 await sync_engine.sync_all_models()
@@ -1751,8 +1742,8 @@ async def lifespan(app: FastAPI):
                 llama_server_url=LLAMA_SERVER_URL,
                 whisper_server_url=whisper_url,
                 classifier_url=classifier_url,
-                strata_server_url=STRATA_SERVER_URL,
-                local_strata_url=LOCAL_STRATA_URL,
+                gx10_llm_url=GX10_LLM_URL,
+                x570_llm_url=X570_LLM_URL,
                 client=get_http_client(),
             )
             sync_stats = await sync_engine.sync_all_models()
@@ -2846,24 +2837,18 @@ async def health():
 # up to 1,048,576 (stealth/crouton-alpha's catalog window) while the roster sync wrote catalog
 # limits, 240,896 (the bootstrap) since #738 stopped that.
 ROUTER_CONTEXT_LIMITS: dict[str, int] = {
-    "locallama-qwen": 262144,
-    "local-qwen": 262144,
-    "locallama-qwen-hass": 262144,
-    "local-qwen-hass": 262144,
-    "locallama-qwen-routing": 8192,
-    "local-qwen-routing": 8192,
-    "locallama-qwen-vl": 65536,
-    "local-qwen-vl": 65536,
-    "strata-qwen": 262144,
-    "locallama-strata": 262144,
-    "gb10-strata": 262144,
-    "strata-qwen-hass": 262144,
-    "locallama-whisper": 32768,
-    "whisper-1": 32768,
-    "locallama-nomic-embed": 8192,
-    "local-nomic-embed": 8192,
-    "gpt-4o-mini": 262144,
-    "gpt-4o": 262144,
+    "local-llm": 262144,
+    "local-llm-vl": 262144,
+    "local-llm-hass": 262144,
+    "x570-llm": 262144,
+    "x570-llm-vl": 262144,
+    "x570-llm-hass": 262144,
+    "gx10-llm": 262144,
+    "gx10-llm-vl": 262144,
+    "gx10-llm-hass": 262144,
+    "local-classifier": 8192,
+    "local-embed": 8192,
+    "local-stt": 32768,
     # agent-simple-core held 32K models when this was set; the smallest now is 65,536 (liquid/lfm-2.5).
     "agent-simple-core": 32768,
     "agent-medium-core": 262144,
@@ -2944,11 +2929,9 @@ async def proxy_models():
 
                     # Dynamic context discovery for routing models based on backend roster targets:
                     auto_free_ctx = (
-                        model_contexts.get("strata-qwen")
-                        or model_contexts.get("locallama-strata")
-                        or model_contexts.get("gb10-strata")
-                        or model_contexts.get("locallama-qwen")
-                        or model_contexts.get("local-qwen")
+                        model_contexts.get("local-llm")
+                        or model_contexts.get("x570-llm")
+                        or model_contexts.get("gx10-llm")
                         or 262144
                     )
                     ollama_ctx = (
@@ -3165,9 +3148,20 @@ async def _authenticate_client_request(request: Request) -> str:
             request.state.auth_user_id = vkey_info.get("user_id")
             request.state.auth_key_alias = vkey_info.get("key_alias")
             request.state.auth_metadata = vkey_info.get("metadata") or {}
+            request.state.auth_aliases = vkey_info.get("aliases") or {}
             return client_token
 
     raise HTTPException(status_code=401, detail="Invalid Authorization token")
+
+
+def _resolve_key_alias(request: Request, model: Any) -> Any:
+    """Resolve a LiteLLM virtual-key model alias if configured on the authenticated key."""
+    aliases = getattr(request.state, "auth_aliases", None)
+    if isinstance(model, str) and isinstance(aliases, dict):
+        mapped = aliases.get(model)
+        if isinstance(mapped, str) and mapped.strip():
+            return mapped.strip()
+    return model
 
 
 @app.api_route("/v1/responses", methods=["POST"])
@@ -3176,8 +3170,8 @@ async def responses_api(request: Request):
     """Handle incoming OpenAI Responses API requests (/v1/responses and /responses).
 
     Proxies requests to LiteLLM's /v1/responses endpoint, performing triage classification
-    when an auto model (e.g. llm-routing-auto-free) is requested, while supporting model aliases
-    (such as gpt-4o-mini, local-qwen) and tool/streaming executions.
+    when an auto model (e.g. llm-routing-auto-free) is requested, while supporting direct models
+    (such as local-llm, local-llm-hass) and tool/streaming executions.
     """
     # Enforce client authentication
     await _authenticate_client_request(request)
@@ -3189,7 +3183,7 @@ async def responses_api(request: Request):
 
     await sync_cooldowns_from_valkey()
 
-    client_model = body.get("model", "llm-routing-auto-free")
+    client_model = _resolve_key_alias(request, body.get("model", "llm-routing-auto-free"))
 
     AUTO_MODELS = {
         "llm-routing-auto-free",
@@ -3442,7 +3436,7 @@ async def chat_completions(request: Request):
         "llm-routing-auto-agy-ollama",
     }
 
-    client_model = body.get("model", "llm-routing-auto-free")
+    client_model = _resolve_key_alias(request, body.get("model", "llm-routing-auto-free"))
 
     # Extract or synthesize session_id and user_id for Langfuse tracing
     _trace_session_id = extract_or_synthesize_session_id(body, request)
@@ -4155,8 +4149,6 @@ async def chat_completions(request: Request):
                         release_fallback()
                         if is_transient_status(fb_exc.status_code):
                             sticky_qfn_router.mark_transient_failure(decision.fallback_host)
-                            if target_model == "local-qwen":
-                                return await execute_proxy("ollama-deepseek-v4-pro")
                         raise
                     if is_chat_pool:
                         await _finalize_success_pin(decision.fallback_host, release_fallback)
@@ -4891,8 +4883,8 @@ async def admin_sync_models(
             llama_server_url=LLAMA_SERVER_URL,
             whisper_server_url=whisper_url,
             classifier_url=classifier_url,
-            strata_server_url=STRATA_SERVER_URL,
-            local_strata_url=LOCAL_STRATA_URL,
+            gx10_llm_url=GX10_LLM_URL,
+            x570_llm_url=X570_LLM_URL,
             client=get_http_client(),
         )
         res = await sync_engine.sync_all_models()

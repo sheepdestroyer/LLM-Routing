@@ -1,4 +1,4 @@
-"""Direct classification of Hermes prompts using local-qwen-routing."""
+"""Direct classification of Hermes prompts using local-classifier."""
 
 import json
 import os
@@ -29,7 +29,7 @@ TIERS = {"agent-simple-core", "agent-medium-core", "agent-complex-core", "agent-
 def classify(prompt):
     """Query the llama-server to classify the prompt task complexity."""
     payload = {
-        "model": "local-qwen-routing",
+        "model": "local-classifier",
         "messages": [{"role": "user", "content": PROMPT_TEMPLATE + prompt}],
         "temperature": 0.0,
         "max_tokens": 15,
@@ -53,7 +53,7 @@ data_dir = Path(__file__).resolve().parent.parent / "data"
 with open(data_dir / "raw_prompts_hermes.json") as f:
     prompts = json.load(f)
 
-print(f"Classifying {len(prompts)} prompts with local-qwen-routing...")
+print(f"Classifying {len(prompts)} prompts with local-classifier...")
 
 results = []
 errors = 0

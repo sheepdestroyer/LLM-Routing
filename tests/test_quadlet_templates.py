@@ -157,13 +157,16 @@ def test_router_quadlet_reasserts_overlayed_llama_urls_after_env_source():
     template = (QUADLETS / "llm-routing-router.container").read_text()
     assert "LLAMA_CLASSIFIER_URL=LLAMA_CLASSIFIER_URL_PLACEHOLDER" in template
     assert "LLAMA_SERVER_URL=LLAMA_SERVER_URL_PLACEHOLDER" in template
-    assert "LOCAL_STRATA_URL=LOCAL_STRATA_URL_PLACEHOLDER" in template
+    assert "X570_LLM_URL=X570_LLM_URL_PLACEHOLDER" in template
+    assert "GX10_LLM_URL=GX10_LLM_URL_PLACEHOLDER" in template
     assert template.index("LLAMA_SERVER_URL=LLAMA_SERVER_URL_PLACEHOLDER") < template.index("exec uvicorn")
-    assert template.index("LOCAL_STRATA_URL=LOCAL_STRATA_URL_PLACEHOLDER") < template.index("exec uvicorn")
+    assert template.index("X570_LLM_URL=X570_LLM_URL_PLACEHOLDER") < template.index("exec uvicorn")
+    assert template.index("GX10_LLM_URL=GX10_LLM_URL_PLACEHOLDER") < template.index("exec uvicorn")
     script = (ROOT / "start-stack.sh").read_text()
     assert '"LLAMA_CLASSIFIER_URL_PLACEHOLDER": llama_classifier_url' in script
     assert '"LLAMA_SERVER_URL_PLACEHOLDER": llama_server_url' in script
-    assert '"LOCAL_STRATA_URL_PLACEHOLDER": local_strata_url' in script
+    assert '"X570_LLM_URL_PLACEHOLDER": x570_llm_url' in script
+    assert '"GX10_LLM_URL_PLACEHOLDER": gx10_llm_url' in script
 
 
 def test_containers_source_the_merged_effective_environment():
