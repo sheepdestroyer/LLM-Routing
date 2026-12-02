@@ -1,11 +1,12 @@
 """Model Registry Synchronization Engine for LiteLLM DB Models.
 
-Unifies model naming under <provider>-<model> convention:
-  - locallama-* (host llama-server, whisper-server, classifier)
+Unifies model naming under clean generic & server-scoped conventions:
+  - local-llm / local-llm-vl / local-llm-hass (pooled LAN routes, strictly LAN-only)
+  - x570-llm* / gx10-llm* (direct single-host LAN endpoints, no cross-host fallback)
+  - local-classifier / local-embed / local-stt (local utility backends)
   - agy-* (host agy daemon, auto-discovering latest Gemini & vendor models)
   - ollama-* (Ollama cloud/local models)
-  - openrouter-* (OpenRouter models & TTS)
-  - legacy aliases (ensuring zero disruption for external clients)
+  - openrouter-* (OpenRouter models)
 
 Idempotent: inspects existing DB models, prunes duplicate deployments,
 updates changed configurations, and registers new models.
@@ -41,6 +42,25 @@ DEPRECATED_MODEL_NAMES = [
     "ollama-gpt-5.6-luna",
     "ollama-gpt-5.6-luna-max",
     "openrouter-tts",
+    "strata-qwen",
+    "locallama-strata",
+    "gb10-strata",
+    "strata-qwen-hass",
+    "strata-qwen-vl",
+    "locallama-qwen",
+    "local-qwen",
+    "locallama-qwen-hass",
+    "local-qwen-hass",
+    "locallama-qwen-vl",
+    "local-qwen-vl",
+    "locallama-qwen-routing",
+    "local-qwen-routing",
+    "locallama-nomic-embed",
+    "local-nomic-embed",
+    "locallama-whisper",
+    "whisper-1",
+    "gpt-4o",
+    "gpt-4o-mini",
 ]
 
 
@@ -121,11 +141,11 @@ class ModelRegistrySync:
         llama_server_url: str = "http://127.0.0.1:8083",
         whisper_server_url: str = "http://127.0.0.1:8084",
         classifier_url: str = "http://127.0.0.1:8086",
-        strata_server_url: str = "http://127.0.0.1:8087",
+        gx10_llm_url: str = "http://192.168.0.31:8080",
+        x570_llm_url: str = "http://127.0.0.1:8087",
         ollama_api_base: str = "https://api.ollama.com",
         openrouter_api_key: str | None = None,
         client: httpx.AsyncClient | None = None,
-        local_strata_url: str | None = None,
     ) -> None:
         self.litellm_url = litellm_url.rstrip("/")
         self.master_key = master_key
@@ -133,8 +153,8 @@ class ModelRegistrySync:
         self.llama_server_url = llama_server_url.rstrip("/")
         self.whisper_server_url = whisper_server_url.rstrip("/")
         self.classifier_url = classifier_url.rstrip("/")
-        self.strata_server_url = strata_server_url.rstrip("/")
-        self.local_strata_url = (local_strata_url or llama_server_url).rstrip("/")
+        self.gx10_llm_url = gx10_llm_url.rstrip("/")
+        self.x570_llm_url = x570_llm_url.rstrip("/")
         self.ollama_api_base = ollama_api_base.rstrip("/")
         self.openrouter_api_key = openrouter_api_key or os.getenv("OPENROUTER_API_KEY", "")
         self.ollama_api_key = os.getenv("OLLAMA_API_KEY", "")
@@ -308,21 +328,35 @@ class ModelRegistrySync:
             logger.debug(f"Unable to discover agy models (using fallback {fallback_model}): {e}")
         return fallback_model
 
-    def build_locallama_models(self) -> list[dict[str, Any]]:
-        """Build model definitions for local host backends (strata-x570, llama-server, whisper-server)."""
-        llama_base = self.llama_server_url if self.llama_server_url.endswith("/v1") else f"{self.llama_server_url}/v1"
-        local_strata_base = (
-            self.local_strata_url if self.local_strata_url.endswith("/v1") else f"{self.local_strata_url}/v1"
-        )
-        whisper_base = (
-            self.whisper_server_url if self.whisper_server_url.endswith("/v1") else f"{self.whisper_server_url}/v1"
-        )
+    def build_x570_models(self) -> list[dict[str, Any]]:
+        """Build model definitions for the x570 inference server (Strata on dual RTX 3090)."""
+        x570_base = self.x570_llm_url if self.x570_llm_url.endswith("/v1") else f"{self.x570_llm_url}/v1"
         return [
             {
-                "model_name": "locallama-qwen",
+                "model_name": "local-llm",
                 "litellm_params": {
-                    "model": "openai/locallama-qwen",
-                    "api_base": local_strata_base,
+                    "model": "openai/x570-llm",
+                    "api_base": x570_base,
+                    "api_key": "local-token",
+                    "request_timeout": 600,
+                    "stream_timeout": 120,
+                    "extra_body": {"chat_template_kwargs": {"preserve_thinking": True}},
+                },
+                "model_info": {
+                    "mode": "chat",
+                    "max_tokens": 262144,
+                    "max_input_tokens": 262144,
+                    "supports_vision": True,
+                    "supports_reasoning": True,
+                    "supports_function_calling": True,
+                    "is_public_model_group": True,
+                },
+            },
+            {
+                "model_name": "x570-llm",
+                "litellm_params": {
+                    "model": "openai/x570-llm",
+                    "api_base": x570_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
                     "extra_body": {"chat_template_kwargs": {"preserve_thinking": True}},
@@ -338,29 +372,10 @@ class ModelRegistrySync:
                 },
             },
             {
-                "model_name": "local-qwen",
+                "model_name": "x570-llm-hass",
                 "litellm_params": {
-                    "model": "openai/local-qwen",
-                    "api_base": local_strata_base,
-                    "api_key": "local-token",
-                    "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"preserve_thinking": True}},
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 262144,
-                    "max_input_tokens": 262144,
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "locallama-qwen-hass",
-                "litellm_params": {
-                    "model": "openai/locallama-qwen-hass",
-                    "api_base": local_strata_base,
+                    "model": "openai/x570-llm",
+                    "api_base": x570_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
                     "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
@@ -377,166 +392,37 @@ class ModelRegistrySync:
                 },
             },
             {
-                "model_name": "local-qwen-hass",
+                "model_name": "x570-llm-vl",
                 "litellm_params": {
-                    "model": "openai/local-qwen-hass",
-                    "api_base": local_strata_base,
+                    "model": "openai/x570-llm",
+                    "api_base": x570_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-                    **HASS_SAMPLING,
+                    "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
+                    **VL_SAMPLING,
                 },
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
                     "max_input_tokens": 262144,
                     "supports_vision": True,
-                    "supports_reasoning": False,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "locallama-qwen-routing",
-                "litellm_params": {
-                    "model": "openai/locallama-qwen-routing",
-                    "api_base": self.classifier_url,
-                    "api_key": "local-token",
-                    "request_timeout": 60,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 8192,
-                    "max_input_tokens": 8192,
-                    "supports_vision": False,
-                    "supports_reasoning": False,
-                    "supports_function_calling": False,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "local-qwen-routing",
-                "litellm_params": {
-                    "model": "openai/local-qwen-routing",
-                    "api_base": self.classifier_url,
-                    "api_key": "local-token",
-                    "request_timeout": 60,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 8192,
-                    "max_input_tokens": 8192,
-                    "supports_vision": False,
-                    "supports_reasoning": False,
-                    "supports_function_calling": False,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "locallama-qwen-vl",
-                "litellm_params": {
-                    "model": "openai/locallama-qwen-vl",
-                    "api_base": local_strata_base,
-                    "api_key": "local-token",
-                    "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
-                    **VL_SAMPLING,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 65536,
-                    "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "local-qwen-vl",
-                "litellm_params": {
-                    "model": "openai/local-qwen-vl",
-                    "api_base": local_strata_base,
-                    "api_key": "local-token",
-                    "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
-                    **VL_SAMPLING,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 65536,
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "locallama-whisper",
-                "litellm_params": {
-                    "model": "openai/locallama-whisper",
-                    "api_base": whisper_base,
-                    "api_key": "local-token",
-                    "request_timeout": 60,
-                },
-                "model_info": {
-                    "mode": "audio_transcription",
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "whisper-1",
-                "litellm_params": {
-                    "model": "openai/whisper-1",
-                    "api_base": whisper_base,
-                    "api_key": "local-token",
-                    "request_timeout": 60,
-                },
-                "model_info": {
-                    "mode": "audio_transcription",
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "locallama-nomic-embed",
-                "litellm_params": {
-                    "model": "openai/locallama-nomic-embed",
-                    "api_base": llama_base,
-                    "api_key": "local-token",
-                    "request_timeout": 30,
-                },
-                "model_info": {
-                    "mode": "embedding",
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "local-nomic-embed",
-                "litellm_params": {
-                    "model": "openai/local-nomic-embed",
-                    "api_base": llama_base,
-                    "api_key": "local-token",
-                    "request_timeout": 30,
-                },
-                "model_info": {
-                    "mode": "embedding",
                     "is_public_model_group": True,
                 },
             },
         ]
 
-    def build_strata_models(self) -> list[dict[str, Any]]:
-        """Build model definitions for Strata inference server on Asus Ascend GX10 (GB10)."""
-        strata_base = (
-            self.strata_server_url if self.strata_server_url.endswith("/v1") else f"{self.strata_server_url}/v1"
-        )
+    def build_gx10_models(self) -> list[dict[str, Any]]:
+        """Build model definitions for the GX10 inference server (Basalt on NVIDIA GB10)."""
+        gx10_base = self.gx10_llm_url if self.gx10_llm_url.endswith("/v1") else f"{self.gx10_llm_url}/v1"
         return [
             {
-                "model_name": "strata-qwen",
+                "model_name": "gx10-llm",
                 "litellm_params": {
-                    "model": "openai/strata-qwen",
-                    "api_base": strata_base,
+                    # Every GX10 deployment sends the single served model ID (Basalt accepts one alias).
+                    "model": "openai/gx10-llm",
+                    "api_base": gx10_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
                 },
@@ -551,47 +437,10 @@ class ModelRegistrySync:
                 },
             },
             {
-                "model_name": "locallama-strata",
+                "model_name": "gx10-llm-hass",
                 "litellm_params": {
-                    # Every GX10 deployment sends the one served name: Basalt accepts a single model name.
-                    "model": "openai/strata-qwen",
-                    "api_base": strata_base,
-                    "api_key": "local-token",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 262144,
-                    "max_input_tokens": 262144,
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "gb10-strata",
-                "litellm_params": {
-                    "model": "openai/strata-qwen",
-                    "api_base": strata_base,
-                    "api_key": "local-token",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 262144,
-                    "max_input_tokens": 262144,
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "strata-qwen-hass",
-                "litellm_params": {
-                    "model": "openai/strata-qwen",
-                    "api_base": strata_base,
+                    "model": "openai/gx10-llm",
+                    "api_base": gx10_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
                     "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
@@ -608,14 +457,12 @@ class ModelRegistrySync:
                 },
             },
             {
-                # Canonical vision/OCR route (TASK-353): Strata first; the local-only fallback
-                # (locallama-qwen-vl) and the deployment cooldown live in litellm/config.yaml.
-                "model_name": "strata-qwen-vl",
+                "model_name": "gx10-llm-vl",
                 "litellm_params": {
-                    "model": "openai/strata-qwen",
-                    "api_base": strata_base,
+                    "model": "openai/gx10-llm",
+                    "api_base": gx10_base,
                     "api_key": "local-token",
-                    "request_timeout": 500,  # litellm/config.yaml: room for the local fallback
+                    "request_timeout": 500,
                 },
                 "model_info": {
                     "mode": "chat",
@@ -624,6 +471,99 @@ class ModelRegistrySync:
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
+                    "is_public_model_group": True,
+                },
+            },
+            {
+                "model_name": "local-llm-hass",
+                "litellm_params": {
+                    "model": "openai/gx10-llm",
+                    "api_base": gx10_base,
+                    "api_key": "local-token",
+                    "request_timeout": 600,
+                    "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+                    **HASS_SAMPLING,
+                },
+                "model_info": {
+                    "mode": "chat",
+                    "max_tokens": 262144,
+                    "max_input_tokens": 262144,
+                    "supports_vision": True,
+                    "supports_reasoning": False,
+                    "supports_function_calling": True,
+                    "is_public_model_group": True,
+                },
+            },
+            {
+                # Canonical vision/OCR route (TASK-353): GX10 first; LAN-only fallback (x570-llm-vl)
+                # and deployment cooldown live in litellm/config.yaml.
+                "model_name": "local-llm-vl",
+                "litellm_params": {
+                    "model": "openai/gx10-llm",
+                    "api_base": gx10_base,
+                    "api_key": "local-token",
+                    "request_timeout": 500,
+                },
+                "model_info": {
+                    "mode": "chat",
+                    "max_tokens": 262144,
+                    "max_input_tokens": 262144,
+                    "supports_vision": True,
+                    "supports_reasoning": True,
+                    "supports_function_calling": True,
+                    "is_public_model_group": True,
+                },
+            },
+        ]
+
+    def build_local_utility_models(self) -> list[dict[str, Any]]:
+        """Build model definitions for local host utility services (classifier, embeddings, STT)."""
+        llama_base = self.llama_server_url if self.llama_server_url.endswith("/v1") else f"{self.llama_server_url}/v1"
+        whisper_base = (
+            self.whisper_server_url if self.whisper_server_url.endswith("/v1") else f"{self.whisper_server_url}/v1"
+        )
+        return [
+            {
+                "model_name": "local-classifier",
+                "litellm_params": {
+                    "model": "openai/local-classifier",
+                    "api_base": self.classifier_url,
+                    "api_key": "local-token",
+                    "request_timeout": 60,
+                },
+                "model_info": {
+                    "mode": "chat",
+                    "max_tokens": 8192,
+                    "max_input_tokens": 8192,
+                    "supports_vision": False,
+                    "supports_reasoning": False,
+                    "supports_function_calling": False,
+                    "is_public_model_group": True,
+                },
+            },
+            {
+                "model_name": "local-embed",
+                "litellm_params": {
+                    "model": "openai/local-embed",
+                    "api_base": llama_base,
+                    "api_key": "local-token",
+                    "request_timeout": 30,
+                },
+                "model_info": {
+                    "mode": "embedding",
+                    "is_public_model_group": True,
+                },
+            },
+            {
+                "model_name": "local-stt",
+                "litellm_params": {
+                    "model": "openai/local-stt",
+                    "api_base": whisper_base,
+                    "api_key": "local-token",
+                    "request_timeout": 60,
+                },
+                "model_info": {
+                    "mode": "audio_transcription",
                     "is_public_model_group": True,
                 },
             },
@@ -1045,8 +985,9 @@ class ModelRegistrySync:
         # Step 1: Assemble target models to know our managed set
         latest_flash = await self.discover_agy_latest_flash()
         all_targets: list[dict[str, Any]] = []
-        all_targets.extend(self.build_locallama_models())
-        all_targets.extend(self.build_strata_models())
+        all_targets.extend(self.build_x570_models())
+        all_targets.extend(self.build_gx10_models())
+        all_targets.extend(self.build_local_utility_models())
         all_targets.extend(self.build_agy_models(latest_flash=latest_flash))
         all_targets.extend(self.build_ollama_models())
         all_targets.extend(self.build_openrouter_models())

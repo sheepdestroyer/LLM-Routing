@@ -29,15 +29,17 @@ def engine(mock_client):
     return ModelRegistrySync(
         litellm_url="http://litellm:4000",
         master_key=MASTER,
-        strata_server_url="http://192.168.0.31:8080",
+        gx10_llm_url="http://192.168.0.31:8080",
+        x570_llm_url="http://127.0.0.1:8087",
         client=mock_client,
     )
 
 
 def _targets(engine: ModelRegistrySync) -> list[dict]:
     return [
-        *engine.build_locallama_models(),
-        *engine.build_strata_models(),
+        *engine.build_x570_models(),
+        *engine.build_gx10_models(),
+        *engine.build_local_utility_models(),
         *engine.build_agy_models(),
         *engine.build_ollama_models(),
         *engine.build_openrouter_models(),
@@ -98,17 +100,17 @@ async def test_a_full_sync_of_unchanged_deployments_patches_nothing(engine, mock
     results = await engine.sync_all_models()
 
     assert results["updated"] == 0
-    assert results["unchanged"] == len(rows) == 33
+    assert results["unchanged"] == len(rows) == 28
     mock_client.patch.assert_not_called()
 
 
 async def test_the_first_sync_after_the_upgrade_stamps_the_digest_once(engine, mock_client):
-    target = _target(engine, "locallama-qwen")
+    target = _target(engine, "local-llm")
     action, _ = await engine.upsert_model(target, _grouped(_listed(engine, target, digest=None)))
     assert action == "updated"
     payload = _patch_payload(mock_client)
     assert payload["model_info"] == {
-        "id": "id-locallama-qwen",
+        "id": "id-local-llm",
         WRITE_ONLY_DIGEST_KEY: engine.write_only_digest(target["litellm_params"]),
     }
     assert payload["litellm_params"] == target["litellm_params"]  # the key comes from the spec
@@ -154,7 +156,7 @@ async def test_a_changed_price_is_applied(engine, mock_client):
 
 
 async def test_a_changed_limit_is_applied(engine, mock_client):
-    new = _target(engine, "locallama-qwen")
+    new = _target(engine, "x570-llm")
     old = {**new, "model_info": {**new["model_info"], "max_input_tokens": 131072}}
     action, _ = await engine.upsert_model(new, _grouped(_listed(engine, old)))
     assert action == "updated"
@@ -164,7 +166,7 @@ async def test_a_changed_limit_is_applied(engine, mock_client):
 
 
 async def test_visible_param_drift_resends_the_key_from_the_spec(engine, mock_client):
-    new = _target(engine, "strata-qwen")
+    new = _target(engine, "gx10-llm")
     old = _with_params(new, api_base="http://127.0.0.1:8087/v1")
     action, _ = await engine.upsert_model(new, _grouped(_listed(engine, old)))
     assert action == "updated"

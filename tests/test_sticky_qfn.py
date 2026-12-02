@@ -48,6 +48,11 @@ def test_env_helpers_and_transient_status(monkeypatch):
 
     # Default config
     for var in (
+        "LOCAL_LLM_STICKY_ROUTING",
+        "LOCAL_LLM_PRIMARY_MAX_SLOTS",
+        "LOCAL_LLM_STICKY_TTL_SECONDS",
+        "LOCAL_LLM_COOLDOWN_SECONDS",
+        "LOCAL_LLM_HASS_PRIMARY",
         "LOCAL_QWEN_STICKY_ROUTING",
         "LOCAL_QWEN_PRIMARY_MAX_SLOTS",
         "LOCAL_QWEN_STICKY_TTL_SECONDS",
@@ -62,28 +67,36 @@ def test_env_helpers_and_transient_status(monkeypatch):
     assert qfn.cooldown_seconds() == 60
     assert qfn.hass_primary() == "gx10"
 
-    # Explicit overrides
+    # Legacy env var fallback still works when new LOCAL_LLM_* vars are unset
     monkeypatch.setenv("LOCAL_QWEN_STICKY_ROUTING", "off")
     assert qfn.enabled is False
-    monkeypatch.setenv("LOCAL_QWEN_STICKY_ROUTING", "  ")
+    monkeypatch.setenv("LOCAL_QWEN_PRIMARY_MAX_SLOTS", "3")
+    assert qfn.primary_max_slots() == 3
+    monkeypatch.delenv("LOCAL_QWEN_STICKY_ROUTING", raising=False)
+    monkeypatch.delenv("LOCAL_QWEN_PRIMARY_MAX_SLOTS", raising=False)
+
+    # Explicit overrides via canonical LOCAL_LLM_* env vars
+    monkeypatch.setenv("LOCAL_LLM_STICKY_ROUTING", "off")
+    assert qfn.enabled is False
+    monkeypatch.setenv("LOCAL_LLM_STICKY_ROUTING", "  ")
     assert qfn.enabled is True
-    monkeypatch.setenv("LOCAL_QWEN_PRIMARY_MAX_SLOTS", "2")
+    monkeypatch.setenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", "2")
     assert qfn.primary_max_slots() == 2
-    monkeypatch.setenv("LOCAL_QWEN_STICKY_TTL_SECONDS", "900")
+    monkeypatch.setenv("LOCAL_LLM_STICKY_TTL_SECONDS", "900")
     assert qfn.sticky_ttl_seconds() == 900
-    monkeypatch.setenv("LOCAL_QWEN_COOLDOWN_SECONDS", "45")
+    monkeypatch.setenv("LOCAL_LLM_COOLDOWN_SECONDS", "45")
     assert qfn.cooldown_seconds() == 45
-    monkeypatch.setenv("LOCAL_QWEN_HASS_PRIMARY", "x570")
+    monkeypatch.setenv("LOCAL_LLM_HASS_PRIMARY", "x570")
     assert qfn.hass_primary() == "x570"
 
     # Invalid overrides fall back cleanly
-    monkeypatch.setenv("LOCAL_QWEN_PRIMARY_MAX_SLOTS", "0")
+    monkeypatch.setenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", "0")
     assert qfn.primary_max_slots() == 1
-    monkeypatch.setenv("LOCAL_QWEN_STICKY_TTL_SECONDS", "invalid")
+    monkeypatch.setenv("LOCAL_LLM_STICKY_TTL_SECONDS", "invalid")
     assert qfn.sticky_ttl_seconds() == 1800
-    monkeypatch.setenv("LOCAL_QWEN_COOLDOWN_SECONDS", "-5")
+    monkeypatch.setenv("LOCAL_LLM_COOLDOWN_SECONDS", "-5")
     assert qfn.cooldown_seconds() == 60
-    monkeypatch.setenv("LOCAL_QWEN_HASS_PRIMARY", "cloud")
+    monkeypatch.setenv("LOCAL_LLM_HASS_PRIMARY", "cloud")
     assert qfn.hass_primary() == "gx10"
 
     for code in (408, 429, 500, 502, 503, 504):
@@ -167,8 +180,8 @@ async def test_select_chat_route_pinning_overflow_and_cooldowns(monkeypatch):
     assert (d1.primary_host, d1.fallback_host, d1.primary_model, d1.fallback_model, d1.reason) == (
         "x570",
         "gx10",
-        "locallama-qwen",
-        "gb10-strata",
+        "x570-llm",
+        "gx10-llm",
         "primary",
     )
     rel1 = qfn.acquire(d1.primary_host)
@@ -178,8 +191,8 @@ async def test_select_chat_route_pinning_overflow_and_cooldowns(monkeypatch):
     assert (d2.primary_host, d2.fallback_host, d2.primary_model, d2.fallback_model, d2.reason) == (
         "gx10",
         "x570",
-        "gb10-strata",
-        "locallama-qwen",
+        "gx10-llm",
+        "x570-llm",
         "overflow",
     )
 
@@ -262,13 +275,14 @@ async def test_select_chat_route_pinning_overflow_and_cooldowns(monkeypatch):
 
 def test_select_hass_route_and_prometheus_lines(monkeypatch):
     qfn = StickyQfnRouter()
+    monkeypatch.delenv("LOCAL_LLM_HASS_PRIMARY", raising=False)
     monkeypatch.delenv("LOCAL_QWEN_HASS_PRIMARY", raising=False)
 
     d1 = qfn.select_hass_route()
     assert (d1.primary_host, d1.primary_model, d1.fallback_model, d1.reason) == (
         "gx10",
-        "strata-qwen-hass",
-        "locallama-qwen-hass",
+        "gx10-llm-hass",
+        "x570-llm-hass",
         "hass_primary",
     )
 
@@ -276,8 +290,8 @@ def test_select_hass_route_and_prometheus_lines(monkeypatch):
     d2 = qfn.select_hass_route()
     assert (d2.primary_host, d2.primary_model, d2.fallback_model, d2.reason) == (
         "x570",
-        "locallama-qwen-hass",
-        "strata-qwen-hass",
+        "x570-llm-hass",
+        "gx10-llm-hass",
         "hass_failover",
     )
 
@@ -286,11 +300,11 @@ def test_select_hass_route_and_prometheus_lines(monkeypatch):
     assert d3.primary_host == "gx10"
     assert d3.reason == "hass_primary"
 
-    monkeypatch.setenv("LOCAL_QWEN_HASS_PRIMARY", "x570")
+    monkeypatch.setenv("LOCAL_LLM_HASS_PRIMARY", "x570")
     qfn.reset()
     d4 = qfn.select_hass_route()
     assert d4.primary_host == "x570"
-    assert d4.primary_model == "locallama-qwen-hass"
+    assert d4.primary_model == "x570-llm-hass"
     qfn.record_hass_failover()
 
     prom = "\n".join(qfn.prometheus_lines())
@@ -350,7 +364,7 @@ async def test_chat_pool_routing_sticky_and_overflow(client_model):
         assert r_over.status_code == 200
         assert r_over.headers["x-llm-backend"] == "gx10"
         assert r_over.headers["x-llm-route-reason"] == "overflow"
-        assert http.post.call_args.kwargs["json"]["model"] == "gb10-strata"
+        assert http.post.call_args.kwargs["json"]["model"] == "gx10-llm"
     finally:
         release_x570()
 
@@ -359,7 +373,7 @@ async def test_chat_pool_routing_sticky_and_overflow(client_model):
     assert r_prim.status_code == 200
     assert r_prim.headers["x-llm-backend"] == "x570"
     assert r_prim.headers["x-llm-route-reason"] == "primary"
-    assert http.post.call_args.kwargs["json"]["model"] == "locallama-qwen"
+    assert http.post.call_args.kwargs["json"]["model"] == "x570-llm"
 
     # Follow-up on overflow-sess stays pinned to gx10 even though x570 is free
     r_pin = await _post_chat(http, client_model, session_id="overflow-sess")
@@ -386,7 +400,7 @@ async def test_chat_pool_failover_repin_and_streaming():
     http.build_request = MagicMock(return_value=MagicMock())
     http.send.side_effect = [err_stream, ok_stream]
 
-    r = await _post_chat(http, "strata-qwen", session_id="stream-failover", stream=True)
+    r = await _post_chat(http, "local-llm", session_id="stream-failover", stream=True)
     assert r.status_code == 200
     assert r.headers["x-llm-backend"] == "gx10"
     assert r.headers["x-llm-route-reason"] == "failover"
@@ -400,46 +414,36 @@ async def test_chat_pool_non_transient_and_double_failure_behavior():
     # Non-transient 400 must NOT fail over or trip cooldown
     http_400 = AsyncMock()
     http_400.post.return_value = _json_err(400)
-    r400 = await _post_chat(http_400, "local-qwen", session_id="err-400")
+    r400 = await _post_chat(http_400, "local-llm", session_id="err-400")
     assert r400.status_code == 400
     assert http_400.post.call_count == 1
     assert rm.sticky_qfn_router.is_cooled_down("x570") is False
 
-    # strata-qwen double transient failure must NEVER escalate to Ollama/cloud
+    # local-llm double transient failure must NEVER escalate to Ollama/cloud (strictly LAN-only)
     rm.sticky_qfn_router.reset()
-    http_strata_503 = AsyncMock()
-    http_strata_503.post.side_effect = [_json_err(503), _json_err(503)]
-    r_strata = await _post_chat(http_strata_503, "strata-qwen", session_id="double-strata")
-    assert r_strata.status_code == 503
-    assert [c.kwargs["json"]["model"] for c in http_strata_503.post.call_args_list] == [
-        "locallama-qwen",
-        "gb10-strata",
+    http_lan_503 = AsyncMock()
+    http_lan_503.post.side_effect = [_json_err(503), _json_err(503)]
+    r_lan = await _post_chat(http_lan_503, "local-llm", session_id="double-lan")
+    assert r_lan.status_code == 503
+    assert [c.kwargs["json"]["model"] for c in http_lan_503.post.call_args_list] == [
+        "x570-llm",
+        "gx10-llm",
     ]
     assert rm.sticky_qfn_router.is_cooled_down("x570") is True
     assert rm.sticky_qfn_router.is_cooled_down("gx10") is True
 
-    # local-qwen double transient failure escalates to ollama-deepseek-v4-pro
-    rm.sticky_qfn_router.reset()
-    http_local_escalate = AsyncMock()
-    http_local_escalate.post.side_effect = [_json_err(503), _json_err(502), _json_ok("cloud ok")]
-    r_local = await _post_chat(http_local_escalate, "local-qwen", session_id="double-local")
-    assert r_local.status_code == 200
-    assert [c.kwargs["json"]["model"] for c in http_local_escalate.post.call_args_list] == [
-        "locallama-qwen",
-        "gb10-strata",
-        "ollama-deepseek-v4-pro",
-    ]
-
-    # local-qwen fallback non-transient 400 does NOT escalate to cloud
+    # local-llm fallback non-transient 400 does NOT cool down gx10 or escalate
     rm.sticky_qfn_router.reset()
     http_fb_400 = AsyncMock()
     http_fb_400.post.side_effect = [_json_err(503), _json_err(400)]
-    r_fb400 = await _post_chat(http_fb_400, "local-qwen", session_id="fb-400")
+    r_fb400 = await _post_chat(http_fb_400, "local-llm", session_id="fb-400")
     assert r_fb400.status_code == 400
     assert [c.kwargs["json"]["model"] for c in http_fb_400.post.call_args_list] == [
-        "locallama-qwen",
-        "gb10-strata",
+        "x570-llm",
+        "gx10-llm",
     ]
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is True
+    assert rm.sticky_qfn_router.is_cooled_down("gx10") is False
 
 
 @pytest.mark.asyncio
@@ -450,9 +454,9 @@ async def test_hass_pool_routing_and_lan_only_failover():
     assert r_ok.status_code == 200
     assert r_ok.headers["x-llm-backend"] == "gx10"
     assert r_ok.headers["x-llm-route-reason"] == "hass_primary"
-    assert http_ok.post.call_args.kwargs["json"]["model"] == "strata-qwen-hass"
+    assert http_ok.post.call_args.kwargs["json"]["model"] == "gx10-llm-hass"
 
-    # Transient GX10 error fails over to x570 locallama-qwen-hass
+    # Transient GX10 error fails over to x570 x570-llm-hass
     http_fb = AsyncMock()
     http_fb.post.side_effect = [_json_err(503), _json_ok("lights on fallback")]
     r_fb = await _post_chat(http_fb, HASS_POOL_MODEL, session_id="hass-2")
@@ -460,8 +464,8 @@ async def test_hass_pool_routing_and_lan_only_failover():
     assert r_fb.headers["x-llm-backend"] == "x570"
     assert r_fb.headers["x-llm-route-reason"] == "hass_failover"
     assert [c.kwargs["json"]["model"] for c in http_fb.post.call_args_list] == [
-        "strata-qwen-hass",
-        "locallama-qwen-hass",
+        "gx10-llm-hass",
+        "x570-llm-hass",
     ]
 
     # Double transient HASS failure stays strictly LAN-only (never cloud)
@@ -471,15 +475,15 @@ async def test_hass_pool_routing_and_lan_only_failover():
     r_fail = await _post_chat(http_fail, HASS_POOL_MODEL, session_id="hass-3")
     assert r_fail.status_code == 503
     assert [c.kwargs["json"]["model"] for c in http_fail.post.call_args_list] == [
-        "strata-qwen-hass",
-        "locallama-qwen-hass",
+        "gx10-llm-hass",
+        "x570-llm-hass",
     ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "explicit_model",
-    ["locallama-qwen", "gb10-strata", "locallama-qwen-hass", "strata-qwen-hass"],
+    ["x570-llm", "gx10-llm", "x570-llm-hass", "gx10-llm-hass"],
 )
 async def test_explicit_targets_bypass_sticky_pool(explicit_model):
     http = AsyncMock()
@@ -492,13 +496,13 @@ async def test_explicit_targets_bypass_sticky_pool(explicit_model):
 
 @pytest.mark.asyncio
 async def test_sticky_routing_kill_switch(monkeypatch):
-    monkeypatch.setenv("LOCAL_QWEN_STICKY_ROUTING", "false")
+    monkeypatch.setenv("LOCAL_LLM_STICKY_ROUTING", "false")
     http = AsyncMock()
     http.post.return_value = _json_ok()
-    r = await _post_chat(http, "strata-qwen", session_id="kill-switch")
+    r = await _post_chat(http, "local-llm", session_id="kill-switch")
     assert r.status_code == 200
     assert "x-llm-backend" not in r.headers
-    assert http.post.call_args.kwargs["json"]["model"] == "strata-qwen"
+    assert http.post.call_args.kwargs["json"]["model"] == "local-llm"
 
 
 @pytest.mark.asyncio
@@ -518,22 +522,32 @@ async def test_metrics_endpoint_exposes_qfn_metrics():
 
 
 def test_context_limits_and_litellm_fallback_contracts():
-    for model in ("gb10-strata", "locallama-qwen", "strata-qwen-hass", "locallama-qwen-hass", "local-qwen-hass"):
+    for model in (
+        "local-llm",
+        "local-llm-hass",
+        "local-llm-vl",
+        "x570-llm",
+        "x570-llm-hass",
+        "x570-llm-vl",
+        "gx10-llm",
+        "gx10-llm-hass",
+        "gx10-llm-vl",
+    ):
         assert rm.ROUTER_CONTEXT_LIMITS[model] == 262144
 
     config = yaml.safe_load((Path(__file__).resolve().parents[1] / "litellm/config.yaml").read_text())
     fallbacks = {name: targets for entry in config["litellm_settings"]["fallbacks"] for name, targets in entry.items()}
-    assert fallbacks["local-qwen"] == ["gb10-strata", "ollama-deepseek-v4-pro", "openrouter-auto"]
-    assert fallbacks["local-qwen-hass"] == ["strata-qwen-hass"]
-    assert "strata-qwen-hass" not in fallbacks
-    assert "locallama-qwen-hass" not in fallbacks
-    assert "strata-qwen-hass" in config["litellm_settings"]["public_model_groups"]
+    assert fallbacks["local-llm"] == ["gx10-llm"]
+    assert fallbacks["local-llm-hass"] == ["x570-llm-hass"]
+    assert "gx10-llm-hass" not in fallbacks
+    assert "x570-llm-hass" not in fallbacks
+    assert "gx10-llm-hass" in config["litellm_settings"]["public_model_groups"]
 
-    # Langfuse managed model definition includes strata-qwen-hass
-    strata_defs = [entry for entry in rm.LANGFUSE_MANAGED_MODELS if entry[0] == "strata-qwen-model-def"]
-    assert len(strata_defs) == 1
-    assert re.match(strata_defs[0][2], "strata-qwen-hass")
-    assert re.match(strata_defs[0][2], "openai/strata-qwen-hass")
+    # Langfuse managed model definition matches all generic/host local LLM names
+    local_defs = [entry for entry in rm.LANGFUSE_MANAGED_MODELS if entry[0] == "local-llm-model-def"]
+    assert len(local_defs) == 1
+    for sample in ("local-llm", "gx10-llm-hass", "openai/x570-llm-vl", "openai/gx10-llm"):
+        assert re.match(local_defs[0][2], sample)
 
 
 @pytest.mark.asyncio
@@ -567,7 +581,7 @@ async def test_cancellation_setup_errors_cooldown_repin_and_stream_failure_cover
     http_stream_err.build_request = MagicMock(return_value=MagicMock())
     http_stream_err.send.return_value = broken_stream
 
-    r_stream_err = await _post_chat(http_stream_err, "strata-qwen", session_id="stream-err", stream=True)
+    r_stream_err = await _post_chat(http_stream_err, "local-llm", session_id="stream-err", stream=True)
     assert r_stream_err.status_code == 200
     assert rm.sticky_qfn_router.is_cooled_down("x570") is True
     assert rm.sticky_qfn_router._inflight == {"x570": 0, "gx10": 0}
@@ -583,7 +597,7 @@ async def test_cancellation_setup_errors_cooldown_repin_and_stream_failure_cover
     http_fb_stream_err = AsyncMock()
     http_fb_stream_err.build_request = MagicMock(return_value=MagicMock())
     http_fb_stream_err.send.side_effect = [err_503, broken_fb_stream]
-    r_fb_stream_err = await _post_chat(http_fb_stream_err, "strata-qwen", session_id="fb-stream-err", stream=True)
+    r_fb_stream_err = await _post_chat(http_fb_stream_err, "local-llm", session_id="fb-stream-err", stream=True)
     assert r_fb_stream_err.status_code == 200
     assert rm.sticky_qfn_router.is_cooled_down("x570") is True
     assert rm.sticky_qfn_router.is_cooled_down("gx10") is True
@@ -596,7 +610,7 @@ async def test_cancellation_setup_errors_cooldown_repin_and_stream_failure_cover
     broken_stream_2.aiter_bytes = lambda: _BrokenSSE()
     broken_stream_2.aclose = AsyncMock()
     http_non_sticky_err.send.return_value = broken_stream_2
-    r_explicit_err = await _post_chat(http_non_sticky_err, "gb10-strata", session_id="exp-stream-err", stream=True)
+    r_explicit_err = await _post_chat(http_non_sticky_err, "gx10-llm", session_id="exp-stream-err", stream=True)
     assert r_explicit_err.status_code == 200
 
     # 4. Pinned host in cooldown repins to peer upon cooldown failover success
@@ -607,7 +621,7 @@ async def test_cancellation_setup_errors_cooldown_repin_and_stream_failure_cover
     rm.sticky_qfn_router.mark_transient_failure("x570")
     http_cool_ok = AsyncMock()
     http_cool_ok.post.return_value = _json_ok("served on gx10")
-    r_cool = await _post_chat(http_cool_ok, "strata-qwen", session_id="cool-repin")
+    r_cool = await _post_chat(http_cool_ok, "local-llm", session_id="cool-repin")
     assert r_cool.status_code == 200
     assert r_cool.headers["x-llm-backend"] == "gx10"
     assert r_cool.headers["x-llm-route-reason"] == "failover_cooldown"
@@ -630,7 +644,7 @@ async def test_cancellation_setup_errors_cooldown_repin_and_stream_failure_cover
             ):
                 r_setup = await client.post(
                     "/v1/chat/completions",
-                    json={"model": "strata-qwen", "messages": [{"role": "user", "content": "hi"}]},
+                    json={"model": "local-llm", "messages": [{"role": "user", "content": "hi"}]},
                     headers={"Authorization": "Bearer test-key", "x-session-id": "setup-err"},
                 )
     assert r_setup.status_code == 500
@@ -659,7 +673,7 @@ async def test_cancellation_setup_errors_cooldown_repin_and_stream_failure_cover
             ):
                 await client.post(
                     "/v1/chat/completions",
-                    json={"model": "strata-qwen", "messages": [{"role": "user", "content": "hi"}]},
+                    json={"model": "local-llm", "messages": [{"role": "user", "content": "hi"}]},
                     headers={"Authorization": "Bearer test-key", "x-session-id": "repin-cancel"},
                 )
     assert rm.sticky_qfn_router._inflight == {"x570": 0, "gx10": 0}

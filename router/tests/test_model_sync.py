@@ -131,15 +131,19 @@ async def test_remove_stale_models(sync_engine, mock_client):
         "ollama/GPT-5.6 Luna (max)": [
             {"model_name": "ollama/GPT-5.6 Luna (max)", "model_info": {"id": "stale-1", "db_model": True}},
         ],
-        "locallama-qwen": [
-            {"model_name": "locallama-qwen", "model_info": {"id": "keep-1", "db_model": True}},
+        "strata-qwen": [
+            {"model_name": "strata-qwen", "model_info": {"id": "stale-2", "db_model": True}},
+        ],
+        "local-llm": [
+            {"model_name": "local-llm", "model_info": {"id": "keep-1", "db_model": True}},
         ],
     }
 
     removed = await sync_engine.remove_stale_models(grouped)
-    assert removed == 1
-    assert mock_client.post.call_count == 1
-    assert mock_client.post.call_args.kwargs["json"]["id"] == "stale-1"
+    assert removed == 2
+    assert mock_client.post.call_count == 2
+    deleted = [c.kwargs["json"]["id"] for c in mock_client.post.call_args_list]
+    assert deleted == ["stale-1", "stale-2"]
 
 
 @pytest.mark.asyncio
@@ -186,57 +190,56 @@ async def test_discover_agy_latest_flash_fallback(sync_engine, mock_client):
 
 
 def test_build_model_suites(sync_engine):
-    locallama = sync_engine.build_locallama_models()
-    assert any(m["model_name"] == "locallama-qwen" for m in locallama)
-    assert any(m["model_name"] == "local-qwen" for m in locallama)
-    assert any(m["model_name"] == "locallama-qwen-hass" for m in locallama)
-    assert any(m["model_name"] == "local-qwen-hass" for m in locallama)
-    assert any(m["model_name"] == "locallama-qwen-routing" for m in locallama)
-    assert any(m["model_name"] == "local-qwen-routing" for m in locallama)
-    assert any(m["model_name"] == "locallama-qwen-vl" for m in locallama)
-    assert any(m["model_name"] == "local-qwen-vl" for m in locallama)
-    assert any(m["model_name"] == "locallama-whisper" for m in locallama)
-    assert any(m["model_name"] == "whisper-1" for m in locallama)
-    assert any(m["model_name"] == "locallama-nomic-embed" for m in locallama)
-    assert any(m["model_name"] == "local-nomic-embed" for m in locallama)
+    x570 = sync_engine.build_x570_models()
+    assert {m["model_name"] for m in x570} == {"local-llm", "x570-llm", "x570-llm-hass", "x570-llm-vl"}
+    assert all(m["litellm_params"]["model"] == "openai/x570-llm" for m in x570)
 
-    # Separate local_strata_url routes local Qwen aliases to x570 Strata while keeping nomic-embed on llama_server_url
+    util = sync_engine.build_local_utility_models()
+    assert {m["model_name"] for m in util} == {"local-classifier", "local-embed", "local-stt"}
+
+    # Distinct x570_llm_url and llama_server_url route LLM vs embeddings cleanly
     sync_split = ModelRegistrySync(
         litellm_url="http://127.0.0.1:4000",
         master_key="sk-test",
         llama_server_url="http://127.0.0.1:8083",
-        local_strata_url="http://127.0.0.1:8087",
+        x570_llm_url="http://127.0.0.1:8087",
+        gx10_llm_url="http://192.168.0.31:8080",
     )
-    split_models = {m["model_name"]: m for m in sync_split.build_locallama_models()}
-    assert split_models["local-qwen"]["litellm_params"]["api_base"] == "http://127.0.0.1:8087/v1"
-    assert split_models["locallama-qwen-hass"]["litellm_params"]["api_base"] == "http://127.0.0.1:8087/v1"
-    assert split_models["local-qwen-vl"]["litellm_params"]["api_base"] == "http://127.0.0.1:8087/v1"
-    assert split_models["locallama-nomic-embed"]["litellm_params"]["api_base"] == "http://127.0.0.1:8083/v1"
+    x570_map = {m["model_name"]: m for m in sync_split.build_x570_models()}
+    util_map = {m["model_name"]: m for m in sync_split.build_local_utility_models()}
+    assert x570_map["local-llm"]["litellm_params"]["api_base"] == "http://127.0.0.1:8087/v1"
+    assert x570_map["x570-llm-hass"]["litellm_params"]["api_base"] == "http://127.0.0.1:8087/v1"
+    assert x570_map["x570-llm-vl"]["litellm_params"]["api_base"] == "http://127.0.0.1:8087/v1"
+    assert util_map["local-embed"]["litellm_params"]["api_base"] == "http://127.0.0.1:8083/v1"
 
-    # local_strata_url ending with /v1 is preserved without doubling /v1
+    # URLs ending with /v1 are preserved without doubling /v1
     sync_split_v1 = ModelRegistrySync(
         litellm_url="http://127.0.0.1:4000",
         master_key="sk-test",
-        llama_server_url="http://127.0.0.1:8083",
-        local_strata_url="http://127.0.0.1:8087/v1",
+        llama_server_url="http://127.0.0.1:8083/v1",
+        x570_llm_url="http://127.0.0.1:8087/v1",
+        gx10_llm_url="http://192.168.0.31:8080/v1",
     )
-    assert {m["model_name"]: m for m in sync_split_v1.build_locallama_models()}["local-qwen"]["litellm_params"][
+    assert {m["model_name"]: m for m in sync_split_v1.build_x570_models()}["local-llm"]["litellm_params"][
         "api_base"
     ] == "http://127.0.0.1:8087/v1"
+    assert {m["model_name"]: m for m in sync_split_v1.build_gx10_models()}["gx10-llm"]["litellm_params"][
+        "api_base"
+    ] == "http://192.168.0.31:8080/v1"
 
-    strata = sync_engine.build_strata_models()
-    assert any(m["model_name"] == "strata-qwen" for m in strata)
-    assert any(m["model_name"] == "locallama-strata" for m in strata)
-    assert any(m["model_name"] == "gb10-strata" for m in strata)
-    assert any(m["model_name"] == "strata-qwen-hass" for m in strata)
-    (vision,) = [m for m in strata if m["model_name"] == "strata-qwen-vl"]
-    assert vision["litellm_params"]["model"] == "openai/strata-qwen"
-    assert vision["litellm_params"]["request_timeout"] == 500  # = litellm/config.yaml
-    assert vision["litellm_params"]["api_base"] == strata[0]["litellm_params"]["api_base"]  # the GX10, never cloud
-    assert all(m["model_info"]["supports_vision"] is True for m in strata)
-    sync_engine.strata_server_url = "http://127.0.0.1:8087/v1"
-    strata2 = sync_engine.build_strata_models()
-    assert strata2[0]["litellm_params"]["api_base"] == "http://127.0.0.1:8087/v1"
+    gx10 = sync_engine.build_gx10_models()
+    assert {m["model_name"] for m in gx10} == {
+        "gx10-llm",
+        "gx10-llm-hass",
+        "gx10-llm-vl",
+        "local-llm-hass",
+        "local-llm-vl",
+    }
+    (vision,) = [m for m in gx10 if m["model_name"] == "local-llm-vl"]
+    assert vision["litellm_params"]["model"] == "openai/gx10-llm"
+    assert vision["litellm_params"]["request_timeout"] == 500
+    assert vision["litellm_params"]["api_base"] == gx10[0]["litellm_params"]["api_base"]
+    assert all(m["model_info"]["supports_vision"] is True for m in gx10)
 
     agy = sync_engine.build_agy_models(latest_flash="gemini-3.8-flash")
     assert any(m["model_name"] == "agy-gemini" for m in agy)
@@ -382,14 +385,14 @@ async def test_sync_all_models_success(sync_engine, mock_client):
     info_resp.json.return_value = {
         "data": [
             {
-                "model_name": "locallama-qwen",
+                "model_name": "local-llm",
                 "model_info": {"id": "d1", "db_model": True},
-                "litellm_params": {"model": "openai/local-qwen"},
+                "litellm_params": {"model": "openai/x570-llm"},
             },
             {
-                "model_name": "locallama-qwen",
+                "model_name": "local-llm",
                 "model_info": {"id": "d2", "db_model": True},
-                "litellm_params": {"model": "openai/local-qwen"},
+                "litellm_params": {"model": "openai/x570-llm"},
             },
             {"model_name": "ollama/GPT-5.6 Luna (max)", "model_info": {"id": "stale-1", "db_model": True}},
         ]

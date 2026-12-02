@@ -1,4 +1,4 @@
-"""Benchmark local-qwen-routing classifier against labeled dataset."""
+"""Benchmark local-classifier classifier against labeled dataset."""
 
 import concurrent.futures
 import json
@@ -35,9 +35,9 @@ TIERS = ["agent-simple-core", "agent-medium-core", "agent-complex-core", "agent-
 
 
 def classify(prompt):
-    """Call local-qwen-routing via llama-server."""
+    """Call local-classifier via llama-server."""
     payload = {
-        "model": "local-qwen-routing",
+        "model": "local-classifier",
         "messages": [{"role": "user", "content": PROMPT_TEMPLATE + prompt}],
         "temperature": 0.0,
         "max_tokens": 15,
@@ -57,7 +57,7 @@ def classify(prompt):
 
 
 total = len(dataset.get("prompts", []))
-print(f"Benchmark: local-qwen-routing vs {total} labeled prompts\n")
+print(f"Benchmark: local-classifier vs {total} labeled prompts\n")
 
 # Run classification
 results = []
@@ -180,7 +180,7 @@ out_path = Path(__file__).resolve().parent.parent / "data" / "benchmark_results.
 with open(out_path, "w") as f:
     json.dump(
         {
-            "classifier": "local-qwen-routing",
+            "classifier": "local-classifier",
             "dataset_total": total,
             "overall_accuracy": round(overall, 1),
             "per_tier": {

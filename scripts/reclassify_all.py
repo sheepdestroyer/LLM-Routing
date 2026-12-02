@@ -32,7 +32,7 @@ Request: """
 def classify(prompt):
     """Query the llama-server to classify the prompt complexity with grammar enforcement."""
     payload = {
-        "model": "local-qwen-routing",
+        "model": "local-classifier",
         "messages": [{"role": "user", "content": PROMPT_TEMPLATE + prompt}],
         "max_tokens": 15,
         "temperature": 0,
@@ -58,7 +58,7 @@ with open(data_dir / "classified_dataset.json") as f:
     dataset = json.load(f)
 
 
-print(f"Classifying {len(dataset['prompts'])} prompts with local-qwen-routing (grammar-enforced)...")
+print(f"Classifying {len(dataset['prompts'])} prompts with local-classifier (grammar-enforced)...")
 
 results = []
 for i, item in enumerate(dataset["prompts"]):

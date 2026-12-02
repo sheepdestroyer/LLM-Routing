@@ -1,12 +1,12 @@
-"""Sticky session + slot-overflow + cooldown router for Qwen3.8-Flash-Next (QFN).
+"""Sticky session + slot-overflow + cooldown router for pooled LAN LLM traffic.
 
-Splits chat-pool requests (``strata-qwen``, ``local-qwen``) across x570 local Strata
-(``locallama-qwen``, primary up to ``LOCAL_QWEN_PRIMARY_MAX_SLOTS`` concurrent requests)
-and GX10 Strata (``gb10-strata``, overflow), keeping multi-turn sessions pinned to one
-host via Valkey (``qfn:pin:chat:{session_id}``) with bounded in-memory fallback.
+Splits pooled chat requests (``local-llm``) across x570 (``x570-llm``, primary up to
+``LOCAL_LLM_PRIMARY_MAX_SLOTS`` concurrent requests) and GX10 (``gx10-llm``, overflow),
+keeping multi-turn sessions pinned to one host via Valkey (``qfn:pin:chat:{session_id}``)
+with bounded in-memory fallback.
 
-Home Assistant Assist requests (``local-qwen-hass``) default to GX10 (``strata-qwen-hass``)
-and fail over strictly within the LAN to x570 (``locallama-qwen-hass``).
+Home Assistant Assist requests (``local-llm-hass``) default to GX10 (``gx10-llm-hass``)
+and fail over strictly within the LAN to x570 (``x570-llm-hass``).
 """
 
 from __future__ import annotations
@@ -22,16 +22,16 @@ from urllib.parse import quote
 logger = logging.getLogger("sticky-qfn")
 
 HOSTS: tuple[str, str] = ("x570", "gx10")
-CHAT_POOL_MODELS: frozenset[str] = frozenset({"strata-qwen", "local-qwen"})
-HASS_POOL_MODEL = "local-qwen-hass"
+CHAT_POOL_MODELS: frozenset[str] = frozenset({"local-llm"})
+HASS_POOL_MODEL = "local-llm-hass"
 
 CHAT_TARGETS: dict[str, str] = {
-    "x570": "locallama-qwen",
-    "gx10": "gb10-strata",
+    "x570": "x570-llm",
+    "gx10": "gx10-llm",
 }
 HASS_TARGETS: dict[str, str] = {
-    "gx10": "strata-qwen-hass",
-    "x570": "locallama-qwen-hass",
+    "gx10": "gx10-llm-hass",
+    "x570": "x570-llm-hass",
 }
 
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
@@ -69,15 +69,19 @@ def _peer(host: str) -> str:
     return "gx10" if host == "x570" else "x570"
 
 
-def _env_bool(name: str, default: bool) -> bool:
+def _env_bool(name: str, default: bool, *, legacy_name: str | None = None) -> bool:
     raw = os.getenv(name)
+    if (raw is None or not raw.strip()) and legacy_name:
+        raw = os.getenv(legacy_name)
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() not in _FALSE_VALUES
 
 
-def _env_pos_int(name: str, default: int) -> int:
+def _env_pos_int(name: str, default: int, *, legacy_name: str | None = None) -> int:
     raw = os.getenv(name)
+    if (raw is None or not raw.strip()) and legacy_name:
+        raw = os.getenv(legacy_name)
     if raw is None or not raw.strip():
         return default
     try:
@@ -121,24 +125,24 @@ class StickyQfnRouter:
 
     @property
     def enabled(self) -> bool:
-        """Return whether sticky primary+overflow QFN routing is enabled."""
-        return _env_bool("LOCAL_QWEN_STICKY_ROUTING", True)
+        """Return whether sticky primary+overflow LAN LLM routing is enabled."""
+        return _env_bool("LOCAL_LLM_STICKY_ROUTING", True, legacy_name="LOCAL_QWEN_STICKY_ROUTING")
 
     def primary_max_slots(self) -> int:
         """Return max concurrent chat slots on primary x570 before overflowing to gx10."""
-        return _env_pos_int("LOCAL_QWEN_PRIMARY_MAX_SLOTS", 1)
+        return _env_pos_int("LOCAL_LLM_PRIMARY_MAX_SLOTS", 1, legacy_name="LOCAL_QWEN_PRIMARY_MAX_SLOTS")
 
     def sticky_ttl_seconds(self) -> int:
         """Return sliding session pin TTL in seconds."""
-        return _env_pos_int("LOCAL_QWEN_STICKY_TTL_SECONDS", 1800)
+        return _env_pos_int("LOCAL_LLM_STICKY_TTL_SECONDS", 1800, legacy_name="LOCAL_QWEN_STICKY_TTL_SECONDS")
 
     def cooldown_seconds(self) -> int:
         """Return host cooldown window in seconds after transient failure."""
-        return _env_pos_int("LOCAL_QWEN_COOLDOWN_SECONDS", 60)
+        return _env_pos_int("LOCAL_LLM_COOLDOWN_SECONDS", 60, legacy_name="LOCAL_QWEN_COOLDOWN_SECONDS")
 
     def hass_primary(self) -> str:
         """Return configured primary host for HASS Assist requests ('gx10' or 'x570')."""
-        val = (os.getenv("LOCAL_QWEN_HASS_PRIMARY") or "gx10").strip().lower()
+        val = (os.getenv("LOCAL_LLM_HASS_PRIMARY") or os.getenv("LOCAL_QWEN_HASS_PRIMARY") or "gx10").strip().lower()
         return val if val in HOSTS else "gx10"
 
     def is_cooled_down(self, host: str) -> bool:
