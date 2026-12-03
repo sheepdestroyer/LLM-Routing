@@ -51,6 +51,8 @@ spec:
       value: INFO
     - name: LANGFUSE_HOST
       value: http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER
+    - name: LANGFUSE_OTEL_HOST
+      value: http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER
     - name: LANGFUSE_MEDIA_UPLOAD_ENABLED
       value: 'false'
     - name: LITELLM_MASTER_KEY
@@ -101,8 +103,6 @@ spec:
     - mountPath: /config/.env
       name: env-file
       subPath: effective.env
-    - mountPath: /config/gemini_auth
-      name: gemini-secrets
   # LLM Triage Router — classification + routing gateway
   - args:
     - set -a && . /config/.env && set +a && LITELLM_PORT=LITELLM_PORT_PLACEHOLDER VALKEY_CACHE_PORT=VALKEY_CACHE_PORT_PLACEHOLDER exec uvicorn main:app --host 127.0.0.1 --port ROUTER_PORT_PLACEHOLDER --log-level ${LOG_LEVEL:-warning} --timeout-graceful-shutdown 10
@@ -116,8 +116,6 @@ spec:
       value: /config/litellm_dir/config.yaml
     - name: DATABASE_URL
       value: postgresql://postgres:POSTGRES_PASSWORD_ENCODED_PLACEHOLDER@127.0.0.1:POSTGRES_PORT_PLACEHOLDER/postgres
-    - name: DBUS_SESSION_BUS_ADDRESS
-      value: unix:path=RUN_USER_PLACEHOLDER/bus
     - name: LITELLM_MASTER_KEY
       value: LITELLM_MASTER_KEY_PLACEHOLDER
     - name: LANGFUSE_PUBLIC_KEY
@@ -169,21 +167,8 @@ spec:
       name: litellm-rendered
     - mountPath: /app/data
       name: dataset-data
-    - mountPath: /config/gemini_auth
-      name: gemini-secrets
-    - mountPath: /root/.gemini
-      name: gemini-secrets
     - mountPath: /config/goose_sessions
       name: goose-sessions
-    - mountPath: /usr/local/bin/agy
-      name: agy-bin
-      subPath: agy
-    - mountPath: RUN_USER_PLACEHOLDER/bus
-      name: dbus-socket
-    - mountPath: /root/.local/share/keyrings
-      name: keyring-store
-    - mountPath: RUN_USER_PLACEHOLDER
-      name: xdg-runtime
     - mountPath: /config/.env
       name: env-file
       subPath: effective.env
@@ -539,23 +524,8 @@ spec:
       path: DATA_ROOT_PLACEHOLDER/minio-data
     name: minio-storage
   - hostPath:
-      path: HOME_PLACEHOLDER/.gemini
-    name: gemini-secrets
-  - hostPath:
       path: HOME_PLACEHOLDER/.local/share/goose
     name: goose-sessions
-  - hostPath:
-      path: HOME_PLACEHOLDER/.local/bin
-    name: agy-bin
-  - hostPath:
-      path: RUN_USER_PLACEHOLDER/bus
-    name: dbus-socket
-  - hostPath:
-      path: HOME_PLACEHOLDER/.local/share/keyrings
-    name: keyring-store
-  - hostPath:
-      path: RUN_USER_PLACEHOLDER
-    name: xdg-runtime
   - hostPath:
       path: DATA_ROOT_PLACEHOLDER
     name: env-file

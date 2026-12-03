@@ -517,3 +517,109 @@ async def test_authenticate_client_request_litellm_virtual_key_invalid():
             await _authenticate_client_request(mock_request)
         assert exc_info.value.status_code == 401
         assert "Invalid Authorization token" in exc_info.value.detail
+
+
+@pytest.mark.anyio
+async def test_responses_api_langfuse_edge_cases_and_stream_cancel():
+    """Cover Langfuse non-fatal update/span errors, empty session, mid-stream error, and GeneratorExit."""
+    import router.main as rm
+
+    # 1. Parent update failure + child get_langfuse() returning None + empty session_id
+    mock_parent = MagicMock()
+    mock_parent.update.side_effect = RuntimeError("update boom")
+    mock_lf = MagicMock()
+    mock_lf.create_trace_id.return_value = "trace-edge-1"
+    mock_lf.start_observation.return_value = mock_parent
+
+    ok_resp = MagicMock(status_code=200, headers={"content-type": "application/json"}, content=b'{"id":"r1"}')
+    mock_client = AsyncMock()
+    mock_client.post.return_value = ok_resp
+
+    req = MagicMock()
+    req.json = AsyncMock(return_value={"model": "gpt-4o-mini", "input": "hello"})
+    req.headers = {"content-type": "application/json", "Authorization": "Bearer test-token"}
+
+    with (
+        patch("router.main.extract_or_synthesize_session_id", return_value=""),
+        patch("router.main.get_langfuse", side_effect=[mock_lf, None]),
+        patch("router.main.get_http_client", return_value=mock_client),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
+    ):
+        resp = await responses_api(req)
+        assert resp.status_code == 200
+        assert "X-Session-ID" not in resp.headers
+
+    # 2. Child start_observation fails + streaming GeneratorExit closes spans cleanly
+    async def early_close_stream():
+        yield b'data: {"type":"response.created"}\n\n'
+        yield b'data: {"type":"response.output_text.delta"}\n\n'
+
+    stream_resp = MagicMock(status_code=200)
+    stream_resp.aiter_bytes = early_close_stream
+    stream_resp.aclose = AsyncMock()
+
+    mock_client_stream = MagicMock()
+    mock_client_stream.build_request.return_value = MagicMock()
+    mock_client_stream.send = AsyncMock(return_value=stream_resp)
+
+    mock_lf2 = MagicMock()
+    mock_lf2.create_trace_id.return_value = "trace-edge-2"
+    mock_lf2.start_observation.side_effect = [mock_parent, RuntimeError("child span boom")]
+    mock_parent.reset_mock()
+    mock_parent.update.side_effect = None
+
+    req_stream = MagicMock()
+    req_stream.json = AsyncMock(return_value={"model": "gpt-4o-mini", "input": "hello", "stream": True})
+    req_stream.headers = {"content-type": "application/json", "Authorization": "Bearer test-token"}
+
+    with (
+        patch("router.main.extract_or_synthesize_session_id", return_value=""),
+        patch("router.main.get_langfuse", return_value=mock_lf2),
+        patch("router.main.get_http_client", return_value=mock_client_stream),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
+    ):
+        s_resp = await responses_api(req_stream)
+        assert "X-Session-ID" not in s_resp.headers
+        gen = s_resp.body_iterator
+        await gen.__anext__()
+        await gen.aclose()
+        assert mock_parent.end.called
+
+    # 3. Sticky QFN mid-stream exception invokes on_stream_error and cools down x570
+    rm.sticky_qfn_router.reset()
+
+    class _BrokenSSE:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise RuntimeError("mid-stream boom")
+
+    broken_resp = MagicMock(status_code=200)
+    broken_resp.aiter_bytes = lambda: _BrokenSSE()
+    broken_resp.aclose = AsyncMock()
+    mock_client_broken = MagicMock()
+    mock_client_broken.build_request.return_value = MagicMock()
+    mock_client_broken.send = AsyncMock(return_value=broken_resp)
+
+    req_broken = MagicMock()
+    req_broken.json = AsyncMock(return_value={"model": "local-llm", "input": "hello", "stream": True})
+    req_broken.headers = {"content-type": "application/json", "Authorization": "Bearer test-token"}
+    req_broken.state = MagicMock(auth_key_alias=None, auth_user_id=None)
+
+    with (
+        patch("router.main.get_langfuse", return_value=None),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_http_client", return_value=mock_client_broken),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
+    ):
+        b_resp = await responses_api(req_broken)
+        with pytest.raises(RuntimeError, match="mid-stream boom"):
+            async for _ in b_resp.body_iterator:
+                pass
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is True
+    assert rm.sticky_qfn_router._inflight == {"x570": 0, "gx10": 0}
+    rm.sticky_qfn_router.reset()

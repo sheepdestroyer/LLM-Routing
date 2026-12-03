@@ -67,41 +67,6 @@ async def test_classify_request_truncation_custom_env():
         assert not sent_content.endswith("a" * 11)
 
 
-def test_llm_routing_agy_proxied_to_litellm():
-    """Verify that a request for 'llm-routing-agy' is proxied to LiteLLM with model='llm-routing-agy'."""
-    client = TestClient(app)
-
-    mock_response = MagicMock()
-    mock_response.status_code = 200
-    mock_response.json.return_value = {"choices": [{"message": {"content": "completed response"}}]}
-
-    mock_client = AsyncMock()
-    mock_client.post.return_value = mock_response
-
-    with (
-        patch("router.main.get_http_client", return_value=mock_client),
-        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-key"}),
-    ):
-        payload = {
-            "model": "llm-routing-agy",
-            "messages": [{"role": "user", "content": "hello"}],
-        }
-
-        response = client.post("/v1/chat/completions", json=payload, headers={"Authorization": "Bearer test-key"})
-
-        assert response.status_code == 200
-        assert response.json() == {"choices": [{"message": {"content": "completed response"}}]}
-        assert "x-session-id" in response.headers
-
-        # Verify the outgoing request had model set to llm-routing-agy
-        mock_client.post.assert_called_once()
-        _called_args, called_kwargs = mock_client.post.call_args
-        json_payload = called_kwargs["json"]
-        assert json_payload["model"] == "agy-gemini"
-        assert "session_id" in json_payload["metadata"]
-        assert called_kwargs["headers"]["x-session-id"] == response.headers["x-session-id"]
-
-
 def test_session_id_synthesis_deterministic():
     """Verify Option C1: session ID is deterministically synthesized from initial messages."""
     client = TestClient(app)
@@ -441,40 +406,6 @@ def test_chat_completions_case_insensitive_auth():
         assert response.status_code == 200
 
 
-def test_chat_completions_agy_dual_mode_routing():
-    """Verify that llm-routing-agy and llm-routing-agy-sse route correctly to LiteLLM."""
-    client = TestClient(app)
-    mock_response = MagicMock()
-    mock_response.status_code = 200
-    mock_response.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
-    mock_client = AsyncMock()
-    mock_client.post.return_value = mock_response
-
-    with (
-        patch("router.main.get_http_client", return_value=mock_client),
-        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-key"}),
-    ):
-        # Path A
-        resp_a = client.post(
-            "/v1/chat/completions",
-            json={"model": "agy-gemini", "messages": [{"role": "user", "content": "hi"}]},
-            headers={"Authorization": "Bearer test-key"},
-        )
-        assert resp_a.status_code == 200
-        _called_args, called_kwargs = mock_client.post.call_args
-        assert called_kwargs["json"]["model"] == "agy-gemini"
-
-        # Path B
-        resp_b = client.post(
-            "/v1/chat/completions",
-            json={"model": "agy-gemini-sse", "messages": [{"role": "user", "content": "hi"}]},
-            headers={"Authorization": "Bearer test-key"},
-        )
-        assert resp_b.status_code == 200
-        _called_args, called_kwargs = mock_client.post.call_args
-        assert called_kwargs["json"]["model"] == "agy-gemini-sse"
-
-
 def test_models_endpoint_includes_routing_models():
     """Verify that /v1/models lists injected llm-routing-* auto-routing entrypoints with dynamic defaults."""
     client = TestClient(app)
@@ -492,8 +423,10 @@ def test_models_endpoint_includes_routing_models():
         assert resp.status_code == 200
         models_by_id = {m["id"]: m for m in resp.json()["data"]}
         assert "llm-routing-auto-free" in models_by_id
-        assert "llm-routing-auto-agy" in models_by_id
+        assert "llm-routing-auto-ollama" in models_by_id
         assert "llm-routing-ollama" in models_by_id
+        assert "llm-routing-auto-agy" not in models_by_id
+        assert "llm-routing-auto-agy-ollama" not in models_by_id
         assert models_by_id["llm-routing-auto-free"]["context_length"] == 262144
         assert models_by_id["llm-routing-auto-free"]["max_tokens"] == 262144
         assert models_by_id["llm-routing-auto-free"]["max_input_tokens"] == 262144
@@ -571,8 +504,8 @@ def test_models_endpoint_dynamic_context_normalization():
         # Embedding model with no context fields remains intact
         assert "context_length" not in models_by_id["embedding-model"]
 
-        # Routing models inherit dynamically from strata and ollama
+        # Routing models inherit dynamically from local-llm and ollama
         assert models_by_id["llm-routing-auto-free"]["context_length"] == 262144
         assert models_by_id["llm-routing-auto-free"]["max_tokens"] == 262144
-        assert models_by_id["llm-routing-auto-agy"]["context_length"] == 262144
+        assert "llm-routing-auto-agy" not in models_by_id
         assert models_by_id["llm-routing-ollama"]["context_length"] == 524288

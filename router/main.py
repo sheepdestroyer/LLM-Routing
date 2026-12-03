@@ -575,6 +575,168 @@ def _make_prop_ctx(session_id, user_id):
     )
 
 
+def _extract_trace_user_id(body: dict, request: Request) -> str | None:
+    """Resolve Langfuse trace user_id from request body, header, or authenticated virtual key."""
+    auth_user_id = getattr(request.state, "auth_user_id", None)
+    if not isinstance(auth_user_id, str):
+        auth_user_id = None
+    raw = body.get("user") or request.headers.get("x-user-id") or auth_user_id
+    return str(raw) if raw else None
+
+
+def _start_request_trace(
+    request: Request,
+    *,
+    name: str,
+    client_model: str,
+    user_preview: str,
+    session_id: str,
+    user_id: str | None,
+) -> tuple[str | None, Any, Any]:
+    """Initialize Langfuse parent trace and propagation context for a request (non-fatal)."""
+    lf = get_langfuse()
+    if not lf:
+        return None, None, None
+    langfuse_trace_id = None
+    parent_obs = None
+    prop_ctx = None
+    try:
+        langfuse_trace_id = lf.create_trace_id(seed=str(uuid.uuid4()))
+        prop_ctx = _make_prop_ctx(session_id, user_id)
+        if prop_ctx is not None:
+            prop_ctx.__enter__()
+        metadata: dict[str, Any] = {
+            "client_model": client_model,
+            "environment": os.getenv("ENVIRONMENT", "production"),
+        }
+        if session_id:
+            metadata["session_id"] = session_id
+        if user_id:
+            metadata["user_id"] = user_id
+        auth_key_alias = getattr(request.state, "auth_key_alias", None)
+        if isinstance(auth_key_alias, str) and auth_key_alias:
+            metadata["key_alias"] = auth_key_alias
+        parent_obs = lf.start_observation(
+            trace_context={"trace_id": langfuse_trace_id},
+            name=name,
+            input=user_preview[:200],
+            level="DEFAULT",
+            metadata=metadata,
+        )
+    except Exception as e:
+        logger.warning(f"Langfuse trace init failed (non-fatal): {e}")
+        langfuse_trace_id = None
+        parent_obs = None
+        prop_ctx = _close_prop_ctx(prop_ctx)
+    return langfuse_trace_id, parent_obs, prop_ctx
+
+
+def _inject_langfuse_forward(
+    headers: dict[str, str],
+    body_to_send: dict[str, Any],
+    *,
+    trace_session_id: str,
+    trace_user_id: str | None,
+    langfuse_trace_id: str | None,
+    litellm_span_obj: Any,
+) -> None:
+    """Attach trace/session propagation headers and metadata for LiteLLM."""
+    if trace_session_id:
+        headers["x-session-id"] = trace_session_id
+    if langfuse_trace_id:
+        headers["X-Langfuse-Trace-Id"] = langfuse_trace_id
+        headers["langfuse_existing_trace_id"] = langfuse_trace_id
+        if litellm_span_obj and hasattr(litellm_span_obj, "id") and litellm_span_obj.id:
+            headers["langfuse_parent_observation_id"] = str(litellm_span_obj.id)
+
+    if "metadata" not in body_to_send or not isinstance(body_to_send["metadata"], dict):
+        body_to_send["metadata"] = {}
+    else:
+        body_to_send["metadata"] = dict(body_to_send["metadata"])
+    body_to_send["metadata"]["trace_name"] = "agent-completion"
+    if trace_session_id:
+        body_to_send["metadata"]["session_id"] = trace_session_id
+    if trace_user_id:
+        body_to_send["metadata"]["trace_user_id"] = trace_user_id
+    if langfuse_trace_id:
+        body_to_send["metadata"]["existing_trace_id"] = langfuse_trace_id
+        body_to_send["metadata"]["trace_id"] = langfuse_trace_id
+        if litellm_span_obj and hasattr(litellm_span_obj, "id") and litellm_span_obj.id:
+            body_to_send["metadata"]["parent_observation_id"] = str(litellm_span_obj.id)
+
+
+async def _execute_with_sticky_qfn(
+    request: Request,
+    target_model: str,
+    trace_session_id: str,
+    execute_fn: Callable[..., Any],
+) -> Any:
+    """Dispatch pooled LAN models via StickyQfnRouter or forward directly otherwise."""
+    if not (sticky_qfn_router.enabled and (target_model in CHAT_POOL_MODELS or target_model == HASS_POOL_MODEL)):
+        return await execute_fn(target_model)
+
+    is_chat_pool = target_model in CHAT_POOL_MODELS
+    raw_alias = getattr(request.state, "auth_key_alias", None)
+    raw_uid = getattr(request.state, "auth_user_id", None)
+    pin_tenant = (raw_alias if isinstance(raw_alias, str) and raw_alias else None) or (
+        raw_uid if isinstance(raw_uid, str) and raw_uid else None
+    )
+    pin_session_key = make_pin_session_key(trace_session_id, pin_tenant) if is_chat_pool else None
+    if is_chat_pool:
+        decision, release_primary = await sticky_qfn_router.reserve_chat_route(get_redis(), pin_session_key)
+    else:
+        decision = sticky_qfn_router.select_hass_route()
+        release_primary = sticky_qfn_router.acquire(decision.primary_host)
+    fb_reason = "failover" if is_chat_pool else "hass_failover"
+
+    async def _finalize_success_pin(host: str, release_fn: Callable[[], None]) -> None:
+        try:
+            await sticky_qfn_router.repin(get_redis(), "chat", pin_session_key, host)
+        except BaseException:
+            release_fn()
+            raise
+
+    try:
+        resp = await execute_fn(
+            decision.primary_model,
+            extra_response_headers={
+                "X-LLM-Backend": decision.primary_host,
+                "X-LLM-Route-Reason": decision.reason,
+            },
+            on_release=release_primary,
+            on_stream_error=partial(sticky_qfn_router.mark_transient_failure, decision.primary_host),
+        )
+    except HTTPException as primary_exc:
+        release_primary()
+        if not is_transient_status(primary_exc.status_code):
+            raise
+        sticky_qfn_router.mark_transient_failure(decision.primary_host)
+        release_fallback = sticky_qfn_router.acquire(decision.fallback_host)
+        try:
+            resp = await execute_fn(
+                decision.fallback_model,
+                extra_response_headers={
+                    "X-LLM-Backend": decision.fallback_host,
+                    "X-LLM-Route-Reason": fb_reason,
+                },
+                on_release=release_fallback,
+                on_stream_error=partial(sticky_qfn_router.mark_transient_failure, decision.fallback_host),
+            )
+        except HTTPException as fb_exc:
+            release_fallback()
+            if is_transient_status(fb_exc.status_code):
+                sticky_qfn_router.mark_transient_failure(decision.fallback_host)
+            raise
+        if is_chat_pool:
+            await _finalize_success_pin(decision.fallback_host, release_fallback)
+        else:
+            sticky_qfn_router.record_hass_failover()
+        return resp
+    if is_chat_pool and decision.reason == "failover_cooldown":
+        await _finalize_success_pin(decision.primary_host, release_primary)
+    return resp
+
+
 def extract_or_synthesize_session_id(body: dict, request: Request) -> str:
     """Extract an explicit session ID or synthesize a stable conversation-scoped ID.
 
@@ -586,8 +748,17 @@ def extract_or_synthesize_session_id(body: dict, request: Request) -> str:
         return str(explicit).strip()
 
     messages = body.get("messages") or []
-    auth_alias = getattr(request.state, "auth_key_alias", "") or ""
+    raw_alias = getattr(request.state, "auth_key_alias", None)
+    auth_alias = raw_alias if isinstance(raw_alias, str) else ""
     prefix = f"sess-{auth_alias}" if auth_alias else "sess"
+
+    if not messages:
+        input_field = body.get("input")
+        if isinstance(input_field, str) and input_field.strip():
+            h = hashlib.sha256(f"user:{input_field[:160]}".encode()).hexdigest()[:12]
+            return f"{prefix}-{h}"
+        if isinstance(input_field, list):
+            messages = input_field
 
     if messages and isinstance(messages, list):
         root_parts = []
@@ -599,7 +770,9 @@ def extract_or_synthesize_session_id(body: dict, request: Request) -> str:
                 content = msg.get("content") or ""
                 if isinstance(content, list):
                     content = "".join(
-                        b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+                        b.get("text", "")
+                        for b in content
+                        if isinstance(b, dict) and b.get("type") in ("text", "input_text")
                     )
                 root_parts.append(f"{role}:{str(content)[:160]}")
                 if role == "user":
@@ -672,13 +845,16 @@ async def push_aggregate_scores():
                 },
             ]
             trace_id = lf.create_trace_id(seed=f"aggregate_scores_{int(time.time())}")
-            lf.start_observation(
+            obs = lf.start_observation(
                 trace_context={"trace_id": trace_id},
                 name="push-aggregate-scores",
                 level="DEFAULT",
             )
-            for s in scores:
-                lf.create_score(name=s["name"], value=s["value"], trace_id=trace_id)
+            try:
+                for s in scores:
+                    lf.create_score(name=s["name"], value=s["value"], trace_id=trace_id)
+            finally:
+                obs.end()
             lf.flush()
             logger.info(f"Pushed {len(scores)} aggregate scores to Langfuse (trace_id={trace_id})")
         except Exception as e:
@@ -1588,15 +1764,16 @@ async def _register_langfuse_models_in_db(max_retries: int = 5, retry_delay: flo
 
     langfuse_db_url = raw_db_url.rsplit("/", 1)[0] + "/langfuse"
     query = """
-    INSERT INTO models (id, model_name, match_pattern, unit, input_price, output_price, total_price)
-    VALUES ($1, $2, $3, $4, $5, $6, $7)
+    INSERT INTO models (id, model_name, match_pattern, unit, input_price, output_price, total_price, scope)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, 'LANGFUSE'::"ModelScope")
     ON CONFLICT (id) DO UPDATE SET
       model_name = EXCLUDED.model_name,
       match_pattern = EXCLUDED.match_pattern,
       unit = EXCLUDED.unit,
       input_price = EXCLUDED.input_price,
       output_price = EXCLUDED.output_price,
-      total_price = EXCLUDED.total_price;
+      total_price = EXCLUDED.total_price,
+      scope = EXCLUDED.scope;
     """
 
     for attempt in range(1, max_retries + 1):
@@ -1675,11 +1852,9 @@ async def _periodic_model_sync():
             if litellm_master_key:
                 whisper_url = os.getenv("WHISPER_SERVER_URL", "http://127.0.0.1:8084")
                 classifier_url = os.getenv("LLAMA_CLASSIFIER_URL", "http://127.0.0.1:8086")
-                agy_url = os.getenv("AGY_DAEMON_URL", "http://127.0.0.1:5005")
                 sync_engine = ModelRegistrySync(
                     litellm_url=LITELLM_URL,
                     master_key=litellm_master_key,
-                    agy_daemon_url=agy_url,
                     llama_server_url=LLAMA_SERVER_URL,
                     whisper_server_url=whisper_url,
                     classifier_url=classifier_url,
@@ -1734,11 +1909,9 @@ async def lifespan(app: FastAPI):
         try:
             whisper_url = os.getenv("WHISPER_SERVER_URL", "http://127.0.0.1:8084")
             classifier_url = os.getenv("LLAMA_CLASSIFIER_URL", "http://127.0.0.1:8086")
-            agy_url = os.getenv("AGY_DAEMON_URL", "http://127.0.0.1:5005")
             sync_engine = ModelRegistrySync(
                 litellm_url=LITELLM_URL,
                 master_key=litellm_master_key,
-                agy_daemon_url=agy_url,
                 llama_server_url=LLAMA_SERVER_URL,
                 whisper_server_url=whisper_url,
                 classifier_url=classifier_url,
@@ -2860,17 +3033,6 @@ ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "openrouter-gpt-5.6-luna": 1050000,
     "openrouter-gpt-5.6-luna-max": 1050000,
     "openrouter-auto": 2000000,
-    "llm-routing-agy": 1048576,
-    "llm-routing-agy-sse": 1048576,
-    "agy-sse": 1048576,
-    "agy-gemini": 1048576,
-    "agy-gemini-sse": 1048576,
-    "agy-opus": 200000,
-    "agy-opus-sse": 200000,
-    "agy-sonnet": 200000,
-    "agy-sonnet-sse": 200000,
-    "agy-gptoss": 131072,
-    "agy-gptoss-sse": 131072,
 }
 DEFAULT_ROUTER_CONTEXT_LIMIT = 262144
 
@@ -2952,25 +3114,7 @@ async def proxy_models():
                             "max_tokens": auto_free_ctx,
                         },
                         {
-                            "id": "llm-routing-auto-agy",
-                            "object": "model",
-                            "created": 0,
-                            "owned_by": "llm-routing",
-                            "context_length": auto_free_ctx,
-                            "max_input_tokens": auto_free_ctx,
-                            "max_tokens": auto_free_ctx,
-                        },
-                        {
                             "id": "llm-routing-auto-ollama",
-                            "object": "model",
-                            "created": 0,
-                            "owned_by": "llm-routing",
-                            "context_length": ollama_ctx,
-                            "max_input_tokens": ollama_ctx,
-                            "max_tokens": ollama_ctx,
-                        },
-                        {
-                            "id": "llm-routing-auto-agy-ollama",
                             "object": "model",
                             "created": 0,
                             "owned_by": "llm-routing",
@@ -3171,7 +3315,7 @@ async def responses_api(request: Request):
 
     Proxies requests to LiteLLM's /v1/responses endpoint, performing triage classification
     when an auto model (e.g. llm-routing-auto-free) is requested, while supporting direct models
-    (such as local-llm, local-llm-hass) and tool/streaming executions.
+    (such as local-llm, local-llm-hass) with sticky QFN routing and tool/streaming executions.
     """
     # Enforce client authentication
     await _authenticate_client_request(request)
@@ -3187,9 +3331,7 @@ async def responses_api(request: Request):
 
     AUTO_MODELS = {
         "llm-routing-auto-free",
-        "llm-routing-auto-agy",
         "llm-routing-auto-ollama",
-        "llm-routing-auto-agy-ollama",
     }
 
     last_user_message = ""
@@ -3231,129 +3373,303 @@ async def responses_api(request: Request):
         if isinstance(instructions, str):
             last_user_message = instructions
 
-    target_model = client_model
-    if client_model in AUTO_MODELS or client_model == "llm-routing-ollama":
-        bypass_cache = request.headers.get("x-bypass-cache") == "true"
-        (
-            target_model,
-            triage_latency,
-            was_cache_hit,
-            raw_classification,
-        ) = await classify_request(last_user_message, bypass_cache=bypass_cache)
-        logger.info(f"Responses API Triage decision: Routing to -> '{target_model}'")
+    _trace_session_id = extract_or_synthesize_session_id(body, request)
+    _trace_user_id = _extract_trace_user_id(body, request)
+    _is_streaming = bool(body.get("stream", False))
+    langfuse_trace_id, parent_obs, _prop_ctx = _start_request_trace(
+        request,
+        name=f"triage-responses-{client_model}",
+        client_model=client_model,
+        user_preview=last_user_message,
+        session_id=_trace_session_id,
+        user_id=_trace_user_id,
+    )
 
-    body_to_send = body.copy()
-    body_to_send["model"] = target_model
-
-    litellm_key = _validate_litellm_master_key()
-    headers = {
-        "Authorization": f"Bearer {litellm_key}",
-        "Content-Type": request.headers.get("content-type", "application/json"),
-    }
-
-    is_streaming = body_to_send.get("stream", False)
-    client = get_http_client()
-    url = f"{LITELLM_URL}/v1/responses"
-
-    logger.info(f"Proxying Responses API request for model={target_model} to {url}")
-
-    if is_streaming:
-        req = client.build_request("POST", url, json=body_to_send, headers=headers, timeout=600.0)
-        resp = await client.send(req, stream=True)
-        if resp.status_code != 200:
-            error_body = await resp.aread()
-            await resp.aclose()
-            logger.warning(
-                f"Responses API stream failed ({resp.status_code}): {error_body[:300].decode('utf-8', errors='replace')}"
+    _non_streaming_finalized = False
+    try:
+        target_model = client_model
+        triage_latency = 0.0
+        was_cache_hit = False
+        raw_classification = f"direct ({client_model})"
+        if client_model in AUTO_MODELS or client_model == "llm-routing-ollama":
+            bypass_cache = request.headers.get("x-bypass-cache") == "true"
+            (
+                target_model,
+                triage_latency,
+                was_cache_hit,
+                raw_classification,
+            ) = await classify_request(
+                last_user_message,
+                bypass_cache=bypass_cache,
+                langfuse_trace_id=langfuse_trace_id,
             )
-            raise HTTPException(status_code=resp.status_code, detail="Responses proxy failed")
+            logger.info(f"Responses API Triage decision: Routing to -> '{target_model}'")
 
-        async def response_streamer():
+        if parent_obs:
             try:
-                buffer = ""
-                seen_args_delta = set()
-                seen_args_done = set()
-                async for chunk in resp.aiter_bytes():
-                    buffer += chunk.decode("utf-8", errors="replace")
-                    while "\n" in buffer:
-                        line, buffer = buffer.split("\n", 1)
-                        line_str = line.strip()
-                        if line_str.startswith("data:"):
-                            raw_data = line_str[5:].strip()
-                            if raw_data and raw_data != "[DONE]":
-                                try:
-                                    data_obj = orjson.loads(raw_data)
-                                    event_type = data_obj.get("type")
-                                    if event_type == "response.function_call_arguments.delta":
-                                        item_id = data_obj.get("item_id")
-                                        if item_id:
-                                            seen_args_delta.add(item_id)
-                                    elif event_type == "response.function_call_arguments.done":
-                                        item_id = data_obj.get("item_id")
-                                        if item_id:
-                                            seen_args_done.add(item_id)
-                                    elif event_type == "response.output_item.done":
-                                        item = data_obj.get("item", {})
-                                        if item.get("type") == "function_call":
-                                            item_id = item.get("id")
-                                            args_val = item.get("arguments", "{}") or "{}"
-                                            if item_id and item_id not in seen_args_delta:
-                                                seen_args_delta.add(item_id)
-                                                delta_evt = {
-                                                    "type": "response.function_call_arguments.delta",
-                                                    "item_id": item_id,
-                                                    "delta": args_val,
-                                                    "output_index": 0,
-                                                    "sequence_number": 0,
-                                                }
-                                                yield b"data: " + orjson.dumps(delta_evt) + b"\n\n"
-                                            if item_id and item_id not in seen_args_done:
-                                                seen_args_done.add(item_id)
-                                                done_evt = {
-                                                    "type": "response.function_call_arguments.done",
-                                                    "item_id": item_id,
-                                                    "name": item.get("name", ""),
-                                                    "arguments": args_val,
-                                                    "output_index": 0,
-                                                    "sequence_number": 0,
-                                                }
-                                                yield b"data: " + orjson.dumps(done_evt) + b"\n\n"
-                                except Exception as parse_err:
-                                    logger.warning(f"Failed to parse SSE line: {parse_err}")
-                        yield (line + "\n").encode("utf-8")
-                if buffer:
-                    yield buffer.encode("utf-8")
-            except Exception as stream_err:
-                logger.error(f"Error during Responses API streaming proxy: {stream_err}")
-                raise
-            finally:
-                await resp.aclose()
+                update_meta: dict[str, Any] = {
+                    "triage_latency_ms": round(triage_latency, 2),
+                    "cache_hit": was_cache_hit,
+                }
+                if _trace_session_id:
+                    update_meta["session_id"] = _trace_session_id
+                if _trace_user_id:
+                    update_meta["user_id"] = _trace_user_id
+                parent_obs.update(
+                    output={"tier": target_model, "raw": raw_classification},
+                    metadata=update_meta,
+                )
+            except Exception as e:
+                logger.warning(f"Langfuse trace update failed (non-fatal): {e}")
 
-        return StreamingResponse(response_streamer(), media_type="text/event-stream")
-    else:
+        litellm_key = _validate_litellm_master_key()
+        client = get_http_client()
+        url = f"{LITELLM_URL}/v1/responses"
+
+        async def execute_responses_proxy(
+            model_name: str,
+            *,
+            extra_response_headers: dict[str, str] | None = None,
+            on_release: Callable[[], None] | None = None,
+            on_stream_error: Callable[[], None] | None = None,
+        ):
+            nonlocal _non_streaming_finalized
+            handoff_to_stream = False
+            litellm_span_obj = None
+            try:
+                if langfuse_trace_id:
+                    lf_litellm = get_langfuse()
+                    if lf_litellm:
+                        try:
+                            litellm_span_obj = lf_litellm.start_observation(
+                                trace_context={"trace_id": langfuse_trace_id},
+                                name="litellm-proxy",
+                                input=model_name,
+                                metadata={"model": model_name, "endpoint": "/v1/responses"},
+                                level="DEFAULT",
+                            )
+                        except Exception:
+                            pass
+
+                body_to_send = body.copy()
+                body_to_send["model"] = model_name
+                headers = {
+                    "Authorization": f"Bearer {litellm_key}",
+                    "Content-Type": request.headers.get("content-type", "application/json"),
+                }
+                _inject_langfuse_forward(
+                    headers,
+                    body_to_send,
+                    trace_session_id=_trace_session_id,
+                    trace_user_id=_trace_user_id,
+                    langfuse_trace_id=langfuse_trace_id,
+                    litellm_span_obj=litellm_span_obj,
+                )
+                proxy_start = time.time()
+                logger.info(f"Proxying Responses API request for model={model_name} to {url}")
+
+                if _is_streaming:
+                    req = client.build_request("POST", url, json=body_to_send, headers=headers, timeout=600.0)
+                    resp = await client.send(req, stream=True)
+                    if resp.status_code != 200:
+                        error_body = await resp.aread()
+                        await resp.aclose()
+                        logger.warning(
+                            f"Responses API stream failed ({resp.status_code}): {error_body[:300].decode('utf-8', errors='replace')}"
+                        )
+                        _end_child_span(
+                            litellm_span_obj,
+                            output={"status": resp.status_code, "error": "responses_stream_failed"},
+                            metadata={"status": "failed"},
+                        )
+                        raise HTTPException(status_code=resp.status_code, detail="Responses proxy failed")
+
+                    async def response_streamer():
+                        finalized = False
+                        try:
+                            buffer = ""
+                            seen_args_delta = set()
+                            seen_args_done = set()
+                            async for chunk in resp.aiter_bytes():
+                                buffer += chunk.decode("utf-8", errors="replace")
+                                while "\n" in buffer:
+                                    line, buffer = buffer.split("\n", 1)
+                                    line_str = line.strip()
+                                    if line_str.startswith("data:"):
+                                        raw_data = line_str[5:].strip()
+                                        if raw_data and raw_data != "[DONE]":
+                                            try:
+                                                data_obj = orjson.loads(raw_data)
+                                                event_type = data_obj.get("type")
+                                                if event_type == "response.function_call_arguments.delta":
+                                                    item_id = data_obj.get("item_id")
+                                                    if item_id:
+                                                        seen_args_delta.add(item_id)
+                                                elif event_type == "response.function_call_arguments.done":
+                                                    item_id = data_obj.get("item_id")
+                                                    if item_id:
+                                                        seen_args_done.add(item_id)
+                                                elif event_type == "response.output_item.done":
+                                                    item = data_obj.get("item", {})
+                                                    if item.get("type") == "function_call":
+                                                        item_id = item.get("id")
+                                                        args_val = item.get("arguments", "{}") or "{}"
+                                                        if item_id and item_id not in seen_args_delta:
+                                                            seen_args_delta.add(item_id)
+                                                            delta_evt = {
+                                                                "type": "response.function_call_arguments.delta",
+                                                                "item_id": item_id,
+                                                                "delta": args_val,
+                                                                "output_index": 0,
+                                                                "sequence_number": 0,
+                                                            }
+                                                            yield b"data: " + orjson.dumps(delta_evt) + b"\n\n"
+                                                        if item_id and item_id not in seen_args_done:
+                                                            seen_args_done.add(item_id)
+                                                            done_evt = {
+                                                                "type": "response.function_call_arguments.done",
+                                                                "item_id": item_id,
+                                                                "name": item.get("name", ""),
+                                                                "arguments": args_val,
+                                                                "output_index": 0,
+                                                                "sequence_number": 0,
+                                                            }
+                                                            yield b"data: " + orjson.dumps(done_evt) + b"\n\n"
+                                            except Exception as parse_err:
+                                                logger.warning(f"Failed to parse SSE line: {parse_err}")
+                                    yield (line + "\n").encode("utf-8")
+                            if buffer:
+                                yield buffer.encode("utf-8")
+                            proxy_latency = (time.time() - proxy_start) * 1000.0
+                            _end_child_span(
+                                litellm_span_obj,
+                                output={"model": model_name, "stream": True},
+                                metadata={"latency_ms": proxy_latency},
+                            )
+                            _end_parent_obs(
+                                parent_obs,
+                                output={
+                                    "model": model_name,
+                                    "stream": True,
+                                    "tier": target_model,
+                                    "route": "responses",
+                                },
+                                metadata={"latency_ms": proxy_latency},
+                            )
+                            finalized = True
+                        except Exception as stream_err:
+                            logger.error(f"Error during Responses API streaming proxy: {stream_err}")
+                            if on_stream_error is not None:
+                                on_stream_error()
+                            _end_child_span(
+                                litellm_span_obj,
+                                output={"error": type(stream_err).__name__},
+                                metadata={"status": "failed"},
+                            )
+                            _end_parent_obs(
+                                parent_obs,
+                                output={"error": type(stream_err).__name__, "route": "responses", "stream": True},
+                            )
+                            finalized = True
+                            raise
+                        finally:
+                            if not finalized:
+                                _end_child_span(
+                                    litellm_span_obj,
+                                    output={"error": "cancelled"},
+                                    metadata={"status": "cancelled"},
+                                )
+                                _end_parent_obs(
+                                    parent_obs,
+                                    output={"error": "cancelled", "route": "responses", "stream": True},
+                                )
+                            await resp.aclose()
+                            if on_release is not None:
+                                on_release()
+
+                    stream_headers: dict[str, str] = {}
+                    if extra_response_headers:
+                        stream_headers.update(extra_response_headers)
+                    if _trace_session_id:
+                        stream_headers["X-Session-ID"] = _trace_session_id
+                    streaming_resp = StreamingResponse(
+                        response_streamer(), media_type="text/event-stream", headers=stream_headers or None
+                    )
+                    handoff_to_stream = True
+                    return streaming_resp
+                else:
+                    try:
+                        r = await client.post(
+                            url,
+                            json=body_to_send,
+                            headers=headers,
+                            timeout=600.0,
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to proxy Responses API request: {e}")
+                        _end_child_span(
+                            litellm_span_obj,
+                            output={"error": type(e).__name__},
+                            metadata={"status": "failed"},
+                        )
+                        raise HTTPException(status_code=502, detail="Responses proxy failed") from e
+
+                    if r.status_code != 200:
+                        logger.warning(f"Responses API upstream failed ({r.status_code})")
+                        _end_child_span(
+                            litellm_span_obj,
+                            output={"status": r.status_code, "error": "responses_upstream_failed"},
+                            metadata={"status": "failed"},
+                        )
+                        raise HTTPException(status_code=r.status_code, detail="Responses proxy failed")
+
+                    proxy_latency = (time.time() - proxy_start) * 1000.0
+                    _end_child_span(
+                        litellm_span_obj,
+                        output={"model": model_name},
+                        metadata={"latency_ms": proxy_latency},
+                    )
+                    _end_parent_obs(
+                        parent_obs,
+                        output={"model": model_name, "tier": target_model, "route": "responses"},
+                        metadata={"latency_ms": proxy_latency},
+                    )
+                    _close_prop_ctx(_prop_ctx)
+                    _non_streaming_finalized = True
+
+                    response_headers = dict(r.headers)
+                    for h in [
+                        "content-encoding",
+                        "content-length",
+                        "transfer-encoding",
+                        "connection",
+                    ]:
+                        response_headers.pop(h, None)
+                    if extra_response_headers:
+                        response_headers.update(extra_response_headers)
+                    if _trace_session_id:
+                        response_headers["X-Session-ID"] = _trace_session_id
+                    return Response(
+                        content=r.content,
+                        status_code=r.status_code,
+                        headers=response_headers,
+                    )
+            finally:
+                if not handoff_to_stream and on_release is not None:
+                    on_release()
+
         try:
-            r = await client.post(
-                url,
-                json=body_to_send,
-                headers=headers,
-                timeout=600.0,
-            )
-            response_headers = dict(r.headers)
-            for h in [
-                "content-encoding",
-                "content-length",
-                "transfer-encoding",
-                "connection",
-            ]:
-                response_headers.pop(h, None)
-            return Response(
-                content=r.content,
-                status_code=r.status_code,
-                headers=response_headers,
-            )
-        except Exception as e:
-            logger.error(f"Failed to proxy Responses API request: {e}")
-            raise HTTPException(status_code=502, detail="Responses proxy failed") from e
+            return await _execute_with_sticky_qfn(request, target_model, _trace_session_id, execute_responses_proxy)
+        except HTTPException:
+            _end_parent_obs(parent_obs, output={"error": "responses_failed", "route": "responses"})
+            _close_prop_ctx(_prop_ctx)
+            _non_streaming_finalized = True
+            raise
+    finally:
+        if not _non_streaming_finalized:
+            if not _is_streaming:
+                _end_parent_obs(parent_obs, output={"error": "cancelled", "route": "responses"})
+            _prop_ctx = _close_prop_ctx(_prop_ctx)
 
 
 _last_roster_sync = 0.0
@@ -3387,7 +3703,7 @@ async def chat_completions(request: Request):
     """Handle incoming OpenAI-compatible chat completions requests.
 
     Routes requests dynamically based on triage logic, handling cascading fallbacks,
-    caching, and premium proxying (agy/ollama).
+    caching, and premium proxying (ollama).
 
     Args:
         request: The incoming FastAPI Request object.
@@ -3431,61 +3747,25 @@ async def chat_completions(request: Request):
 
     AUTO_MODELS = {
         "llm-routing-auto-free",
-        "llm-routing-auto-agy",
         "llm-routing-auto-ollama",
-        "llm-routing-auto-agy-ollama",
     }
 
     client_model = _resolve_key_alias(request, body.get("model", "llm-routing-auto-free"))
 
     # Extract or synthesize session_id and user_id for Langfuse tracing
     _trace_session_id = extract_or_synthesize_session_id(body, request)
-    _trace_user_id = (
-        body.get("user") or request.headers.get("x-user-id") or getattr(request.state, "auth_user_id", None)
-    )
-    if _trace_user_id:
-        _trace_user_id = str(_trace_user_id)
+    _trace_user_id = _extract_trace_user_id(body, request)
 
     # --- Langfuse parent trace: create early so child spans can reference it ---
-    langfuse_trace_id = None
-    parent_obs = None
-    _prop_ctx = None
     _is_streaming = body.get("stream", False)
-    lf = get_langfuse()
-    if lf:
-        try:
-            langfuse_trace_id = lf.create_trace_id(seed=str(uuid.uuid4()))
-            # Trace-level session_id/user_id via Langfuse's propagate_attributes: only spans
-            # started inside the context carry them (triage, classifier, litellm-proxy), so it
-            # is entered here for streaming requests too. It is exited in this task, before
-            # chat_completions returns (the finally below), never in the stream generator:
-            # OpenTelemetry contextvars are task-isolated, and the generator starts no span.
-            _prop_ctx = _make_prop_ctx(_trace_session_id, _trace_user_id)
-            if _prop_ctx is not None:
-                _prop_ctx.__enter__()
-            metadata = {
-                "client_model": client_model,
-                "environment": os.getenv("ENVIRONMENT", "production"),
-            }
-            if _trace_session_id:
-                metadata["session_id"] = _trace_session_id
-            if _trace_user_id:
-                metadata["user_id"] = _trace_user_id
-            auth_key_alias = getattr(request.state, "auth_key_alias", None)
-            if auth_key_alias:
-                metadata["key_alias"] = str(auth_key_alias)
-            parent_obs = lf.start_observation(
-                trace_context={"trace_id": langfuse_trace_id},
-                name=f"triage-{client_model}",
-                input=last_user_message[:200],
-                level="DEFAULT",
-                metadata=metadata,
-            )
-        except Exception as e:
-            logger.warning(f"Langfuse trace init failed (non-fatal): {e}")
-            langfuse_trace_id = None
-            parent_obs = None
-            _prop_ctx = _close_prop_ctx(_prop_ctx)
+    langfuse_trace_id, parent_obs, _prop_ctx = _start_request_trace(
+        request,
+        name=f"triage-{client_model}",
+        client_model=client_model,
+        user_preview=last_user_message,
+        session_id=_trace_session_id,
+        user_id=_trace_user_id,
+    )
 
     try:
         _non_streaming_finalized = False
@@ -3549,67 +3829,20 @@ async def chat_completions(request: Request):
                 logger.warning(f"Langfuse trace update failed (non-fatal): {e}")
 
         # --- PREMIUM PROXY ROUTES ---
-        # agy: triggered unconditionally for llm-routing-agy (direct).
-        #      For AUTO models: only triggered when classifier picks agent-advanced-core
-        #      or agent-reasoning-core.
-        #      Reasoning tier → gemini-3.8-flash (single tier, low thinking)
-        #      Advanced tier → gemini-3.8-flash → claude-opus-4.6 (full 2-tier chain)
-        #      Proxied via LiteLLM to host agy daemon on port 5005.
         # ollama: triggered unconditionally for llm-routing-ollama (direct).
-        #      For AUTO models: only triggered when classifier picks agent-advanced-core
-        #      or agent-reasoning-core.
-        #      Reasoning tier → deepseek-v4-flash (lighter, faster)
-        #      Advanced tier → deepseek-v4-pro (full power)
+        #      For AUTO models: only triggered when classifier picks agent-advanced-core,
+        #      agent-reasoning-core, or agent-complex-core.
+        #      Reasoning/Advanced tier → deepseek-v4-pro; Complex/below → deepseek-v4-flash
         #      Proxied to LiteLLM as ollama-deepseek-v4-* — LiteLLM handles the
         #      native Ollama API call via its built-in ollama_chat provider.
-        # Classification gating (2026-06-16): auto models skip premium proxies entirely
-        # unless classified as advanced or reasoning, avoiding 4-minute agy timeouts on
-        # simple/medium/complex prompts that the fast OpenRouter free tier handles better.
 
-        should_try_agy = client_model in (
-            "llm-routing-agy",
-            "llm-routing-agy-sse",
-            "agy-sse",
-            "agy-gemini",
-            "agy-gemini-sse",
-            "agy-opus",
-            "agy-opus-sse",
-            "agy-sonnet",
-            "agy-sonnet-sse",
-            "agy-gptoss",
-            "agy-gptoss-sse",
-        ) or (
-            client_model in ("llm-routing-auto-agy", "llm-routing-auto-agy-ollama")
-            and target_model in ("agent-advanced-core", "agent-reasoning-core")
-        )
         should_try_ollama = (
             client_model == "llm-routing-ollama"  # always try (will map to flash for complex/below)
             or (
-                client_model in ("llm-routing-auto-ollama", "llm-routing-auto-agy-ollama")
+                client_model == "llm-routing-auto-ollama"
                 and target_model in ("agent-advanced-core", "agent-reasoning-core", "agent-complex-core")
             )
         )
-
-        # --- AGY PROXY (via LiteLLM) ---
-        # LiteLLM routes llm-routing-agy to host_agy_daemon (:5005) with native fallbacks
-        # (gemini-3.8-flash -> claude-opus-4.6 -> agent-advanced-core -> openrouter-auto).
-        # We proxy to LiteLLM with appropriate model name.
-        if should_try_agy:
-            if client_model in ("agy-gemini-sse", "llm-routing-agy-sse", "agy-sse"):
-                target_model = "agy-gemini-sse"
-            elif client_model in (
-                "agy-gemini",
-                "agy-opus",
-                "agy-opus-sse",
-                "agy-sonnet",
-                "agy-sonnet-sse",
-                "agy-gptoss",
-                "agy-gptoss-sse",
-            ):
-                target_model = client_model
-            else:
-                target_model = "agy-gemini"
-            logger.info(f"agy route: proxying to LiteLLM as model={target_model}")
 
         original_target_model = target_model
 
@@ -3618,7 +3851,7 @@ async def chat_completions(request: Request):
         # We just proxy to LiteLLM with the appropriate model name.
         # LiteLLM's fallback chain handles failures.
         if should_try_ollama:
-            if client_model in ("llm-routing-auto-ollama", "llm-routing-auto-agy-ollama"):
+            if client_model == "llm-routing-auto-ollama":
                 if target_model in ("agent-advanced-core", "agent-reasoning-core"):
                     target_model = "ollama-deepseek-v4-pro"
                 elif target_model == "agent-complex-core":  # pragma: no cover
@@ -3629,7 +3862,6 @@ async def chat_completions(request: Request):
                 else:
                     target_model = "ollama-deepseek-v4-flash"
             else:  # pragma: no cover
-                # Fallback (e.g. if LiteLLM fallback loops back with model: llm-routing-ollama)
                 if target_model in ("agent-advanced-core", "agent-reasoning-core"):
                     target_model = "ollama-deepseek-v4-pro"
                 else:
@@ -3688,13 +3920,6 @@ async def chat_completions(request: Request):
 
                 client = get_http_client()
                 headers = {"Authorization": f"Bearer {backend_api_key}"}
-                if _trace_session_id:
-                    headers["x-session-id"] = _trace_session_id
-                if langfuse_trace_id:
-                    headers["X-Langfuse-Trace-Id"] = langfuse_trace_id
-                    headers["langfuse_existing_trace_id"] = langfuse_trace_id
-                    if litellm_span_obj and hasattr(litellm_span_obj, "id") and litellm_span_obj.id:
-                        headers["langfuse_parent_observation_id"] = str(litellm_span_obj.id)
 
                 # Handle streaming vs non-streaming proxying (LiteLLM handles fallback internally)
                 proxy_start = time.time()
@@ -3730,22 +3955,14 @@ async def chat_completions(request: Request):
                     logger.warning(f"Pre-screening failed (non-fatal): {e}")
                     body_to_send = body.copy()
                     body_to_send["model"] = model_name
-                if "metadata" not in body_to_send or not isinstance(body_to_send["metadata"], dict):
-                    body_to_send["metadata"] = {}
-                else:
-                    # Deep-copy to avoid mutating original body's metadata
-                    # during fallback retries (shallow copy shares the dict)
-                    body_to_send["metadata"] = dict(body_to_send["metadata"])
-                body_to_send["metadata"]["trace_name"] = "agent-completion"
-                if _trace_session_id:
-                    body_to_send["metadata"]["session_id"] = _trace_session_id
-                if _trace_user_id:
-                    body_to_send["metadata"]["trace_user_id"] = _trace_user_id
-                if langfuse_trace_id:
-                    body_to_send["metadata"]["existing_trace_id"] = langfuse_trace_id
-                    body_to_send["metadata"]["trace_id"] = langfuse_trace_id
-                    if litellm_span_obj and hasattr(litellm_span_obj, "id") and litellm_span_obj.id:
-                        body_to_send["metadata"]["parent_observation_id"] = str(litellm_span_obj.id)
+                _inject_langfuse_forward(
+                    headers,
+                    body_to_send,
+                    trace_session_id=_trace_session_id,
+                    trace_user_id=_trace_user_id,
+                    langfuse_trace_id=langfuse_trace_id,
+                    litellm_span_obj=litellm_span_obj,
+                )
 
                 if body.get("stream", False):
                     logger.info(f"Proxying streaming to LiteLLM as model={model_name}")
@@ -3998,10 +4215,7 @@ async def chat_completions(request: Request):
             if now_mono < _ollama_cooldown_until:
                 remaining = int(_ollama_cooldown_until - now_mono)
                 logger.warning(f"⏳ Ollama cooldown active ({remaining}s remaining), skipping {target_model}")
-                if client_model in (
-                    "llm-routing-auto-ollama",
-                    "llm-routing-auto-agy-ollama",
-                ):
+                if client_model == "llm-routing-auto-ollama":
                     # Auto mode: silently fall through to the free tier
                     logger.info(f"Auto-mode fallback: {target_model} → {original_target_model} (Ollama cooled down)")
                     try:
@@ -4034,10 +4248,7 @@ async def chat_completions(request: Request):
                     _ollama_cooldown_until = time.monotonic() + OLLAMA_COOLDOWN_SECONDS
                     await save_cooldowns_to_valkey()
                     logger.error(f"🧊 Ollama failed ({e.status_code}), activating {OLLAMA_COOLDOWN_SECONDS}s cooldown")
-                if client_model in (
-                    "llm-routing-auto-ollama",
-                    "llm-routing-auto-agy-ollama",
-                ):
+                if client_model == "llm-routing-auto-ollama":
                     if is_transient:
                         logger.warning(
                             f"Ollama proxy failed ({e.detail}), falling back to free tier {original_target_model}"
@@ -4081,10 +4292,7 @@ async def chat_completions(request: Request):
                 _ollama_cooldown_until = time.monotonic() + OLLAMA_COOLDOWN_SECONDS
                 await save_cooldowns_to_valkey()
                 logger.error(f"🧊 Ollama unexpected error ({e}), activating {OLLAMA_COOLDOWN_SECONDS}s cooldown")
-                if client_model in (
-                    "llm-routing-auto-ollama",
-                    "llm-routing-auto-agy-ollama",
-                ):
+                if client_model == "llm-routing-auto-ollama":
                     logger.warning(f"Ollama proxy error ({e}), falling back to free tier {original_target_model}")
                     try:
                         return await execute_proxy(original_target_model)
@@ -4100,72 +4308,9 @@ async def chat_completions(request: Request):
                     _close_prop_ctx(_prop_ctx)
                     _non_streaming_finalized = True
                     raise HTTPException(status_code=429, detail="Ollama backend rate limited/unavailable") from e
-        elif sticky_qfn_router.enabled and (target_model in CHAT_POOL_MODELS or target_model == HASS_POOL_MODEL):
-            is_chat_pool = target_model in CHAT_POOL_MODELS
-            pin_tenant = getattr(request.state, "auth_key_alias", None) or getattr(request.state, "auth_user_id", None)
-            pin_session_key = make_pin_session_key(_trace_session_id, pin_tenant) if is_chat_pool else None
-            if is_chat_pool:
-                decision, release_primary = await sticky_qfn_router.reserve_chat_route(get_redis(), pin_session_key)
-            else:
-                decision = sticky_qfn_router.select_hass_route()
-                release_primary = sticky_qfn_router.acquire(decision.primary_host)
-            fb_reason = "failover" if is_chat_pool else "hass_failover"
-
-            async def _finalize_success_pin(host: str, release_fn: Callable[[], None]) -> None:
-                try:
-                    await sticky_qfn_router.repin(get_redis(), "chat", pin_session_key, host)
-                except BaseException:
-                    release_fn()
-                    raise
-
-            try:
-                try:
-                    resp = await execute_proxy(
-                        decision.primary_model,
-                        extra_response_headers={
-                            "X-LLM-Backend": decision.primary_host,
-                            "X-LLM-Route-Reason": decision.reason,
-                        },
-                        on_release=release_primary,
-                        on_stream_error=partial(sticky_qfn_router.mark_transient_failure, decision.primary_host),
-                    )
-                except HTTPException as primary_exc:
-                    release_primary()
-                    if not is_transient_status(primary_exc.status_code):
-                        raise
-                    sticky_qfn_router.mark_transient_failure(decision.primary_host)
-                    release_fallback = sticky_qfn_router.acquire(decision.fallback_host)
-                    try:
-                        resp = await execute_proxy(
-                            decision.fallback_model,
-                            extra_response_headers={
-                                "X-LLM-Backend": decision.fallback_host,
-                                "X-LLM-Route-Reason": fb_reason,
-                            },
-                            on_release=release_fallback,
-                            on_stream_error=partial(sticky_qfn_router.mark_transient_failure, decision.fallback_host),
-                        )
-                    except HTTPException as fb_exc:
-                        release_fallback()
-                        if is_transient_status(fb_exc.status_code):
-                            sticky_qfn_router.mark_transient_failure(decision.fallback_host)
-                        raise
-                    if is_chat_pool:
-                        await _finalize_success_pin(decision.fallback_host, release_fallback)
-                    else:
-                        sticky_qfn_router.record_hass_failover()
-                    return resp
-                if is_chat_pool and decision.reason == "failover_cooldown":
-                    await _finalize_success_pin(decision.primary_host, release_primary)
-                return resp
-            except HTTPException:
-                _end_parent_obs(parent_obs, output={"error": "all_backends_failed", "route": "sticky_qfn"})
-                _close_prop_ctx(_prop_ctx)
-                _non_streaming_finalized = True
-                raise
         else:
             try:
-                return await execute_proxy(target_model)
+                return await _execute_with_sticky_qfn(request, target_model, _trace_session_id, execute_proxy)
             except HTTPException:
                 _end_parent_obs(parent_obs, output={"error": "all_backends_failed", "route": "default_proxy"})
                 _close_prop_ctx(_prop_ctx)
@@ -4875,11 +5020,9 @@ async def admin_sync_models(
     if not metadata_only and not dry_run:
         whisper_url = os.getenv("WHISPER_SERVER_URL", "http://127.0.0.1:8084")
         classifier_url = os.getenv("LLAMA_CLASSIFIER_URL", "http://127.0.0.1:8086")
-        agy_url = os.getenv("AGY_DAEMON_URL", "http://127.0.0.1:5005")
         sync_engine = ModelRegistrySync(
             litellm_url=LITELLM_URL,
             master_key=litellm_master_key,
-            agy_daemon_url=agy_url,
             llama_server_url=LLAMA_SERVER_URL,
             whisper_server_url=whisper_url,
             classifier_url=classifier_url,

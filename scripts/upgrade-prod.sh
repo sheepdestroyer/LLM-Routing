@@ -6,8 +6,7 @@
 #   2. Check out a clean copy of that tag to a temp dir
 #   3. Rsync runtime files (pod.yaml, start-stack.sh, quadlets/, litellm/, router/, scripts/)
 #      into ~/prod/LLM-Routing — data/, backups/, and .env are NEVER touched
-#   4. Restart the host units whose files changed (HOST_UNITS: agy-daemon.service runs
-#      scripts/host_agy_daemon.py on the host, outside the pod, and keeps the code it started with)
+#   4. Restart any host units whose files changed (HOST_UNITS)
 #   5. Redeploy with start-stack.sh --pull (pulls latest container images), then handle the
 #      unit files it regenerated (daemon-reload, restart unless it restarted the unit itself)
 #
@@ -43,7 +42,7 @@ TAG=""
 # systemd user units that run files of PROD_DIR on the host. A running process keeps the code it
 # started with, so a unit is restarted when one of its files or its unit file (written by
 # start-stack.sh, prod namespace) changed. Entry: "<unit>:<file>[,<file>...]", relative to PROD_DIR.
-HOST_UNITS=("agy-daemon.service:scripts/host_agy_daemon.py")
+HOST_UNITS=()
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 # "<sha256> <path>" per tracked file: the content its unit last started with ("unknown": a running
 # unit older than the file). A digest advances only once the unit runs the new content (restarted

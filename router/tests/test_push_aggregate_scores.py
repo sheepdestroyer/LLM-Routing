@@ -45,6 +45,7 @@ async def test_push_aggregate_scores_success():
         assert mock_sleep.call_count == 2
         mock_lf.create_trace_id.assert_called_once()
         mock_lf.start_observation.assert_called_once()
+        mock_lf.start_observation.return_value.end.assert_called_once()
 
         # Dynamically verify pushed score names and values derived from mock_stats
         pushed_scores = {kwargs["name"]: kwargs["value"] for _, kwargs in mock_lf.create_score.call_args_list}

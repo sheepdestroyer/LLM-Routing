@@ -19,23 +19,46 @@ def _fallback_closure(config, start):
     return seen
 
 
-def test_agy_gemini_fallbacks_are_local_only_and_ordered():
+RETIRED_AGY_MODELS = {
+    "agy-gemini",
+    "agy-gemini-sse",
+    "agy-opus",
+    "agy-opus-sse",
+    "agy-sonnet",
+    "agy-sonnet-sse",
+    "agy-gptoss",
+    "agy-gptoss-sse",
+    "llm-routing-agy",
+    "llm-routing-agy-sse",
+    "agy-sse",
+}
+
+
+def test_agy_models_retired_and_agent_tiers_avoid_x570_slot():
     config = yaml.safe_load((Path(__file__).resolve().parents[1] / "litellm/config.yaml").read_text())
-    matches = [entry["agy-gemini"] for entry in config["litellm_settings"]["fallbacks"] if "agy-gemini" in entry]
-    assert matches == [["local-llm"]]
+    public = set(config["litellm_settings"]["public_model_groups"])
+    assert not (RETIRED_AGY_MODELS & public)
     fallbacks = {name: targets for entry in config["litellm_settings"]["fallbacks"] for name, targets in entry.items()}
+    assert not (RETIRED_AGY_MODELS & set(fallbacks))
+    assert not (RETIRED_AGY_MODELS & {d["model_name"] for d in config["model_list"]})
+    assert {"local-llm", "x570-llm", "gx10-llm"} <= public
     assert fallbacks["local-llm"] == ["gx10-llm"]
     assert "gx10-llm" not in fallbacks
     assert "x570-llm" not in fallbacks
-    assert {"local-llm", "x570-llm", "gx10-llm"} <= set(config["litellm_settings"]["public_model_groups"])
 
-
-def test_agy_opus_fallbacks_are_gemini_then_local_only():
-    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "litellm/config.yaml").read_text())
-    matches = [entry["agy-opus"] for entry in config["litellm_settings"]["fallbacks"] if "agy-opus" in entry]
-    assert matches == [["agy-gemini", "local-llm"]]
-    fallbacks = {name: targets for entry in config["litellm_settings"]["fallbacks"] for name, targets in entry.items()}
-    assert "agy-opus" not in fallbacks["agy-gemini"]
+    # agent-*-core groups must have no static x570-llm deployment and keep valid fallbacks
+    agent_tiers = (
+        "agent-simple-core",
+        "agent-medium-core",
+        "agent-complex-core",
+        "agent-reasoning-core",
+        "agent-advanced-core",
+    )
+    assert not any(d["model_name"] in agent_tiers for d in config["model_list"])
+    for tier in agent_tiers:
+        assert tier in public
+        assert {"ollama-deepseek-v4-pro", "openrouter-auto"} <= set(fallbacks[tier])
+        assert "x570-llm" not in fallbacks[tier]
 
 
 def test_local_llm_fallback_closure_stays_local():

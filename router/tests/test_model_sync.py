@@ -2,7 +2,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 import os
 import httpx
-from router.model_sync import ModelRegistrySync, ModelInfoFetchError
+from router.model_sync import DEPRECATED_MODEL_NAMES, ModelRegistrySync, ModelInfoFetchError
 
 
 @pytest.fixture
@@ -15,7 +15,6 @@ def sync_engine(mock_client):
     return ModelRegistrySync(
         litellm_url="http://test-litellm:4000",
         master_key="sk-test-key",
-        agy_daemon_url="http://test-agy:5005",
         llama_server_url="http://test-llama:8083",
         whisper_server_url="http://test-whisper:8084",
         classifier_url="http://test-classifier:8086",
@@ -158,35 +157,21 @@ async def test_remove_stale_models_errors(sync_engine, mock_client):
     assert removed == 0
 
 
-@pytest.mark.asyncio
-async def test_discover_agy_latest_flash(sync_engine, mock_client):
-    mock_resp = MagicMock(status_code=200)
-    mock_resp.json.return_value = {
-        "status": "ok",
-        "models": [
-            {"id": "gemini-3.6-flash-low"},
-            {"id": "gemini-3.7-flash-medium"},
-            {"id": "gemini-3.8-flash-high"},
-            {"id": "gemini-3.10-flash-high"},  # Double-digit minor version
-            {"id": "claude-opus-4-6-thinking"},
-        ],
+def test_deprecated_model_names_include_retired_agy_models():
+    expected_retired = {
+        "agy-gemini",
+        "agy-gemini-sse",
+        "agy-opus",
+        "agy-opus-sse",
+        "agy-sonnet",
+        "agy-sonnet-sse",
+        "agy-gptoss",
+        "agy-gptoss-sse",
+        "llm-routing-agy",
+        "llm-routing-agy-sse",
+        "agy-sse",
     }
-    mock_client.get.return_value = mock_resp
-
-    latest = await sync_engine.discover_agy_latest_flash()
-    assert latest == "gemini-3.10-flash"
-
-
-@pytest.mark.asyncio
-async def test_discover_agy_latest_flash_fallback(sync_engine, mock_client):
-    mock_client.get.side_effect = Exception("Connection error")
-    latest = await sync_engine.discover_agy_latest_flash()
-    assert latest == "gemini-3.8-flash"
-
-    mock_client.get.side_effect = None
-    mock_client.get.return_value = MagicMock(status_code=500)
-    latest_500 = await sync_engine.discover_agy_latest_flash()
-    assert latest_500 == "gemini-3.8-flash"
+    assert expected_retired <= set(DEPRECATED_MODEL_NAMES)
 
 
 def test_build_model_suites(sync_engine):
@@ -241,15 +226,6 @@ def test_build_model_suites(sync_engine):
     assert vision["litellm_params"]["api_base"] == gx10[0]["litellm_params"]["api_base"]
     assert all(m["model_info"]["supports_vision"] is True for m in gx10)
 
-    agy = sync_engine.build_agy_models(latest_flash="gemini-3.8-flash")
-    assert any(m["model_name"] == "agy-gemini" for m in agy)
-    assert any(m["model_name"] == "agy-gemini-sse" for m in agy)
-    assert any(m["model_name"] == "llm-routing-agy" for m in agy)
-    assert any(m["model_name"] == "llm-routing-agy-sse" for m in agy)
-    assert any(m["model_name"] == "agy-sse" for m in agy)
-    assert any(m["model_name"] == "agy-opus" for m in agy)
-    assert any(m["model_name"] == "agy-gptoss" for m in agy)
-
     ollama = sync_engine.build_ollama_models()
     assert any(m["model_name"] == "ollama-deepseek-v4-pro" for m in ollama)
     assert any(m["model_name"] == "ollama-deepseek-v4-flash" for m in ollama)
@@ -258,7 +234,7 @@ def test_build_model_suites(sync_engine):
     assert any(m["model_name"] == "openrouter-auto" for m in openrouter)
     assert any(m["model_name"] == "openrouter-gpt-5.6-luna" for m in openrouter)
 
-    aliases = sync_engine.build_legacy_aliases(latest_flash="gemini-3.8-flash")
+    aliases = sync_engine.build_legacy_aliases()
     assert aliases == []
 
 
@@ -397,10 +373,7 @@ async def test_sync_all_models_success(sync_engine, mock_client):
             {"model_name": "ollama/GPT-5.6 Luna (max)", "model_info": {"id": "stale-1", "db_model": True}},
         ]
     }
-    agy_resp = MagicMock(status_code=200)
-    agy_resp.json.return_value = {"models": [{"id": "gemini-3.8-flash-high"}]}
-
-    mock_client.get.side_effect = [info_resp, agy_resp, info_resp, info_resp]
+    mock_client.get.side_effect = [info_resp, info_resp, info_resp]
     mock_client.post.return_value = MagicMock(status_code=200)
 
     stats = await sync_engine.sync_all_models()

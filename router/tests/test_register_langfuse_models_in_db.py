@@ -27,6 +27,8 @@ async def test_register_langfuse_models_in_db_success():
             # SQL statement is arg 0, followed by parameters
             sql, call_id, call_name, call_pattern, call_unit, call_in_p, call_out_p, call_tot_p = executed_args
             assert "INSERT INTO models" in sql
+            assert "scope" in sql
+            assert "'LANGFUSE'::\"ModelScope\"" in sql
             assert call_id == m_id
             assert call_name == m_name
             assert call_pattern == m_pattern

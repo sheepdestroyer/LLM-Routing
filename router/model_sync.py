@@ -4,7 +4,6 @@ Unifies model naming under clean generic & server-scoped conventions:
   - local-llm / local-llm-vl / local-llm-hass (pooled LAN routes, strictly LAN-only)
   - x570-llm* / gx10-llm* (direct single-host LAN endpoints, no cross-host fallback)
   - local-classifier / local-embed / local-stt (local utility backends)
-  - agy-* (host agy daemon, auto-discovering latest Gemini & vendor models)
   - ollama-* (Ollama cloud/local models)
   - openrouter-* (OpenRouter models)
 
@@ -25,7 +24,6 @@ import hmac
 import json
 import logging
 import os
-import re
 from typing import Any
 from urllib.parse import quote
 
@@ -61,6 +59,17 @@ DEPRECATED_MODEL_NAMES = [
     "whisper-1",
     "gpt-4o",
     "gpt-4o-mini",
+    "agy-gemini",
+    "agy-gemini-sse",
+    "agy-opus",
+    "agy-opus-sse",
+    "agy-sonnet",
+    "agy-sonnet-sse",
+    "agy-gptoss",
+    "agy-gptoss-sse",
+    "llm-routing-agy",
+    "llm-routing-agy-sse",
+    "agy-sse",
 ]
 
 
@@ -137,7 +146,6 @@ class ModelRegistrySync:
         self,
         litellm_url: str,
         master_key: str,
-        agy_daemon_url: str = "http://127.0.0.1:5005",
         llama_server_url: str = "http://127.0.0.1:8083",
         whisper_server_url: str = "http://127.0.0.1:8084",
         classifier_url: str = "http://127.0.0.1:8086",
@@ -149,7 +157,6 @@ class ModelRegistrySync:
     ) -> None:
         self.litellm_url = litellm_url.rstrip("/")
         self.master_key = master_key
-        self.agy_daemon_url = agy_daemon_url.rstrip("/")
         self.llama_server_url = llama_server_url.rstrip("/")
         self.whisper_server_url = whisper_server_url.rstrip("/")
         self.classifier_url = classifier_url.rstrip("/")
@@ -301,32 +308,6 @@ class ModelRegistrySync:
                 except Exception as e:
                     logger.warning(f"Exception deleting deprecated model '{name}': {e}")
         return removed
-
-    async def discover_agy_latest_flash(self) -> str:
-        """Query agy-daemon /models to discover the latest available Gemini Flash model."""
-        client = await self._get_client()
-        fallback_model = "gemini-3.8-flash"
-        try:
-            resp = await client.get(f"{self.agy_daemon_url}/models", timeout=5.0)
-            if resp.status_code != 200:
-                return fallback_model
-            data = resp.json()
-            models = data.get("models", [])
-            flash_versions: list[tuple[tuple[int, ...], str]] = []
-            for m in models:
-                mid = m.get("id", "")
-                match = re.search(r"gemini-(\d+(?:\.\d+)+)-flash", mid)
-                if match:
-                    ver_tuple = tuple(int(x) for x in match.group(1).split("."))
-                    flash_versions.append((ver_tuple, f"gemini-{match.group(1)}-flash"))
-            if flash_versions:
-                flash_versions.sort(key=lambda x: x[0], reverse=True)
-                latest = flash_versions[0][1]
-                logger.info(f"Discovered latest Gemini Flash version from agy daemon: {latest}")
-                return latest
-        except Exception as e:
-            logger.debug(f"Unable to discover agy models (using fallback {fallback_model}): {e}")
-        return fallback_model
 
     def build_x570_models(self) -> list[dict[str, Any]]:
         """Build model definitions for the x570 inference server (Strata on dual RTX 3090)."""
@@ -569,210 +550,6 @@ class ModelRegistrySync:
             },
         ]
 
-    def build_agy_models(self, latest_flash: str = "gemini-3.8-flash") -> list[dict[str, Any]]:
-        """Build model definitions for agy daemon, updating Flash to latest discovered version."""
-        agy_base = self.agy_daemon_url if self.agy_daemon_url.endswith("/v1") else f"{self.agy_daemon_url}/v1"
-        return [
-            {
-                "model_name": "agy-gemini",
-                "litellm_params": {
-                    "model": f"openai/{latest_flash}",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 1048576,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "llm-routing-agy",
-                "litellm_params": {
-                    "model": f"openai/{latest_flash}",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 1048576,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "agy-gemini-sse",
-                "litellm_params": {
-                    "model": f"openai/{latest_flash}-sse",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 1048576,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": False,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "llm-routing-agy-sse",
-                "litellm_params": {
-                    "model": f"openai/{latest_flash}-sse",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 1048576,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": False,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "agy-sse",
-                "litellm_params": {
-                    "model": f"openai/{latest_flash}-sse",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 1048576,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": False,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "agy-opus",
-                "litellm_params": {
-                    "model": "openai/claude-opus-4.6",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 200000,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "agy-opus-sse",
-                "litellm_params": {
-                    "model": "openai/claude-opus-4.6-sse",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 200000,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": False,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "agy-sonnet",
-                "litellm_params": {
-                    "model": "openai/claude-sonnet-4.6",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 200000,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "agy-sonnet-sse",
-                "litellm_params": {
-                    "model": "openai/claude-sonnet-4.6-sse",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 200000,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": False,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "agy-gptoss",
-                "litellm_params": {
-                    "model": "openai/gpt-oss-120b-medium",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 131072,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "agy-gptoss-sse",
-                "litellm_params": {
-                    "model": "openai/gpt-oss-120b-medium-sse",
-                    "api_base": agy_base,
-                    "api_key": "dummy",
-                    "request_timeout": 600,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 65536,
-                    "max_input_tokens": 131072,
-                    "supports_vision": False,
-                    "supports_reasoning": True,
-                    "supports_function_calling": False,
-                    "is_public_model_group": True,
-                },
-            },
-        ]
-
     def build_ollama_models(self) -> list[dict[str, Any]]:
         """Build model definitions for Ollama Cloud models.
 
@@ -860,7 +637,7 @@ class ModelRegistrySync:
             },
         ]
 
-    def build_legacy_aliases(self, latest_flash: str = "gemini-3.8-flash") -> list[dict[str, Any]]:
+    def build_legacy_aliases(self) -> list[dict[str, Any]]:
         """Legacy aliases removed: all clients use canonical provider-model names."""
         return []
 
@@ -983,12 +760,10 @@ class ModelRegistrySync:
             return results
 
         # Step 1: Assemble target models to know our managed set
-        latest_flash = await self.discover_agy_latest_flash()
         all_targets: list[dict[str, Any]] = []
         all_targets.extend(self.build_x570_models())
         all_targets.extend(self.build_gx10_models())
         all_targets.extend(self.build_local_utility_models())
-        all_targets.extend(self.build_agy_models(latest_flash=latest_flash))
         all_targets.extend(self.build_ollama_models())
         all_targets.extend(self.build_openrouter_models())
 
