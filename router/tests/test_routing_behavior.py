@@ -23,7 +23,10 @@ async def test_classify_request_truncation_default():
     mock_client.post.return_value = mock_response
 
     # Force bypass_cache=True to ensure classify_request always hits llama-server
-    with patch("router.main.get_classifier_client", return_value=mock_client), patch.dict(os.environ, {}, clear=False):
+    with (
+        patch("router.main.get_classifier_client", return_value=mock_client),
+        patch.dict(os.environ, {"CLASSIFIER_PROTOCOL": "chat_logprobs"}, clear=False),
+    ):
         # We verify behavior with default (no env var set -> defaults to 300)
         long_prompt = "a" * 500
         # Check that CLASSIFIER_INPUT_MAX_CHARS env var is not set, so it uses default 300
@@ -53,7 +56,7 @@ async def test_classify_request_truncation_custom_env():
 
     with (
         patch("router.main.get_classifier_client", return_value=mock_client),
-        patch.dict(os.environ, {"CLASSIFIER_INPUT_MAX_CHARS": "10"}),
+        patch.dict(os.environ, {"CLASSIFIER_INPUT_MAX_CHARS": "10", "CLASSIFIER_PROTOCOL": "chat_logprobs"}),
     ):
         long_prompt = "a" * 500
         decision, _, _, _ = await classify_request(long_prompt, bypass_cache=True)
@@ -204,7 +207,7 @@ async def test_classify_request_value_error_max_chars():
 
     with (
         patch("router.main.get_classifier_client", return_value=mock_client),
-        patch.dict(os.environ, {"CLASSIFIER_INPUT_MAX_CHARS": "invalid_int"}),
+        patch.dict(os.environ, {"CLASSIFIER_INPUT_MAX_CHARS": "invalid_int", "CLASSIFIER_PROTOCOL": "chat_logprobs"}),
     ):
         decision, latency, was_cache_hit, raw_result = await classify_request("test prompt", bypass_cache=True)
         assert decision == "agent-medium-core"
@@ -225,6 +228,7 @@ async def test_classify_request_langfuse_exceptions():
     with (
         patch("router.main.get_classifier_client", return_value=mock_client),
         patch("router.main.get_langfuse", return_value=mock_lf),
+        patch.dict(os.environ, {"CLASSIFIER_PROTOCOL": "chat_logprobs"}),
     ):
         decision, latency, was_cache_hit, raw_result = await classify_request(
             "test prompt", bypass_cache=True, langfuse_trace_id="test_trace"
@@ -239,6 +243,7 @@ async def test_classify_request_langfuse_exceptions():
     with (
         patch("router.main.get_classifier_client", return_value=mock_client),
         patch("router.main.get_langfuse", return_value=mock_lf),
+        patch.dict(os.environ, {"CLASSIFIER_PROTOCOL": "chat_logprobs"}),
     ):
         decision, latency, was_cache_hit, raw_result = await classify_request(
             "test prompt", bypass_cache=True, langfuse_trace_id="test_trace"
@@ -252,6 +257,7 @@ async def test_classify_request_langfuse_exceptions():
     with (
         patch("router.main.get_classifier_client", return_value=mock_client),
         patch("router.main.get_langfuse", return_value=mock_lf),
+        patch.dict(os.environ, {"CLASSIFIER_PROTOCOL": "chat_logprobs"}),
     ):
         decision, latency, was_cache_hit, raw_result = await classify_request(
             "test prompt", bypass_cache=True, langfuse_trace_id="test_trace"
@@ -261,21 +267,46 @@ async def test_classify_request_langfuse_exceptions():
         mock_span.end.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_classify_request_system_one_default():
+    """Verify classify_request uses /v1/systemone natively by default and falls back on non-200."""
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"answers": {"tier": {"choice": "agent-reasoning-core"}}}
+
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_response
+
+    with (
+        patch("router.main.get_classifier_client", return_value=mock_client),
+        patch.dict(os.environ, {"CLASSIFIER_INPUT_MAX_CHARS": "12"}, clear=False) as env,
+    ):
+        env.pop("CLASSIFIER_PROTOCOL", None)
+        decision, _, _, raw = await classify_request("x" * 50, bypass_cache=True)
+        assert decision == "agent-reasoning-core"
+        assert raw == "agent-reasoning-core"
+        post_url = mock_client.post.call_args.args[0]
+        assert post_url.endswith("/v1/systemone")
+        sent = mock_client.post.call_args.kwargs["json"]
+        assert sent["state"] == "x" * 12
+        assert sent["questions"]["tier"]["type"] == "choice"
+
+
 @pytest.mark.parametrize(
     "model_name",
     [
-        "openrouter-gpt-5.6-luna",
-        "openrouter-gpt-5.6-luna-max",
-        "gpt-5.6-luna",
+        "openrouter-pareto-code",
+        "openrouter-auto-code",
+        "openrouter-auto",
     ],
 )
-def test_direct_routing_openrouter_gpt_5_6_luna_variants(model_name):
-    """Verify that direct requests for openrouter-gpt-5.6-luna variants bypass the classifier and proxy to LiteLLM."""
+def test_direct_routing_openrouter_code_variants(model_name):
+    """Verify that direct requests for openrouter code/auto models bypass the classifier and proxy to LiteLLM."""
     client = TestClient(app)
 
     mock_response = MagicMock()
     mock_response.status_code = 200
-    mock_response.json.return_value = {"choices": [{"message": {"content": "luna completion"}}]}
+    mock_response.json.return_value = {"choices": [{"message": {"content": "openrouter completion"}}]}
 
     mock_client = AsyncMock()
     mock_client.post.return_value = mock_response
@@ -290,44 +321,7 @@ def test_direct_routing_openrouter_gpt_5_6_luna_variants(model_name):
         }
         response = client.post("/v1/chat/completions", json=payload, headers={"Authorization": "Bearer test-key"})
         assert response.status_code == 200
-        assert response.json() == {"choices": [{"message": {"content": "luna completion"}}]}
-
-        mock_client.post.assert_called_once()
-        _called_args, called_kwargs = mock_client.post.call_args
-        assert called_kwargs["json"]["model"] == model_name
-
-
-@pytest.mark.parametrize(
-    "model_name",
-    [
-        "ollama/GPT-5.6 Luna (max)",
-        "ollama-gpt-5.6-luna-max",
-        "ollama/gpt-5.6-luna",
-        "ollama-gpt-5.6-luna",
-    ],
-)
-def test_direct_routing_ollama_gpt_5_6_luna_variants(model_name):
-    """Verify that direct requests for ollama GPT-5.6 Luna variants bypass the classifier and proxy to LiteLLM."""
-    client = TestClient(app)
-
-    mock_response = MagicMock()
-    mock_response.status_code = 200
-    mock_response.json.return_value = {"choices": [{"message": {"content": "ollama luna completion"}}]}
-
-    mock_client = AsyncMock()
-    mock_client.post.return_value = mock_response
-
-    with (
-        patch("router.main.get_http_client", return_value=mock_client),
-        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-key"}),
-    ):
-        payload = {
-            "model": model_name,
-            "messages": [{"role": "user", "content": "hello"}],
-        }
-        response = client.post("/v1/chat/completions", json=payload, headers={"Authorization": "Bearer test-key"})
-        assert response.status_code == 200
-        assert response.json() == {"choices": [{"message": {"content": "ollama luna completion"}}]}
+        assert response.json() == {"choices": [{"message": {"content": "openrouter completion"}}]}
 
         mock_client.post.assert_called_once()
         _called_args, called_kwargs = mock_client.post.call_args
@@ -423,8 +417,8 @@ def test_models_endpoint_includes_routing_models():
         assert resp.status_code == 200
         models_by_id = {m["id"]: m for m in resp.json()["data"]}
         assert "llm-routing-auto-free" in models_by_id
-        assert "llm-routing-auto-ollama" in models_by_id
-        assert "llm-routing-ollama" in models_by_id
+        assert "llm-routing-auto-ollama" not in models_by_id
+        assert "llm-routing-ollama" not in models_by_id
         assert "llm-routing-auto-agy" not in models_by_id
         assert "llm-routing-auto-agy-ollama" not in models_by_id
         assert models_by_id["llm-routing-auto-free"]["context_length"] == 262144
@@ -464,7 +458,7 @@ def test_models_endpoint_dynamic_context_normalization():
             "not-a-dict",
             {"id": "strata-qwen", "max_input_tokens": 262144},
             {"id": "locallama-qwen", "max_input_tokens": 262144},
-            {"id": "ollama-deepseek-v4-pro", "max_input_tokens": 524288},
+            {"id": "openrouter-pareto-code", "max_input_tokens": 2000000},
             {"id": "local-qwen-vl", "context_length": 65536},
             {"id": "custom-model", "max_tokens": 32768},
             {"id": "embedding-model", "mode": "embedding"},
@@ -492,8 +486,8 @@ def test_models_endpoint_dynamic_context_normalization():
         assert models_by_id["locallama-qwen"]["max_tokens"] == 262144
         assert models_by_id["locallama-qwen"]["max_input_tokens"] == 262144
 
-        assert models_by_id["ollama-deepseek-v4-pro"]["context_length"] == 524288
-        assert models_by_id["ollama-deepseek-v4-pro"]["max_tokens"] == 524288
+        assert models_by_id["openrouter-pareto-code"]["context_length"] == 2000000
+        assert models_by_id["openrouter-pareto-code"]["max_tokens"] == 2000000
 
         assert models_by_id["local-qwen-vl"]["context_length"] == 65536
         assert models_by_id["local-qwen-vl"]["max_tokens"] == 65536
@@ -504,8 +498,8 @@ def test_models_endpoint_dynamic_context_normalization():
         # Embedding model with no context fields remains intact
         assert "context_length" not in models_by_id["embedding-model"]
 
-        # Routing models inherit dynamically from local-llm and ollama
+        # Routing models inherit dynamically from local-llm
         assert models_by_id["llm-routing-auto-free"]["context_length"] == 262144
         assert models_by_id["llm-routing-auto-free"]["max_tokens"] == 262144
         assert "llm-routing-auto-agy" not in models_by_id
-        assert models_by_id["llm-routing-ollama"]["context_length"] == 524288
+        assert "llm-routing-ollama" not in models_by_id

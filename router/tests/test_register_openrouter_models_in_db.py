@@ -35,12 +35,11 @@ async def test_register_openrouter_models_static_fallback(mock_open, mock_get_cl
 
     await _register_openrouter_models_in_db("test_master_key")
 
-    # Should post for openrouter-auto, openrouter-gpt-5.6-luna, openrouter-gpt-5.6-luna-max, and gpt-5.6-luna static fallback
+    # Should post for openrouter-auto, openrouter-pareto-code, and openrouter-auto-code static fallback
     expected_models = {
         "openrouter-auto",
-        "openrouter-gpt-5.6-luna",
-        "openrouter-gpt-5.6-luna-max",
-        "gpt-5.6-luna",
+        "openrouter-pareto-code",
+        "openrouter-auto-code",
     }
     assert mock_client.post.call_count == len(expected_models)
     posted_models = {

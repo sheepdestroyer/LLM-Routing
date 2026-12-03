@@ -97,7 +97,7 @@ async def test_a_full_sync_of_unchanged_deployments_patches_nothing(engine, mock
     results = await engine.sync_all_models()
 
     assert results["updated"] == 0
-    assert results["unchanged"] == len(rows) == 17
+    assert results["unchanged"] == len(rows) == 15
     mock_client.patch.assert_not_called()
 
 
@@ -135,21 +135,22 @@ async def test_a_changed_key_is_still_applied(engine, mock_client):
 
 
 async def test_a_changed_env_reference_key_is_applied(engine, mock_client):
-    old = _target(engine, "ollama-deepseek-v4-pro")
-    new = _with_params(old, api_key="os.environ/OLLAMA_API_KEY_2")
+    old = _target(engine, "openrouter-pareto-code")
+    new = _with_params(old, api_key="os.environ/OPENROUTER_API_KEY_2")
     action, _ = await engine.upsert_model(new, _grouped(_listed(engine, old)))
     assert action == "updated"
-    assert _patch_payload(mock_client)["litellm_params"]["api_key"] == "os.environ/OLLAMA_API_KEY_2"
+    assert _patch_payload(mock_client)["litellm_params"]["api_key"] == "os.environ/OPENROUTER_API_KEY_2"
 
 
 async def test_a_changed_price_is_applied(engine, mock_client):
-    new = _target(engine, "ollama-deepseek-v4-flash")
-    old = _with_params(new, input_cost_per_token=0.0000001)
+    base = _target(engine, "openrouter-pareto-code")
+    new = _with_params(base, input_cost_per_token=0.00000014)
+    old = _with_params(base, input_cost_per_token=0.0000001)
     action, _ = await engine.upsert_model(new, _grouped(_listed(engine, old)))
     assert action == "updated"
     payload = _patch_payload(mock_client)
     assert payload["litellm_params"]["input_cost_per_token"] == 0.00000014
-    assert payload["litellm_params"]["api_key"] == "os.environ/OLLAMA_API_KEY"
+    assert payload["litellm_params"]["api_key"] == "os.environ/OPENROUTER_API_KEY"
 
 
 async def test_a_changed_limit_is_applied(engine, mock_client):

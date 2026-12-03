@@ -57,7 +57,8 @@ def test_agy_models_retired_and_agent_tiers_avoid_x570_slot():
     assert not any(d["model_name"] in agent_tiers for d in config["model_list"])
     for tier in agent_tiers:
         assert tier in public
-        assert {"ollama-deepseek-v4-pro", "openrouter-auto"} <= set(fallbacks[tier])
+        assert "openrouter-auto" in fallbacks[tier]
+        assert "ollama-deepseek-v4-pro" not in fallbacks[tier]
         assert "x570-llm" not in fallbacks[tier]
 
 

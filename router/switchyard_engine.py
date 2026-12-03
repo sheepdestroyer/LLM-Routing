@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -21,6 +23,73 @@ SWITCHYARD_ROUTES: tuple[str, ...] = (
 )
 
 _TRUTHY_STRINGS = frozenset({"1", "true", "yes"})
+
+DEFAULT_LOCAL_LLM_CODING_SCORE = 0.271
+PARETO_HIGH_TIER_MIN = 0.66
+PARETO_MEDIUM_TIER_MIN = 0.40
+DEFAULT_SWITCHYARD_CAPABLE_TARGET = "openrouter-pareto-code"
+_PARETO_LOCAL_HEADROOM = 0.05
+
+
+def _nfc_normalize(value: Any) -> Any:
+    """Recursively normalize strings/keys to NFC for llama.cpp /v1/systemone tokenization."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, list):
+        return [_nfc_normalize(item) for item in value]
+    if isinstance(value, dict):
+        return {_nfc_normalize(k): _nfc_normalize(v) for k, v in value.items()}
+    return value
+
+
+def _clamp_score(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def resolve_pareto_min_coding_score(
+    *,
+    local_coding_score: float | None = None,
+    explicit_min_coding_score: float | None = None,
+) -> float:
+    """Resolve OpenRouter Pareto ``min_coding_score`` threshold cleanly above the local coder.
+
+    OpenRouter Pareto-Code defines coding bands of ``medium`` (``>= 0.40``) and ``high``
+    (``>= 0.66``). With local ``Qwen3.8-Flash-Next`` scoring ``0.271`` on FrontierCode-AA 2.0,
+    routing capable escalations to the ``high`` band (``0.66``) guarantees cloud escalation is
+    strictly stronger than local inference; if the local model is upgraded above ``0.61``, the
+    floor rises automatically to ``min(0.99, local + 0.05)``.
+    """
+    if explicit_min_coding_score is not None:
+        return round(_clamp_score(explicit_min_coding_score), 3)
+
+    local = DEFAULT_LOCAL_LLM_CODING_SCORE if local_coding_score is None else _clamp_score(local_coding_score)
+    tier_floor = PARETO_HIGH_TIER_MIN if local >= 0.20 else PARETO_MEDIUM_TIER_MIN
+    return round(max(tier_floor, min(0.99, local + _PARETO_LOCAL_HEADROOM)), 3)
+
+
+def _parse_optional_float(raw: str | None) -> float | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def resolve_pareto_config_from_env() -> dict[str, float]:
+    """Read local coder score and compute active Pareto config from environment variables."""
+    local_parsed = _parse_optional_float(os.getenv("LOCAL_LLM_CODING_SCORE"))
+    local_score = DEFAULT_LOCAL_LLM_CODING_SCORE if local_parsed is None else round(_clamp_score(local_parsed), 3)
+    explicit_min = _parse_optional_float(os.getenv("PARETO_MIN_CODING_SCORE"))
+    min_coding_score = resolve_pareto_min_coding_score(
+        local_coding_score=local_score,
+        explicit_min_coding_score=explicit_min,
+    )
+    return {
+        "local_coding_score": local_score,
+        "min_coding_score": min_coding_score,
+    }
 
 
 @dataclass(frozen=True)
@@ -68,10 +137,13 @@ def is_lan_only_request(headers: Mapping[str, str] | None, body: Mapping[str, An
     return False
 
 
-def build_switchyard_toml(litellm_url: str, router_url: str) -> str:
+def build_switchyard_toml(litellm_url: str, router_url: str, capable_target: str | None = None) -> str:
     """Build the Switchyard schema_version=1 TOML policy for homelab routes."""
     litellm_base = f"{litellm_url.rstrip('/')}/v1"
     decisions_endpoint = f"{router_url.rstrip('/')}/v1/decisions"
+    resolved_capable = (
+        capable_target or os.getenv("SWITCHYARD_CAPABLE_TARGET") or DEFAULT_SWITCHYARD_CAPABLE_TARGET
+    ).strip() or DEFAULT_SWITCHYARD_CAPABLE_TARGET
     return f"""schema_version = 1
 
 [llm_clients.litellm]
@@ -89,7 +161,7 @@ id = "local-llm"
 llm_client = "litellm"
 
 [targets.capable]
-id = "openrouter-auto"
+id = "{resolved_capable}"
 llm_client = "litellm"
 
 [targets.free_cloud]
@@ -166,6 +238,20 @@ def _extract_ir_message_text(message: Any) -> str:
     return str(content)
 
 
+def _format_ir_transcript(input_messages: Sequence[Any], max_chars: int = 2000) -> str:
+    """Render Switchyard IR messages as a tail-truncated transcript."""
+    transcript_lines: list[str] = []
+    for msg in input_messages:
+        role = str(msg.get("role") or "user") if isinstance(msg, Mapping) else "user"
+        text = _extract_ir_message_text(msg).strip()
+        if text:
+            transcript_lines.append(f"[{role}] {text}")
+    joined_transcript = "\n".join(transcript_lines)
+    if len(joined_transcript) > max_chars:
+        joined_transcript = joined_transcript[-max_chars:]
+    return joined_transcript
+
+
 def build_decision_prompt(
     question_cfg: Mapping[str, Any],
     input_messages: Sequence[Any],
@@ -186,16 +272,7 @@ def build_decision_prompt(
                 option_ids.append(opt_id)
                 option_lines.append(f"- {opt_id}: {opt_desc}" if opt_desc else f"- {opt_id}")
 
-    transcript_lines: list[str] = []
-    for msg in input_messages:
-        role = str(msg.get("role") or "user") if isinstance(msg, Mapping) else "user"
-        text = _extract_ir_message_text(msg).strip()
-        if text:
-            transcript_lines.append(f"[{role}] {text}")
-
-    joined_transcript = "\n".join(transcript_lines)
-    if len(joined_transcript) > max_chars:
-        joined_transcript = joined_transcript[-max_chars:]
+    joined_transcript = _format_ir_transcript(input_messages, max_chars=max_chars)
 
     opts_str = ", ".join(option_ids) if option_ids else "efficient, capable"
     system_parts = [
@@ -336,11 +413,159 @@ def normalize_openai_messages(
     return request_ir
 
 
+def build_system_one_request(
+    questions: Mapping[str, Any],
+    input_messages: Sequence[Any],
+    max_chars: int = 2000,
+) -> dict[str, Any]:
+    """Translate Switchyard CallDecision inputs into a llama-server /v1/systemone payload."""
+    state = _format_ir_transcript(input_messages, max_chars=max_chars)
+    s1_questions: dict[str, Any] = {}
+    for q_name, q_cfg in questions.items():
+        if not isinstance(q_cfg, Mapping):
+            continue
+        instructions = str(q_cfg.get("instructions") or "").strip()
+        kind = q_cfg.get("kind")
+        kind_type = str(kind.get("type") or "choice").strip().lower() if isinstance(kind, Mapping) else "choice"
+        data = kind.get("data") if isinstance(kind, Mapping) else {}
+        if kind_type == "boolean":
+            s1_q: dict[str, Any] = {"type": "noul", "instructions": instructions}
+        elif kind_type == "score":
+            s1_q = {"type": "score", "instructions": instructions}
+            if isinstance(data, Mapping):
+                for bound_key in ("min", "max", "min_score", "max_score"):
+                    if bound_key in data and data[bound_key] is not None:
+                        s1_q[bound_key] = data[bound_key]
+        else:
+            raw_options = data.get("options") if isinstance(data, Mapping) else None
+            criteria: dict[str, str] = {}
+            if isinstance(raw_options, Sequence) and not isinstance(raw_options, (str, bytes)):
+                for opt in raw_options:
+                    if isinstance(opt, Mapping) and opt.get("id"):
+                        opt_id = str(opt["id"])
+                        criteria[opt_id] = str(opt.get("description") or opt_id).strip()
+            if not criteria:
+                criteria = {"efficient": "efficient", "capable": "capable"}
+            s1_q = {
+                "type": "choice",
+                "instructions": instructions,
+                "criteria": criteria,
+            }
+        s1_questions[str(q_name)] = s1_q
+    payload: dict[str, Any] = {"state": state, "questions": s1_questions}
+    return _nfc_normalize(payload)
+
+
+def parse_system_one_response(
+    response_data: Mapping[str, Any],
+    questions: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Convert llama-server /v1/systemone answers back into Switchyard decision answers."""
+    raw_answers = response_data.get("answers")
+    answers_map = raw_answers if isinstance(raw_answers, Mapping) else {}
+    parsed: dict[str, Any] = {}
+    for q_name, q_cfg in questions.items():
+        if not isinstance(q_cfg, Mapping):
+            continue
+        q_key = str(q_name)
+        ans = answers_map.get(q_key)
+        ans_map = ans if isinstance(ans, Mapping) else {}
+        kind = q_cfg.get("kind")
+        kind_type = str(kind.get("type") or "choice").strip().lower() if isinstance(kind, Mapping) else "choice"
+        data = kind.get("data") if isinstance(kind, Mapping) else {}
+
+        if kind_type == "boolean":
+            raw_val = ans_map.get("value", ans_map.get("choice", False))
+            if isinstance(raw_val, bool):
+                bool_val = raw_val
+            else:
+                bool_val = str(raw_val).strip().lower() in _TRUTHY_STRINGS
+            parsed[q_key] = {"value": {"type": "boolean", "data": bool_val}}
+        elif kind_type == "score":
+            raw_score = ans_map.get("score", ans_map.get("value", 0.0))
+            try:
+                score_val = float(raw_score)
+            except (TypeError, ValueError):
+                score_val = 0.0
+            parsed[q_key] = {"value": {"type": "score", "data": score_val}}
+        else:
+            raw_options = data.get("options") if isinstance(data, Mapping) else None
+            opts_seq: Sequence[Any] = (
+                raw_options if isinstance(raw_options, Sequence) and not isinstance(raw_options, (str, bytes)) else ()
+            )
+            option_ids = [str(opt["id"]) for opt in opts_seq if isinstance(opt, Mapping) and opt.get("id")] or [
+                "capable",
+                "efficient",
+            ]
+            raw_probs = ans_map.get("probabilities")
+            probs: dict[str, float] = {}
+            if isinstance(raw_probs, Mapping):
+                for opt_id in option_ids:
+                    if opt_id in raw_probs:
+                        try:
+                            probs[opt_id] = max(0.0, float(raw_probs[opt_id]))
+                        except (TypeError, ValueError):
+                            pass
+            if probs:
+                total = sum(probs.values())
+                if total > 0.0:
+                    probs = {k: round(v / total, 6) for k, v in probs.items()}
+                    for opt_id in option_ids:
+                        probs.setdefault(opt_id, 0.0)
+                else:
+                    probs = {}
+            selected = str(ans_map.get("choice") or "")
+            if selected not in option_ids:
+                if probs:
+                    selected = max(option_ids, key=lambda k: probs.get(k, 0.0))
+                else:
+                    selected = "efficient" if "efficient" in option_ids else option_ids[0]
+            if not probs:
+                if len(option_ids) == 1:
+                    probs = {selected: 1.0}
+                else:
+                    rest = round(0.15 / (len(option_ids) - 1), 6)
+                    probs = {opt: (0.85 if opt == selected else rest) for opt in option_ids}
+            parsed[q_key] = {
+                "value": {
+                    "type": "choice",
+                    "data": {
+                        "selected": selected,
+                        "probabilities": probs,
+                    },
+                }
+            }
+    return parsed
+
+
+async def evaluate_decisions_system_one(
+    payload: Mapping[str, Any],
+    *,
+    call_system_one_fn: Callable[[dict[str, Any]], Awaitable[Mapping[str, Any]]],
+) -> dict[str, Any]:
+    """Evaluate all Switchyard decision questions in payload against /v1/systemone."""
+    questions = payload.get("questions")
+    if not isinstance(questions, Mapping):
+        questions = {}
+    input_msgs = payload.get("input")
+    if not isinstance(input_msgs, Sequence) or isinstance(input_msgs, (str, bytes)):
+        input_msgs = []
+    if not any(isinstance(v, Mapping) for v in questions.values()):
+        return {"answers": {}}
+    s1_payload = build_system_one_request(questions, input_msgs)
+    s1_resp = await call_system_one_fn(s1_payload)
+    return {"answers": parse_system_one_response(s1_resp, questions)}
+
+
 class SwitchyardEngine:
     """Hosts configured NVIDIA NeMo Switchyard v0.4.0 policy algorithms."""
 
-    def __init__(self, *, litellm_url: str, router_url: str) -> None:
-        self.toml = build_switchyard_toml(litellm_url=litellm_url, router_url=router_url)
+    def __init__(self, *, litellm_url: str, router_url: str, capable_target: str | None = None) -> None:
+        self.toml = build_switchyard_toml(
+            litellm_url=litellm_url,
+            router_url=router_url,
+            capable_target=capable_target,
+        )
         self._translator = TranslationEngine()
         self._algorithms: dict[str, Any] | None = None
 

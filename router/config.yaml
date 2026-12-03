@@ -30,9 +30,10 @@ classification_rules:
 #    agent-complex-core   — multi-file tracing, algorithmic
 #    agent-reasoning-core — heavy reasoning, deep multi-step analysis
 #    agent-advanced-core  — system architecture, deep reasoning
-#  Premium backends (also proxied through LiteLLM):
-#    ollama-deepseek-v4-pro — paid Ollama.com tier (LiteLLM ollama_chat provider)
-#  + openrouter-auto      — catch-all fallback (also routed via LiteLLM)
+#  Premium / OpenRouter backends (proxied through LiteLLM):
+#    openrouter-auto        — catch-all OpenRouter fallback
+#    openrouter-pareto-code — paid coding router (Switchyard capable target)
+#    openrouter-auto-code   — paid OpenRouter auto coding router
 #  The api_key placeholder is resolved at runtime by main.py.
 backends:
   - name: "agent-simple-core"
@@ -86,21 +87,15 @@ backends:
   - name: "local-stt"
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "ollama-deepseek-v4-pro"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "ollama-deepseek-v4-flash"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
   - name: "openrouter-auto"
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
+  - name: "openrouter-pareto-code"
+    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
+    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
+  - name: "openrouter-auto-code"
+    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
+    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
   - name: "free-cloud-auto"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "openrouter-gpt-5.6-luna"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "openrouter-gpt-5.6-luna-max"
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"

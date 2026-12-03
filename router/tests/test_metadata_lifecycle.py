@@ -305,8 +305,8 @@ def test_openrouter_registry_omits_derived_metadata_and_preserves_targets():
     models = ModelRegistrySync("http://test", "key").build_openrouter_models()
     assert [m["litellm_params"]["model"] for m in models] == [
         "openrouter/openrouter/auto",
-        "openrouter/openai/gpt-5.6-luna",
-        "openrouter/openai/gpt-5.6-luna",
+        "openrouter/openrouter/pareto-code",
+        "openrouter/openrouter/auto-code",
     ]
     assert all(m["model_info"] == {"is_public_model_group": True} for m in models)
 
@@ -394,11 +394,14 @@ async def test_fallback_registration_omits_derived_fields(monkeypatch):
     monkeypatch.setattr(rm, "get_http_client", lambda: client)
     with patch.object(rm.os.path, "exists", return_value=False):
         await rm._register_openrouter_models_in_db("test-master-key")
-    assert client.post.await_count == 4
+    assert client.post.await_count == 3
     payloads = [call.kwargs["json"] for call in client.post.await_args_list]
     assert all(payload["model_info"] == {"is_public_model_group": True} for payload in payloads)
-    assert payloads[-1]["model_name"] == "gpt-5.6-luna"
-    assert payloads[-1]["litellm_params"]["reasoning_effort"] == "max"
+    assert [p["model_name"] for p in payloads] == [
+        "openrouter-auto",
+        "openrouter-pareto-code",
+        "openrouter-auto-code",
+    ]
 
 
 @pytest.mark.asyncio

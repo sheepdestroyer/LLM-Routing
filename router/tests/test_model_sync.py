@@ -227,12 +227,11 @@ def test_build_model_suites(sync_engine):
     assert all(m["model_info"]["supports_vision"] is True for m in gx10)
 
     ollama = sync_engine.build_ollama_models()
-    assert any(m["model_name"] == "ollama-deepseek-v4-pro" for m in ollama)
-    assert any(m["model_name"] == "ollama-deepseek-v4-flash" for m in ollama)
+    assert ollama == []
 
     openrouter = sync_engine.build_openrouter_models()
-    assert any(m["model_name"] == "openrouter-auto" for m in openrouter)
-    assert any(m["model_name"] == "openrouter-gpt-5.6-luna" for m in openrouter)
+    openrouter_names = {m["model_name"] for m in openrouter}
+    assert {"openrouter-auto", "openrouter-pareto-code", "openrouter-auto-code"} <= openrouter_names
 
     aliases = sync_engine.build_legacy_aliases()
     assert aliases == []
