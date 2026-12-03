@@ -70,6 +70,12 @@ DEPRECATED_MODEL_NAMES = [
     "llm-routing-agy",
     "llm-routing-agy-sse",
     "agy-sse",
+    "openrouter-gpt-5.6-luna",
+    "openrouter-gpt-5.6-luna-max",
+    "ollama-deepseek-v4-pro",
+    "ollama-deepseek-v4-flash",
+    "llm-routing-ollama",
+    "llm-routing-auto-ollama",
 ]
 
 
@@ -551,53 +557,8 @@ class ModelRegistrySync:
         ]
 
     def build_ollama_models(self) -> list[dict[str, Any]]:
-        """Build model definitions for Ollama Cloud models.
-
-        Prices are litellm_params: LiteLLM drops pricing from model_info on /model/new and
-        PATCH (checked on v1.108.0), so a model_info price was never stored and showed as drift.
-        """
-        return [
-            {
-                "model_name": "ollama-deepseek-v4-pro",
-                "litellm_params": {
-                    "model": "ollama_chat/deepseek-v4-pro",
-                    "api_base": self.ollama_api_base,
-                    "api_key": "os.environ/OLLAMA_API_KEY",
-                    "request_timeout": 120,
-                    "input_cost_per_token": 0.00000174,
-                    "output_cost_per_token": 0.00000348,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 524288,
-                    "max_input_tokens": 524288,
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "ollama-deepseek-v4-flash",
-                "litellm_params": {
-                    "model": "ollama_chat/deepseek-v4-flash",
-                    "api_base": self.ollama_api_base,
-                    "api_key": "os.environ/OLLAMA_API_KEY",
-                    "request_timeout": 120,
-                    "input_cost_per_token": 0.00000014,
-                    "output_cost_per_token": 0.00000028,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 524288,
-                    "max_input_tokens": 524288,
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-        ]
+        """Return Ollama Cloud models (retired; pruned via DEPRECATED_MODEL_NAMES)."""
+        return []
 
     def build_openrouter_models(self) -> list[dict[str, Any]]:
         """Register routing only; provider metadata belongs to the reconciler.
@@ -616,21 +577,21 @@ class ModelRegistrySync:
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-gpt-5.6-luna",
+                "model_name": "openrouter-pareto-code",
                 "litellm_params": {
-                    "model": "openrouter/openai/gpt-5.6-luna",
+                    "model": "openrouter/openrouter/pareto-code",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "reasoning_effort": "max",
+                    "drop_params": True,
                     "request_timeout": 120,
                 },
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-gpt-5.6-luna-max",
+                "model_name": "openrouter-auto-code",
                 "litellm_params": {
-                    "model": "openrouter/openai/gpt-5.6-luna",
+                    "model": "openrouter/openrouter/auto-code",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "reasoning_effort": "max",
+                    "drop_params": True,
                     "request_timeout": 120,
                 },
                 "model_info": {"is_public_model_group": True},

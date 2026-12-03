@@ -43,8 +43,7 @@ graph TD
         LiteLLM -->|"LAN-Only Pool (Zero Cloud Leak)"| X570["x570-llm (:8087)\nstrata-x570 Qwen3.8-Flash-Next (1 slot)"]
         LiteLLM -->|"LAN-Only Pool / VL / HASS"| GX10["gx10-llm (192.168.0.31:8080)\nBasalt Qwen3.8-Flash-Next (4-slot kv-pool)"]
         LiteLLM -->|"Non-Confidential Overflow"| FreeLLM["free-cloud-auto (:3015)\nFreeLLMAPI Quadlet"]
-        LiteLLM -->|"Paid Cloud Tiers"| OpenRouter["OpenRouter API\n(openrouter-auto, gpt-5.6-luna, agent-*-core)"]
-        LiteLLM -->|"Paid Ollama Cloud"| Ollama["Ollama Cloud API\n(ollama-deepseek-v4-pro / -flash)"]
+        LiteLLM -->|"Paid Cloud Tiers"| OpenRouter["OpenRouter API\n(openrouter-pareto-code, openrouter-auto-code, openrouter-auto, agent-*-core)"]
     end
 
     subgraph Observability ["Observability Backend (Langfuse + OTEL)"]
@@ -112,14 +111,15 @@ sequenceDiagram
             Switchyard-->>Router: local-llm (algorithm=lan_privacy_guard)
         else route/auto (composite)
             Switchyard->>Classifier: evaluate_decisions (logprobs, top_logprobs=5)
+            Router->>Classifier: POST /v1/systemone (h2o-lightning-4b)
             Classifier-->>Switchyard: choice + calibrated probabilities
-            Switchyard-->>Router: local-llm or openrouter-auto (X-Switchyard-*)
+            Switchyard-->>Router: local-llm or openrouter-pareto-code (X-Switchyard-*)
         else route/stage-coding | route/plan-execute | route/free-overflow
-            Switchyard-->>Router: stage_router target (local-llm / openrouter-auto / free-cloud-auto)
+            Switchyard-->>Router: stage_router target (local-llm / openrouter-pareto-code / free-cloud-auto)
         end
-    else Model = llm-routing-auto-free | llm-routing-auto-ollama | llm-routing-ollama
-        Router->>Classifier: 5-tier complexity triage (cached in memory)
-        Classifier-->>Router: agent-*-core (or ollama-deepseek-v4-*)
+    else Model = llm-routing-auto-free
+        Router->>Classifier: 5-tier complexity triage (/v1/systemone, cached in memory)
+        Classifier-->>Router: agent-*-core
     else Direct model (local-llm*, x570-llm*, gx10-llm*, free-cloud-auto, openrouter-*)
         Note over Router: Skip classifier, route directly
     end
@@ -129,7 +129,7 @@ sequenceDiagram
         Router->>Proxy: POST with x570-llm or gx10-llm (X-LLM-Backend header)
         Proxy->>LAN: Execute strictly on LAN (zero cloud fallback)
         LAN-->>Proxy: Completion + prompt_tokens_details.cached_tokens
-    else Cloud target (openrouter-*, ollama-*, free-cloud-auto, agent-*-core)
+    else Cloud target (openrouter-*, free-cloud-auto, agent-*-core)
         Router->>Proxy: POST with selected cloud model
         Proxy->>Cloud: Execute with LiteLLM fallback chain
         Cloud-->>Proxy: Completion
@@ -148,15 +148,14 @@ sequenceDiagram
 | `local-llm-hass` | **Pooled LAN Home Assistant Assist (strictly LAN-only)**: `gx10-llm-hass` primary -> `x570-llm-hass` failover (`enable_thinking: false`). Works on `/v1/responses` and `/v1/chat/completions`. | 262,144 |
 | `x570-llm` / `-vl` / `-hass` | **Direct single-host x570 Strata (`:8087`)**, no cross-host fallback. | 262,144 |
 | `gx10-llm` / `-vl` / `-hass` | **Direct single-host GX10 Basalt (`192.168.0.31:8080`)**, no cross-host fallback. | 262,144 |
-| `route/stage-coding` | **Switchyard `stage_router` (efficient-first)**: starts on `local-llm`, escalates to `openrouter-auto` on stall/wrong-signal. Respects `X-Lan-Only: true`. | 262,144 |
-| `route/plan-execute` | **Switchyard `stage_router` (capable-first)**: starts on `openrouter-auto`, shifts execution to `local-llm`. Respects `X-Lan-Only: true`. | 262,144 |
-| `route/auto` | **Switchyard `composite`**: calls in-process OpenAI-Decisions evaluator (`local-classifier` logprobs, `fail_open=true`) feeding stage router (`local-llm` / `openrouter-auto`). Respects `X-Lan-Only: true`. | 262,144 |
+| `route/stage-coding` | **Switchyard `stage_router` (efficient-first)**: starts on `local-llm`, escalates to `openrouter-pareto-code` (`min_coding_score >= 0.66`) on stall/wrong-signal. Respects `X-Lan-Only: true`. | 262,144 |
+| `route/plan-execute` | **Switchyard `stage_router` (capable-first)**: starts on `openrouter-pareto-code` (`min_coding_score >= 0.66`), shifts execution to `local-llm`. Respects `X-Lan-Only: true`. | 262,144 |
+| `route/auto` | **Switchyard `composite`**: calls in-process OpenAI-Decisions evaluator (`/v1/systemone` on `local-classifier`, `fail_open=true`) feeding stage router (`local-llm` / `openrouter-pareto-code`). Respects `X-Lan-Only: true`. | 262,144 |
 | `route/free-overflow` | **Switchyard `stage_router` (non-confidential overflow)**: `local-llm` primary -> `free-cloud-auto` (FreeLLMAPI). Respects `X-Lan-Only: true`. | 262,144 |
 | `free-cloud-auto` | **Direct FreeLLMAPI non-confidential overflow** (`http://127.0.0.1:3015/v1`), fallback `openrouter-auto` only. Never reachable from `local-llm*`. | 131,072 |
-| `llm-routing-auto-free` | **Legacy 5-tier classifier** (`local-classifier`) -> OpenRouter free tier (`agent-*-core`). | 262,144 |
-| `llm-routing-auto-ollama` / `llm-routing-ollama` | **Classifier-gated Ollama Cloud**: reasoning/advanced -> `ollama-deepseek-v4-pro`, complex -> `ollama-deepseek-v4-flash`, 5-min router-side cooldown on failure. | 524,288 |
-| `openrouter-auto` / `openrouter-gpt-5.6-luna` / `openrouter-gpt-5.6-luna-max` | **Direct OpenRouter cloud tiers**. | 1.05M–2M |
-| `local-classifier` / `local-embed` / `local-stt` | **Local utility endpoints**: CPU classifier (`:8086`, 8K), CPU embeddings (`:8083`, 8K), CUDA Whisper STT (`:8084`, 32K). | 8K–32K |
+| `llm-routing-auto-free` | **Legacy 5-tier classifier** (`local-classifier` via `/v1/systemone`) -> OpenRouter free tier (`agent-*-core`). | 262,144 |
+| `openrouter-pareto-code` / `openrouter-auto-code` / `openrouter-auto` | **Direct OpenRouter cloud tiers** (Pareto Code dynamically injects `min_coding_score` above `LOCAL_LLM_CODING_SCORE` + sticky `session_id`). | 2M |
+| `local-classifier` / `local-embed` / `local-stt` | **Local utility endpoints**: CPU `h2o-lightning-4b` `/v1/systemone` classifier (`:8086`, 8K), CPU embeddings (`:8083`, 8K), CUDA Whisper STT (`:8084`, 32K). | 8K–32K |
 
 ---
 
@@ -209,7 +208,7 @@ Exposes the entry endpoint (`http://localhost:5000/v1`, HTTPS `https://llm-routi
 - **Local Embedding Model (`local-embed`)**: Zero-cost local `nomic-embed-text-v1.5-Q4_K_M` on `llama-router` (`:8083`), backing PostgreSQL `pgvector` semantic cache (`litellm_semantic_cache`).
 - **Strict LAN Isolation vs Cloud Fallback Chains**:
   - `local-llm*` (`local-llm`, `local-llm-vl`, `local-llm-hass`) and direct per-host models (`x570-llm*`, `gx10-llm*`) have **zero cloud fallback** (`tests/test_agy_fallback_policy.py` enforces this in CI).
-  - `agent-*-core` tiers have **no static `x570-llm` deployment** (protecting x570's single slot from fallback cache thrashing) and cascade strictly across cloud free/paid tiers (`ollama-deepseek-v4-pro` -> `openrouter-auto`).
+  - `agent-*-core` tiers have **no static `x570-llm` deployment** (protecting x570's single slot from fallback cache thrashing) and cascade strictly across OpenRouter free tiers (`agent-simple-core` -> ... -> `agent-advanced-core`) into `openrouter-auto`.
   - `free-cloud-auto` (`FreeLLMAPI` `:3015`) falls back only to `openrouter-auto`.
 
 ```mermaid
@@ -230,9 +229,10 @@ graph TD
         M --> C[agent-complex-core]:::free
         C --> R[agent-reasoning-core]:::free
         R --> A[agent-advanced-core]:::free
-        A --> OL[ollama-deepseek-v4-pro]:::cloud
-        OL --> OA[openrouter-auto]:::auto
+        A --> OA[openrouter-auto]:::auto
         FC["free-cloud-auto\nFreeLLMAPI :3015"]:::free --> OA
+        PC["openrouter-pareto-code\n(Pareto Coding >= 0.66)"]:::cloud
+        AC["openrouter-auto-code"]:::cloud
     end
 ```
 
@@ -328,7 +328,7 @@ python3 scripts/efficiency_scorecard.py --env-file ~/prod/LLM-Routing/.env --hou
 | **FreeLLMAPI Overflow Proxy** | `http://127.0.0.1:3015` | `https://freellmapi.vendeuvre.lan` | Non-confidential free cloud overflow (`free-cloud-auto`) |
 | **x570 LLM (`strata-x570`)** | `http://127.0.0.1:8087/health` | `https://x570-llm.vendeuvre.lan` | Primary x570 GPU `Qwen3.8-Flash-Next` (`x570-llm`, 1 slot) |
 | **GX10 LLM (`basalt`)** | `http://192.168.0.31:8080/health` | `https://gx10-llm.vendeuvre.lan` | GX10 GB10 `Qwen3.8-Flash-Next` (`gx10-llm`, 4-slot `kv-pool`) |
-| **Llama-Classifier (CPU)** | `http://127.0.0.1:8086/health` | `https://llama-classifier.vendeuvre.lan` | CPU `Qwen3.5-4B` classifier (`local-classifier`) |
+| **Llama-Classifier (CPU)** | `http://127.0.0.1:8086/health` | `https://llama-classifier.vendeuvre.lan` | CPU `h2o-lightning-4b` `/v1/systemone` classifier (`local-classifier`) |
 | **Llama-Router (Embeddings / Standby)** | `http://127.0.0.1:8083/health` | `https://llama.vendeuvre.lan` | CPU `local-embed` + on-demand GPU `Qwen3.8-27B` |
 | **MinIO S3 Console / ClickHouse HTTP** | `http://127.0.0.1:9001` / `:8123` | *Internal* | Langfuse S3 event storage & ClickHouse OLAP |
 
@@ -338,7 +338,7 @@ python3 scripts/efficiency_scorecard.py --env-file ~/prod/LLM-Routing/.env --hou
 
 - **Home Assistant (`/v1/responses` & `/responses`)**: Use `local-llm-hass` (GX10 primary + x570 failover, thinking off) and `local-stt` (CUDA Whisper `:8084`). `StickyQfnRouter` covers both `/v1/chat/completions` and `/v1/responses`.
 - **Memory & Audio Proxies**: Authenticated `/v1/memory/*` (with stdio MCP bridge `router/memory_mcp.py`) and `/v1/audio/*` (with path-traversal sanitization).
-- **Ollama Cloud Cooldown**: Router enforces a 5-minute internal cooldown (`OLLAMA_COOLDOWN_SECONDS`) on transient Ollama failures, falling back silently on `llm-routing-auto-ollama` or returning `429` on direct `llm-routing-ollama` so LiteLLM cascades to `openrouter-auto`.
+- **Dynamic Pareto Coding Threshold**: `openrouter-pareto-code` computes `min_coding_score` above `LOCAL_LLM_CODING_SCORE` (`0.271` -> `0.66` high band), injects `extra_body.plugins` + sticky `session_id`, and returns `X-Pareto-Min-Coding-Score`.
 - **Environment-isolated Quadlet deployment**: Dev (`~/.config/containers/systemd/llm-routing-dev/`, `llm-routing-dev-pod.service`) and prod (`~/.config/containers/systemd/llm-routing-prod/`, `llm-routing-prod-pod.service`) never share units, ports, or `DATA_ROOT`. Merged `effective.env` copies only `APPLICATION_ENV` keys (excluding `LITELLM_SALT_KEY` Podman secrets and host-only `LANGFUSE_READ_*`).
 
 ---

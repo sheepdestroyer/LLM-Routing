@@ -32,7 +32,6 @@ from router.main import (
     _periodic_triage_cache_cleanup,
     _refresh_best_free_model,
     _read_annotations_async,
-    _register_ollama_models_in_db,
     _resolve_llama_endpoints,
     _save_best_model_to_disk,
     _save_free_models_roster,
@@ -342,22 +341,6 @@ async def test_model_db_registration_branches():
         if "tmp_cfg2" in locals() and os.path.exists(tmp_cfg2):
             os.unlink(tmp_cfg2)
 
-    # 2. _register_ollama_models_in_db with non-dict and non-matching models
-    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".yaml") as f3:
-        f3.write("model_list:\n  - not_a_dict\n  - model_name: other-model\n")
-        tmp_cfg3 = f3.name
-
-    try:
-        mock_client = AsyncMock()
-        with (
-            patch.dict(os.environ, {"LITELLM_CONFIG_PATH": tmp_cfg3}),
-            patch("router.main.get_http_client", return_value=mock_client),
-        ):
-            await _register_ollama_models_in_db("master-key")
-    finally:
-        if os.path.exists(tmp_cfg3):
-            os.unlink(tmp_cfg3)
-
 
 @pytest.mark.asyncio
 async def test_sync_adaptive_router_roster_cascade_branch():
@@ -547,6 +530,7 @@ async def test_classify_request_branches():
     with (
         patch("router.main.get_classifier_client", return_value=mock_client),
         patch("router.main.get_langfuse", return_value=None),
+        patch.dict("os.environ", {"CLASSIFIER_PROTOCOL": "chat_logprobs"}),
     ):
         dec, lat, hit, _ = await classify_request("test invalid tier", bypass_cache=True, langfuse_trace_id="tr-123")
         assert dec == "agent-advanced-core"
@@ -554,7 +538,10 @@ async def test_classify_request_branches():
     # 4. Cache cap eviction
     for i in range(MAX_TRIAGE_CACHE_SIZE + 5):
         rm.triage_cache[f"prompt-{i}"] = ("agent-simple-core", time.time())
-    with patch("router.main.get_classifier_client", return_value=mock_client):
+    with (
+        patch("router.main.get_classifier_client", return_value=mock_client),
+        patch.dict("os.environ", {"CLASSIFIER_PROTOCOL": "chat_logprobs"}),
+    ):
         await classify_request("new prompt to trigger evict", bypass_cache=True)
 
 
@@ -1178,146 +1165,7 @@ async def _run_chat_completions_error_and_routing_branches():
             )
             assert r.status_code == 502
 
-        # 8. Ollama routing branches
-        ollama_tests = [
-            ("llm-routing-auto-ollama", "agent-reasoning-core", "ollama-deepseek-v4-pro"),
-            ("llm-routing-auto-ollama", "agent-complex-core", "ollama-deepseek-v4-flash"),
-            ("llm-routing-ollama", "agent-simple-core", "ollama-deepseek-v4-flash"),
-        ]
-        for c_mod, tier, expected_proxy in ollama_tests:
-            with (
-                patch("router.main.classify_request", return_value=(tier, 5.0, False, tier)),
-                patch("router.main.get_http_client", return_value=mock_http),
-            ):
-                r = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": c_mod,
-                        "messages": [{"role": "user", "content": f"test {c_mod}"}],
-                    },
-                    headers={"Authorization": "Bearer test-key"},
-                )
-                assert r.status_code == 200
-
-        # Ollama active cooldown
-        rm._ollama_cooldown_until = time.monotonic() + 60.0
-        with (
-            patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
-            patch("router.main.get_http_client", return_value=mock_http),
-        ):
-            r = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "llm-routing-auto-ollama",
-                    "messages": [{"role": "user", "content": "auto cooldown"}],
-                },
-                headers={"Authorization": "Bearer test-key"},
-            )
-            assert r.status_code == 200
-
-        with patch("router.main.get_http_client", return_value=mock_http):
-            r = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "llm-routing-ollama",
-                    "messages": [{"role": "user", "content": "direct cooldown"}],
-                },
-                headers={"Authorization": "Bearer test-key"},
-            )
-            assert r.status_code == 429
-        rm._ollama_cooldown_until = 0.0
-
-        # Ollama failure (transient)
-        mock_ollama_fail = AsyncMock()
-        resp_500 = MagicMock(status_code=500, text="Internal Server Error")
-        mock_ollama_fail.post.side_effect = [resp_500, mock_lite_resp]
-        with (
-            patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
-            patch("router.main.get_http_client", return_value=mock_ollama_fail),
-            patch("router.main.save_cooldowns_to_valkey", new=AsyncMock()),
-        ):
-            r = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "llm-routing-auto-ollama",
-                    "messages": [{"role": "user", "content": "ollama fail"}],
-                },
-                headers={"Authorization": "Bearer test-key"},
-            )
-            assert r.status_code == 200
-
-        # Direct ollama with transient failure
-        mock_ollama_fail_direct = AsyncMock()
-        mock_ollama_fail_direct.post.return_value = resp_500
-        with (
-            patch("router.main.get_http_client", return_value=mock_ollama_fail_direct),
-            patch("router.main.save_cooldowns_to_valkey", new=AsyncMock()),
-        ):
-            r = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "llm-routing-ollama",
-                    "messages": [{"role": "user", "content": "direct fail"}],
-                },
-                headers={"Authorization": "Bearer test-key"},
-            )
-            assert r.status_code == 429
-
-        # Ollama failure (non-transient 400)
-        rm._ollama_cooldown_until = 0.0
-        resp_400 = MagicMock(status_code=400, text="Bad Request")
-        mock_ollama_400 = AsyncMock()
-        mock_ollama_400.post.return_value = resp_400
-        with (
-            patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
-            patch("router.main.get_http_client", return_value=mock_ollama_400),
-        ):
-            r = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "llm-routing-auto-ollama",
-                    "messages": [{"role": "user", "content": "ollama 400"}],
-                },
-                headers={"Authorization": "Bearer test-key"},
-            )
-            assert r.status_code == 400
-
-        # Direct ollama 400
-        rm._ollama_cooldown_until = 0.0
-        with (
-            patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
-            patch("router.main.get_http_client", return_value=mock_ollama_400),
-        ):
-            r = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "llm-routing-ollama",
-                    "messages": [{"role": "user", "content": "direct 400"}],
-                },
-                headers={"Authorization": "Bearer test-key"},
-            )
-            assert r.status_code == 400
-
-        # Ollama unexpected exception
-        rm._ollama_cooldown_until = 0.0
-        mock_ollama_exc = AsyncMock()
-        mock_ollama_exc.post.side_effect = RuntimeError("unexpected ollama crash")
-        with (
-            patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
-            patch("router.main.get_http_client", return_value=mock_ollama_exc),
-            patch("router.main.save_cooldowns_to_valkey", new=AsyncMock()),
-        ):
-            r = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "llm-routing-ollama",
-                    "messages": [{"role": "user", "content": "direct crash"}],
-                },
-                headers={"Authorization": "Bearer test-key"},
-            )
-            assert r.status_code == 429
-
-        # 9. Streaming branches:
+        # 8. Streaming branches:
         mock_stream_429 = MagicMock(status_code=429)
         mock_stream_429.aread = AsyncMock(return_value=b"rate limit stream")
         mock_stream_429.aclose = AsyncMock()
@@ -1352,16 +1200,14 @@ async def _run_chat_completions_error_and_routing_branches():
         mock_stream_ok.aclose = AsyncMock()
         mock_http_stream.send.return_value = mock_stream_ok
 
-        rm._ollama_cooldown_until = 0.0
         with (
             patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
             patch("router.main.get_http_client", return_value=mock_http_stream),
-            patch("router.main.save_cooldowns_to_valkey", new=AsyncMock()),
         ):
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "llm-routing-ollama",
+                    "model": "openrouter-auto",
                     "stream": True,
                     "messages": [{"role": "user", "content": "stream err"}],
                 },
@@ -1554,13 +1400,12 @@ async def test_coverage_final_gaps():
             assert "8080" in srv
             assert "8080" in clf
 
-    # 3. _register_openrouter_models_in_db & _register_ollama_models_in_db with empty config path (lines 1161->1160, 1314->1313)
+    # 3. _register_openrouter_models_in_db with empty config path (lines 1161->1160)
     with patch.dict(os.environ, {"LITELLM_CONFIG_PATH": ""}):
         mock_client = AsyncMock()
         mock_client.post.return_value = MagicMock(status_code=200)
         with patch("router.main.get_http_client", return_value=mock_client):
             await _register_openrouter_models_in_db("master-key")
-            await _register_ollama_models_in_db("master-key")
 
     # 4. _periodic_model_sync without master key (line 1612->1608)
     sleep_cnt = 0
@@ -1920,84 +1765,6 @@ async def test_coverage_final_gaps():
                 )
                 await r.aread()
                 mock_s_sync.assert_called_once()
-
-            # chat with stream 429 on ollama model (3569->3572)
-            rm._ollama_cooldown_until = 0.0
-            with patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")):
-                r = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": "llm-routing-ollama",
-                        "stream": True,
-                        "messages": [{"role": "user", "content": "stream 429 ollama"}],
-                    },
-                    headers={"Authorization": "Bearer test-key"},
-                )
-                await r.aread()
-
-            # chat with stream ollama error and valkey save error (3594-3595)
-            rm._ollama_cooldown_until = 0.0
-
-            class StreamOllamaErrIter:
-                def __aiter__(self):
-                    return self
-
-                async def __anext__(self):
-                    raise RuntimeError("ollama stream abort")
-
-            stream_ollama_err = MagicMock(status_code=200)
-            stream_ollama_err.aiter_bytes = lambda: StreamOllamaErrIter()
-            stream_ollama_err.aclose = AsyncMock()
-            mock_http_chat.send.return_value = stream_ollama_err
-            with (
-                patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
-                patch("router.main.save_cooldowns_to_valkey", side_effect=RuntimeError("valkey down")),
-            ):
-                r = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": "llm-routing-ollama",
-                        "stream": True,
-                        "messages": [{"role": "user", "content": "stream valkey err"}],
-                    },
-                    headers={"Authorization": "Bearer test-key"},
-                )
-                await r.aread()
-
-            # Ollama non-streaming cooldown fallback failure (3734-3740)
-            rm._ollama_cooldown_until = time.monotonic() + 100
-            mock_http_chat.post.side_effect = None
-            mock_http_chat.post.return_value = MagicMock(status_code=500, text="fallback failed")
-            with patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")):
-                r = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": "llm-routing-auto-ollama",
-                        "messages": [{"role": "user", "content": "cd fallback fail"}],
-                    },
-                    headers={"Authorization": "Bearer test-key"},
-                )
-                assert r.status_code == 500
-
-            # Ollama non-streaming transient failure where fallback also fails (3772-3778)
-            rm._ollama_cooldown_until = 0.0
-            mock_http_chat.post.side_effect = [
-                MagicMock(status_code=503, text="ollama 503"),
-                MagicMock(status_code=500, text="fallback 500"),
-            ]
-            with (
-                patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
-                patch("router.main.save_cooldowns_to_valkey", new=AsyncMock()),
-            ):
-                r = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": "llm-routing-auto-ollama",
-                        "messages": [{"role": "user", "content": "transient fallback fail"}],
-                    },
-                    headers={"Authorization": "Bearer test-key"},
-                )
-                assert r.status_code == 500
 
             # Non-streaming outer cancelled cleanup (3838-3839)
             with (

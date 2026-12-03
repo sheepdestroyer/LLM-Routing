@@ -44,7 +44,14 @@ try:
         is_transient_status,
         make_pin_session_key,
     )
-    from router.switchyard_engine import SWITCHYARD_ROUTES, SwitchyardEngine, evaluate_decisions
+    from router.switchyard_engine import (
+        SWITCHYARD_ROUTES,
+        SwitchyardEngine,
+        _nfc_normalize,
+        evaluate_decisions,
+        evaluate_decisions_system_one,
+        resolve_pareto_config_from_env,
+    )
 except ImportError:  # pragma: no cover
     from model_metadata import OpenRouterMetadataSync  # type: ignore[no-redef]
     from model_sync import ModelRegistrySync  # type: ignore[no-redef]
@@ -55,7 +62,14 @@ except ImportError:  # pragma: no cover
         is_transient_status,
         make_pin_session_key,
     )
-    from switchyard_engine import SWITCHYARD_ROUTES, SwitchyardEngine, evaluate_decisions  # type: ignore[no-redef]
+    from switchyard_engine import (  # type: ignore[no-redef]
+        SWITCHYARD_ROUTES,
+        SwitchyardEngine,
+        _nfc_normalize,
+        evaluate_decisions,
+        evaluate_decisions_system_one,
+        resolve_pareto_config_from_env,
+    )
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
@@ -194,6 +208,38 @@ def get_switchyard_engine() -> SwitchyardEngine:
     return _switchyard_engine
 
 
+def get_classifier_protocol() -> str:
+    """Return active classifier protocol ('system_one' default, or 'chat_logprobs')."""
+    proto = os.getenv("CLASSIFIER_PROTOCOL", "system_one").strip().lower()
+    if proto in ("system_one", "chat_logprobs"):
+        return proto
+    logger.warning(f"Unknown CLASSIFIER_PROTOCOL={proto!r}; defaulting to 'system_one'")
+    return "system_one"
+
+
+def _resolve_system_one_url() -> str:
+    """Resolve the native llama-server /v1/systemone URL from router_api_base."""
+    base = (router_api_base or LLAMA_CLASSIFIER_URL).rstrip("/")
+    if base.endswith("/v1"):
+        return f"{base}/systemone"
+    return f"{base}/v1/systemone"
+
+
+async def _call_system_one(payload: dict[str, Any]) -> dict[str, Any]:
+    """Query the local classifier backend via native llama-server /v1/systemone."""
+    client = get_classifier_client()
+    resp = await client.post(
+        _resolve_system_one_url(),
+        json=payload,
+        headers={"Authorization": f"Bearer {router_api_key}"},
+        timeout=5.0,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"SystemOne classifier returned HTTP {resp.status_code}")
+    data: dict[str, Any] = resp.json()
+    return data
+
+
 async def _call_decision_classifier(messages: list[dict[str, str]]) -> dict[str, Any]:
     """Query the local classifier backend with logprobs for /v1/decisions."""
     client = get_classifier_client()
@@ -218,7 +264,9 @@ async def _call_decision_classifier(messages: list[dict[str, str]]) -> dict[str,
 
 
 async def _evaluate_switchyard_decision(req_payload: dict[str, Any]) -> dict[str, Any]:
-    """In-process evaluator invoked by SwitchyardEngine for CallDecision steps."""
+    """Dispatch Switchyard CallDecision evaluation to /v1/systemone or /chat/completions."""
+    if get_classifier_protocol() == "system_one":
+        return await evaluate_decisions_system_one(req_payload, call_system_one_fn=_call_system_one)
     return await evaluate_decisions(req_payload, call_classifier_fn=_call_decision_classifier)
 
 
@@ -311,24 +359,11 @@ def estimate_prompt_tokens(body: dict) -> int:
 
 
 async def sync_cooldowns_from_valkey() -> None:
-    """Sync Ollama cooldown and circuit breaker states from Valkey to local memory."""
+    """Sync circuit breaker states from Valkey to local memory."""
     redis = get_redis()
     if not redis:
         return
     try:
-        val = await redis.get("cooldown:ollama")
-        global _ollama_cooldown_until
-        if val is not None:
-            epoch_until = float(val)
-            remaining = epoch_until - time.time()
-            if remaining > 0:
-                _ollama_cooldown_until = time.monotonic() + remaining
-            else:
-                _ollama_cooldown_until = 0.0
-        else:
-            if _ollama_cooldown_until <= time.monotonic():
-                _ollama_cooldown_until = 0.0
-
         breaker = get_breaker()
         await breaker.sync_from_valkey(redis)
     except Exception as e:
@@ -339,21 +374,11 @@ async def sync_cooldowns_from_valkey() -> None:
 
 
 async def save_cooldowns_to_valkey() -> None:
-    """Save local Ollama cooldown and circuit breaker states to Valkey."""
+    """Save circuit breaker states to Valkey."""
     redis = get_redis()
     if not redis:
         return
     try:
-        global _ollama_cooldown_until
-        now_mono = time.monotonic()
-        if _ollama_cooldown_until > now_mono:
-            remaining = _ollama_cooldown_until - now_mono
-            epoch_until = time.time() + remaining
-            ttl = int(max(1.0, remaining))
-            await redis.set("cooldown:ollama", str(epoch_until), ex=ttl)
-        else:
-            await redis.delete("cooldown:ollama")
-
         breaker = get_breaker()
         await breaker.save_to_valkey(redis)
     except Exception as e:
@@ -1049,23 +1074,6 @@ stats: dict[str, Any] = {
     "timeline": [],
 }
 
-# ---------------------------------------------------------------------------
-# OLLAMA COOLDOWN — router-side cooldown for the Ollama backend.
-# LiteLLM Community Edition's deployment cooldown is unreliable for single-
-# deployment model groups (it bypasses cooldown when there's only 1 deployment)
-# and doesn't reliably cooldown fallback-target model groups. Instead, the
-# triage router tracks Ollama failures itself and returns 429 immediately
-# during the cooldown window, skipping the LiteLLM call entirely.
-# ---------------------------------------------------------------------------
-_ollama_cooldown_until: float = 0.0  # monotonic timestamp when cooldown expires
-try:
-    OLLAMA_COOLDOWN_SECONDS: int = int(os.getenv("OLLAMA_COOLDOWN_SECONDS", "300"))  # 5 min default
-    if OLLAMA_COOLDOWN_SECONDS <= 0:
-        raise ValueError("OLLAMA_COOLDOWN_SECONDS must be positive")
-except (TypeError, ValueError) as e:
-    logger.warning(f"Invalid OLLAMA_COOLDOWN_SECONDS value: {e}; defaulting to 300")
-    OLLAMA_COOLDOWN_SECONDS = 300
-
 sticky_qfn_router = StickyQfnRouter()
 
 STATS_JSON_PATH = "/config/router_dir/router_stats.json"
@@ -1442,31 +1450,21 @@ async def _register_openrouter_models_in_db(master_key: str):
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-gpt-5.6-luna",
+                "model_name": "openrouter-pareto-code",
                 "litellm_params": {
-                    "model": "openrouter/openai/gpt-5.6-luna",
+                    "model": "openrouter/openrouter/pareto-code",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "reasoning_effort": "max",
+                    "drop_params": True,
                     "request_timeout": 120,
                 },
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-gpt-5.6-luna-max",
+                "model_name": "openrouter-auto-code",
                 "litellm_params": {
-                    "model": "openrouter/openai/gpt-5.6-luna",
+                    "model": "openrouter/openrouter/auto-code",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "reasoning_effort": "max",
-                    "request_timeout": 120,
-                },
-                "model_info": {"is_public_model_group": True},
-            },
-            {
-                "model_name": "gpt-5.6-luna",
-                "litellm_params": {
-                    "model": "openrouter/openai/gpt-5.6-luna",
-                    "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "reasoning_effort": "max",
+                    "drop_params": True,
                     "request_timeout": 120,
                 },
                 "model_info": {"is_public_model_group": True},
@@ -1499,221 +1497,6 @@ async def _register_openrouter_models_in_db(master_key: str):
         else:
             failed += 1
     logger.info(f"📊 OpenRouter DB registration: {registered} registered, {failed} failed")
-
-
-async def _register_ollama_models_in_db(master_key: str):
-    """Register static ollama models via /model/new so they become DB models.
-
-    LiteLLM's /model_group/info endpoint aggregates model info using its internal
-    model cost map for known providers.  For ollama_chat models not in the map,
-    capabilities (vision, reasoning, function_calling) and token limits come back
-    as null/false.  Registering them as DB models ensures our model_info wins.
-    """
-    if not master_key:
-        logger.warning("No LiteLLM master key provided — skipping Ollama DB registration")
-        return
-
-    admin_url = LITELLM_URL
-    headers = {"Authorization": f"Bearer {master_key}", "Content-Type": "application/json"}
-
-    ollama_models = []
-    litellm_config_path = os.getenv("LITELLM_CONFIG_PATH", "/config/litellm_dir/config.yaml")
-
-    config_paths_to_try = [
-        litellm_config_path,
-        str(Path(__file__).resolve().parent.parent / "litellm" / "config.yaml"),
-        "./litellm/config.yaml",
-    ]
-
-    def _load_yaml(p):
-        """Helper to load a YAML file safely."""
-        if not os.path.exists(p):
-            return None
-        with open(p, encoding="utf-8") as f:
-            return yaml.safe_load(f)
-
-    loaded_from_config = False
-    for path in config_paths_to_try:
-        if path:
-            try:
-                litellm_config = await asyncio.to_thread(_load_yaml, path)
-                if isinstance(litellm_config, dict) and isinstance(litellm_config.get("model_list"), list):
-                    for item in litellm_config["model_list"]:
-                        if isinstance(item, dict):
-                            model_name = item.get("model_name", "")
-                            litellm_params = item.get("litellm_params", {})
-                            model_target = litellm_params.get("model", "") if isinstance(litellm_params, dict) else ""
-                            if (
-                                isinstance(model_name, str)
-                                and (model_name.startswith("ollama-") or model_name.startswith("ollama/"))
-                            ) or (
-                                isinstance(model_target, str)
-                                and (model_target.startswith("ollama_chat/") or model_target.startswith("ollama/"))
-                            ):
-                                # Create a clean deep copy to avoid mutating configuration structures
-                                ollama_models.append(copy.deepcopy(item))
-                    if ollama_models:
-                        logger.info(f"Loaded {len(ollama_models)} Ollama model configurations dynamically from {path}")
-                        loaded_from_config = True
-                        break
-            except Exception as e:
-                logger.warning(f"Failed to load/parse LiteLLM config at {path}: {e}")
-
-    if not loaded_from_config:
-        logger.warning("Could not load Ollama models from config.yaml, falling back to static definitions")
-        ollama_models = [
-            {
-                "model_name": "ollama-deepseek-v4-pro",
-                "litellm_params": {
-                    "model": "ollama_chat/deepseek-v4-pro",
-                    "api_base": "https://api.ollama.com",
-                    "api_key": "os.environ/OLLAMA_API_KEY",
-                    "request_timeout": 120,
-                },
-                "model_info": {
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "mode": "chat",
-                    "max_tokens": 524288,
-                    "max_input_tokens": 524288,
-                    "input_cost_per_token": 0.00000174,
-                    "output_cost_per_token": 0.00000348,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "ollama-deepseek-v4-flash",
-                "litellm_params": {
-                    "model": "ollama_chat/deepseek-v4-flash",
-                    "api_base": "https://api.ollama.com",
-                    "api_key": "os.environ/OLLAMA_API_KEY",
-                    "request_timeout": 120,
-                },
-                "model_info": {
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "mode": "chat",
-                    "max_tokens": 524288,
-                    "max_input_tokens": 524288,
-                    "input_cost_per_token": 0.00000014,
-                    "output_cost_per_token": 0.00000028,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "ollama/GPT-5.6 Luna (max)",
-                "litellm_params": {
-                    "model": "ollama_chat/gpt-5.6-luna",
-                    "api_base": "https://api.ollama.com",
-                    "api_key": "os.environ/OLLAMA_API_KEY",
-                    "reasoning_effort": "max",
-                    "request_timeout": 120,
-                },
-                "model_info": {
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "mode": "chat",
-                    "max_tokens": 1050000,
-                    "max_input_tokens": 1050000,
-                    "input_cost_per_token": 0.0000002,
-                    "output_cost_per_token": 0.0000012,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "ollama-gpt-5.6-luna-max",
-                "litellm_params": {
-                    "model": "ollama_chat/gpt-5.6-luna",
-                    "api_base": "https://api.ollama.com",
-                    "api_key": "os.environ/OLLAMA_API_KEY",
-                    "reasoning_effort": "max",
-                    "request_timeout": 120,
-                },
-                "model_info": {
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "mode": "chat",
-                    "max_tokens": 1050000,
-                    "max_input_tokens": 1050000,
-                    "input_cost_per_token": 0.0000002,
-                    "output_cost_per_token": 0.0000012,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "ollama/gpt-5.6-luna",
-                "litellm_params": {
-                    "model": "ollama_chat/gpt-5.6-luna",
-                    "api_base": "https://api.ollama.com",
-                    "api_key": "os.environ/OLLAMA_API_KEY",
-                    "reasoning_effort": "max",
-                    "request_timeout": 120,
-                },
-                "model_info": {
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "mode": "chat",
-                    "max_tokens": 1050000,
-                    "max_input_tokens": 1050000,
-                    "input_cost_per_token": 0.0000002,
-                    "output_cost_per_token": 0.0000012,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "ollama-gpt-5.6-luna",
-                "litellm_params": {
-                    "model": "ollama_chat/gpt-5.6-luna",
-                    "api_base": "https://api.ollama.com",
-                    "api_key": "os.environ/OLLAMA_API_KEY",
-                    "reasoning_effort": "max",
-                    "request_timeout": 120,
-                },
-                "model_info": {
-                    "supports_vision": True,
-                    "supports_reasoning": True,
-                    "supports_function_calling": True,
-                    "mode": "chat",
-                    "max_tokens": 1050000,
-                    "max_input_tokens": 1050000,
-                    "input_cost_per_token": 0.0000002,
-                    "output_cost_per_token": 0.0000012,
-                    "is_public_model_group": True,
-                },
-            },
-        ]
-
-    client = get_http_client()
-    sem = asyncio.Semaphore(10)
-
-    async def _register_single_ollama_model(payload: dict[str, Any]) -> bool:
-        async with sem:
-            try:
-                r = await client.post(f"{admin_url}/model/new", headers=headers, json=payload, timeout=10.0)
-                if r.status_code in (200, 201):
-                    return True
-                logger.warning(f"model/new {payload.get('model_name')}: HTTP {r.status_code} — {r.text[:200]}")
-            except Exception as e:
-                logger.warning(f"Failed to register {payload.get('model_name')}: {e}")
-            return False
-
-    tasks = [_register_single_ollama_model(payload) for payload in ollama_models]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    registered = 0
-    failed = 0
-    for res in results:
-        if isinstance(res, (KeyboardInterrupt, SystemExit)):  # pragma: no cover
-            raise res
-        if res is True:
-            registered += 1
-        else:
-            failed += 1
-    logger.info(f"📊 Ollama DB registration: {registered} registered, {failed} failed")
 
 
 LANGFUSE_MANAGED_MODELS = [
@@ -1754,36 +1537,27 @@ LANGFUSE_MANAGED_MODELS = [
         0.0,
     ),
     (
-        "ollama-deepseek-v4-pro-def",
-        "ollama-deepseek-v4-pro",
-        "(?i)^(ollama_chat/)?(deepseek-v4-pro|ollama-deepseek-v4-pro)$",
-        "TOKENS",
-        0.00000174,
-        0.00000348,
-        0.0,
-    ),
-    (
-        "ollama-deepseek-v4-flash-def",
-        "ollama-deepseek-v4-flash",
-        "(?i)^(ollama_chat/)?(deepseek-v4-flash|ollama-deepseek-v4-flash)$",
-        "TOKENS",
-        0.00000014,
-        0.00000028,
-        0.0,
-    ),
-    (
-        "ollama-gpt-5.6-luna-def",
-        "ollama-gpt-5.6-luna",
-        "(?i)^(ollama_chat/)?(gpt-5\\.6-luna|ollama-gpt-5\\.6-luna.*)$",
-        "TOKENS",
-        0.0000002,
-        0.0000012,
-        0.0,
-    ),
-    (
         "openrouter-auto-def",
         "openrouter-auto",
         "(?i)^(openrouter/)?(openrouter/auto|openrouter-auto)$",
+        "TOKENS",
+        0.0,
+        0.0,
+        0.0,
+    ),
+    (
+        "openrouter-pareto-code-def",
+        "openrouter-pareto-code",
+        "(?i)^(openrouter/)?(openrouter/pareto-code|openrouter-pareto-code)$",
+        "TOKENS",
+        0.0,
+        0.0,
+        0.0,
+    ),
+    (
+        "openrouter-auto-code-def",
+        "openrouter-auto-code",
+        "(?i)^(openrouter/)?(openrouter/auto-code|openrouter-auto-code)$",
         "TOKENS",
         0.0,
         0.0,
@@ -1797,7 +1571,7 @@ async def _register_langfuse_models_in_db(max_retries: int = 5, retry_delay: flo
 
     This provides model metadata, token unit definitions, and pricing match patterns so
     Langfuse observation and latency dashboards (like P95 Latency by Model, Time to First Token)
-    can properly resolve and aggregate stats for local-qwen, ollama, and openrouter models.
+    can properly resolve and aggregate stats for local-qwen and openrouter models.
 
     Retries up to max_retries with delay to handle race conditions where Langfuse
     or Postgres database migrations are initializing on container startup.
@@ -2164,15 +1938,39 @@ async def classify_request(
             except ValueError:
                 max_chars = 300
             truncated_prompt = prompt[:max_chars] if len(prompt) > max_chars else prompt
-            payload = {
-                "model": router_model_name,
-                "messages": [{"role": "user", "content": system_prompt + truncated_prompt}],
-                "temperature": 0.0,
-                "max_tokens": 15,
-            }
+            protocol = get_classifier_protocol()
+            if protocol == "system_one":
+                post_url = _resolve_system_one_url()
+                payload = _nfc_normalize(
+                    {
+                        "state": truncated_prompt,
+                        "questions": {
+                            "tier": {
+                                "type": "choice",
+                                "instructions": system_prompt.strip()
+                                or "Select the minimum capability tier required for the request.",
+                                "criteria": {
+                                    "agent-simple-core": "Trivial greetings, single-line boilerplate, syntax lookup, or direct Q&A.",
+                                    "agent-medium-core": "Moderate single-file logic, light refactoring, or straightforward bug fix.",
+                                    "agent-complex-core": "Multi-file tracing, algorithmic design, or non-trivial debugging.",
+                                    "agent-reasoning-core": "Heavy multi-step logical deduction or subtle edge-case analysis.",
+                                    "agent-advanced-core": "System architecture, deep concurrency/security audit, or open-ended design.",
+                                },
+                            }
+                        },
+                    }
+                )
+            else:
+                post_url = f"{router_api_base}/chat/completions"
+                payload = {
+                    "model": router_model_name,
+                    "messages": [{"role": "user", "content": system_prompt + truncated_prompt}],
+                    "temperature": 0.0,
+                    "max_tokens": 15,
+                }
             headers = {"Authorization": f"Bearer {router_api_key}"}
 
-            logger.info(f"Classifying intent via {router_api_base} using model {router_model_name}...")
+            logger.info(f"Classifying intent via {post_url} (protocol={protocol}, model={router_model_name})...")
 
             # --- Langfuse child span: classifier call ---
             class_span_obj = None
@@ -2184,14 +1982,14 @@ async def classify_request(
                             trace_context={"trace_id": langfuse_trace_id},
                             name="classifier-qwen",
                             input=prompt[:200],
-                            metadata={"model": router_model_name},
+                            metadata={"model": router_model_name, "protocol": protocol},
                             level="DEFAULT",
                         )
                     except Exception:
                         pass
 
             response = await client.post(
-                f"{router_api_base}/chat/completions",
+                post_url,
                 json=payload,
                 headers=headers,
                 timeout=120.0,
@@ -2212,9 +2010,13 @@ async def classify_request(
                 return "agent-advanced-core", latency, False, "advanced (fallback)"
 
             result = response.json()
-            message_obj = result["choices"][0]["message"]
-            content = message_obj.get("content") or ""
-            content_clean = content.strip()
+            if protocol == "system_one":
+                tier_ans = (result.get("answers") or {}).get("tier") or {}
+                content = tier_ans.get("choice") or ""
+            else:
+                message_obj = result["choices"][0]["message"]
+                content = message_obj.get("content") or ""
+            content_clean = str(content).strip()
             raw_result = content_clean if content_clean else "advanced (empty)"
             logger.info(f"Raw classifier response: '{raw_result}'")
 
@@ -3078,11 +2880,9 @@ ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "agent-complex-core": 262144,
     "agent-reasoning-core": 262144,
     "agent-advanced-core": 262144,
-    "ollama-deepseek-v4-pro": 524288,
-    "ollama-deepseek-v4-flash": 524288,
-    "openrouter-gpt-5.6-luna": 1050000,
-    "openrouter-gpt-5.6-luna-max": 1050000,
     "openrouter-auto": 2000000,
+    "openrouter-pareto-code": 2000000,
+    "openrouter-auto-code": 2000000,
     "free-cloud-auto": 131072,
 }
 DEFAULT_ROUTER_CONTEXT_LIMIT = 262144
@@ -3147,12 +2947,6 @@ async def proxy_models():
                         or model_contexts.get("gx10-llm")
                         or 262144
                     )
-                    ollama_ctx = (
-                        model_contexts.get("ollama-deepseek-v4-pro")
-                        or model_contexts.get("ollama-deepseek-v4-flash")
-                        or 524288
-                    )
-
                     # Inject llm-routing-* models at the top of the list.
                     routing_models = [
                         {
@@ -3163,24 +2957,6 @@ async def proxy_models():
                             "context_length": auto_free_ctx,
                             "max_input_tokens": auto_free_ctx,
                             "max_tokens": auto_free_ctx,
-                        },
-                        {
-                            "id": "llm-routing-auto-ollama",
-                            "object": "model",
-                            "created": 0,
-                            "owned_by": "llm-routing",
-                            "context_length": ollama_ctx,
-                            "max_input_tokens": ollama_ctx,
-                            "max_tokens": ollama_ctx,
-                        },
-                        {
-                            "id": "llm-routing-ollama",
-                            "object": "model",
-                            "created": 0,
-                            "owned_by": "llm-routing",
-                            "context_length": ollama_ctx,
-                            "max_input_tokens": ollama_ctx,
-                            "max_tokens": ollama_ctx,
                         },
                         *[
                             {
@@ -3226,7 +3002,7 @@ async def switchyard_decisions(request: Request):
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from err
 
     try:
-        result = await evaluate_decisions(body, call_classifier_fn=_call_decision_classifier)
+        result = await _evaluate_switchyard_decision(body)
         return JSONResponse(content=result, status_code=200)
     except Exception as exc:
         logger.warning(f"/v1/decisions evaluation failed: {exc}")
@@ -3411,7 +3187,6 @@ async def responses_api(request: Request):
 
     AUTO_MODELS = {
         "llm-routing-auto-free",
-        "llm-routing-auto-ollama",
     }
 
     last_user_message = ""
@@ -3471,7 +3246,7 @@ async def responses_api(request: Request):
         triage_latency = 0.0
         was_cache_hit = False
         raw_classification = f"direct ({client_model})"
-        if client_model in AUTO_MODELS or client_model == "llm-routing-ollama":
+        if client_model in AUTO_MODELS:
             bypass_cache = request.headers.get("x-bypass-cache") == "true"
             (
                 target_model,
@@ -3827,7 +3602,6 @@ async def chat_completions(request: Request):
 
     AUTO_MODELS = {
         "llm-routing-auto-free",
-        "llm-routing-auto-ollama",
     }
 
     client_model = _resolve_key_alias(request, body.get("model", "llm-routing-auto-free"))
@@ -3851,7 +3625,7 @@ async def chat_completions(request: Request):
         _non_streaming_finalized = False
         switchyard_headers: dict[str, str] | None = None
         switchyard_meta: dict[str, Any] = {}
-        if client_model in AUTO_MODELS or client_model == "llm-routing-ollama":
+        if client_model in AUTO_MODELS:
             # Full pipeline: classify → route to best tier
             bypass_cache = request.headers.get("x-bypass-cache") == "true"
             (
@@ -3928,52 +3702,14 @@ async def chat_completions(request: Request):
                     update_meta["user_id"] = _trace_user_id
                 if switchyard_meta:
                     update_meta.update(switchyard_meta)
+                if target_model == "openrouter-pareto-code":
+                    update_meta["pareto_min_coding_score"] = resolve_pareto_config_from_env()["min_coding_score"]
                 parent_obs.update(
                     output={"tier": target_model, "raw": raw_classification},
                     metadata=update_meta,
                 )
             except Exception as e:
                 logger.warning(f"Langfuse trace update failed (non-fatal): {e}")
-
-        # --- PREMIUM PROXY ROUTES ---
-        # ollama: triggered unconditionally for llm-routing-ollama (direct).
-        #      For AUTO models: only triggered when classifier picks agent-advanced-core,
-        #      agent-reasoning-core, or agent-complex-core.
-        #      Reasoning/Advanced tier → deepseek-v4-pro; Complex/below → deepseek-v4-flash
-        #      Proxied to LiteLLM as ollama-deepseek-v4-* — LiteLLM handles the
-        #      native Ollama API call via its built-in ollama_chat provider.
-
-        should_try_ollama = (
-            client_model == "llm-routing-ollama"  # always try (will map to flash for complex/below)
-            or (
-                client_model == "llm-routing-auto-ollama"
-                and target_model in ("agent-advanced-core", "agent-reasoning-core", "agent-complex-core")
-            )
-        )
-
-        original_target_model = target_model
-
-        # --- OLLAMA (via LiteLLM) ---
-        # LiteLLM's ollama_chat provider handles the native Ollama API call.
-        # We just proxy to LiteLLM with the appropriate model name.
-        # LiteLLM's fallback chain handles failures.
-        if should_try_ollama:
-            if client_model == "llm-routing-auto-ollama":
-                if target_model in ("agent-advanced-core", "agent-reasoning-core"):
-                    target_model = "ollama-deepseek-v4-pro"
-                elif target_model == "agent-complex-core":  # pragma: no cover
-                    target_model = "ollama-deepseek-v4-flash"
-            elif client_model == "llm-routing-ollama":
-                if target_model in ("agent-advanced-core", "agent-reasoning-core"):
-                    target_model = "ollama-deepseek-v4-pro"
-                else:
-                    target_model = "ollama-deepseek-v4-flash"
-            else:  # pragma: no cover
-                if target_model in ("agent-advanced-core", "agent-reasoning-core"):
-                    target_model = "ollama-deepseek-v4-pro"
-                else:
-                    target_model = "ollama-deepseek-v4-flash"
-            logger.info(f"Ollama route: proxying to LiteLLM as model={target_model}")
 
         async def execute_proxy(
             model_name: str,
@@ -4011,15 +3747,22 @@ async def chat_completions(request: Request):
                 logger.info(f"Proxying to LiteLLM as model={model_name}")
 
                 # --- Langfuse child span: LiteLLM proxy ---
+                pareto_min_coding_score: float | None = None
+                if model_name == "openrouter-pareto-code":
+                    pareto_min_coding_score = resolve_pareto_config_from_env()["min_coding_score"]
+
                 if langfuse_trace_id:
                     lf_litellm = get_langfuse()
                     if lf_litellm:
                         try:
+                            span_meta: dict[str, Any] = {"model": model_name}
+                            if pareto_min_coding_score is not None:
+                                span_meta["pareto_min_coding_score"] = pareto_min_coding_score
                             litellm_span_obj = lf_litellm.start_observation(
                                 trace_context={"trace_id": langfuse_trace_id},
                                 name="litellm-proxy",
                                 input=model_name,
-                                metadata={"model": model_name},
+                                metadata=span_meta,
                                 level="DEFAULT",
                             )
                         except Exception:
@@ -4070,6 +3813,30 @@ async def chat_completions(request: Request):
                     langfuse_trace_id=langfuse_trace_id,
                     litellm_span_obj=litellm_span_obj,
                 )
+
+                proxy_headers: dict[str, str] = {}
+                if extra_response_headers:
+                    proxy_headers.update(extra_response_headers)
+                if model_name in ("openrouter-pareto-code", "openrouter-auto-code"):
+                    extra_body_raw = body_to_send.get("extra_body")
+                    extra_body = dict(extra_body_raw) if isinstance(extra_body_raw, dict) else {}
+                    if _trace_session_id:
+                        extra_body.setdefault("session_id", _trace_session_id)
+                    if pareto_min_coding_score is not None:
+                        existing_plugins = extra_body.get("plugins")
+                        plugins = (
+                            [
+                                dict(p)
+                                for p in existing_plugins
+                                if isinstance(p, dict) and p.get("id") != "pareto-router"
+                            ]
+                            if isinstance(existing_plugins, list)
+                            else []
+                        )
+                        plugins.append({"id": "pareto-router", "min_coding_score": pareto_min_coding_score})
+                        extra_body["plugins"] = plugins
+                        proxy_headers["X-Pareto-Min-Coding-Score"] = str(pareto_min_coding_score)
+                    body_to_send["extra_body"] = extra_body
 
                 if body.get("stream", False):
                     logger.info(f"Proxying streaming to LiteLLM as model={model_name}")
@@ -4169,16 +3936,6 @@ async def chat_completions(request: Request):
                                     output={"error": type(ex).__name__, "route": "litellm_fallback", "stream": True},
                                 )
                                 finalized = True
-                                if model_name.startswith("ollama-"):
-                                    global _ollama_cooldown_until
-                                    _ollama_cooldown_until = time.monotonic() + OLLAMA_COOLDOWN_SECONDS
-                                    try:
-                                        await save_cooldowns_to_valkey()
-                                        logger.error(
-                                            f"🧊 Ollama failed midway through stream, activating {OLLAMA_COOLDOWN_SECONDS}s cooldown"
-                                        )
-                                    except Exception as save_err:
-                                        logger.warning(f"Failed to save cooldowns to Valkey: {save_err}")
                             finally:
                                 if not finalized:
                                     _end_child_span(
@@ -4194,9 +3951,7 @@ async def chat_completions(request: Request):
                                 if on_release is not None:
                                     on_release()
 
-                        resp_headers: dict[str, str] = {}
-                        if extra_response_headers:
-                            resp_headers.update(extra_response_headers)
+                        resp_headers: dict[str, str] = dict(proxy_headers)
                         if _trace_session_id:
                             resp_headers["X-Session-ID"] = _trace_session_id
                         resp = StreamingResponse(
@@ -4274,9 +4029,7 @@ async def chat_completions(request: Request):
                         )
                         _close_prop_ctx(_prop_ctx)
                         _non_streaming_finalized = True
-                        non_stream_headers: dict[str, str] = {}
-                        if extra_response_headers:
-                            non_stream_headers.update(extra_response_headers)
+                        non_stream_headers: dict[str, str] = dict(proxy_headers)
                         if _trace_session_id:
                             non_stream_headers["X-Session-ID"] = _trace_session_id
                         return JSONResponse(
@@ -4312,125 +4065,21 @@ async def chat_completions(request: Request):
                 if not handoff_to_stream and on_release is not None:
                     on_release()
 
-        if should_try_ollama:
-            # Sync state from Valkey first
-            await sync_cooldowns_from_valkey()
-
-            # --- Router-side Ollama cooldown check ---
-            global _ollama_cooldown_until
-            now_mono = time.monotonic()
-            if now_mono < _ollama_cooldown_until:
-                remaining = int(_ollama_cooldown_until - now_mono)
-                logger.warning(f"⏳ Ollama cooldown active ({remaining}s remaining), skipping {target_model}")
-                if client_model == "llm-routing-auto-ollama":
-                    # Auto mode: silently fall through to the free tier
-                    logger.info(f"Auto-mode fallback: {target_model} → {original_target_model} (Ollama cooled down)")
-                    try:
-                        return await execute_proxy(original_target_model)
-                    except HTTPException:
-                        _end_parent_obs(
-                            parent_obs, output={"error": "all_backends_failed", "route": "ollama_cooldown_fallback"}
-                        )
-                        _close_prop_ctx(_prop_ctx)
-                        _non_streaming_finalized = True
-                        raise
-                else:
-                    # Direct/fallback llm-routing-ollama: return 429 so LiteLLM
-                    # skips this model group and moves to openrouter-auto
-                    _end_parent_obs(parent_obs, output={"error": "ollama_cooldown", "route": "ollama"})
-                    _close_prop_ctx(_prop_ctx)
-                    _non_streaming_finalized = True
-                    raise HTTPException(
-                        status_code=429,
-                        detail=f"Ollama backend cooled down ({remaining}s remaining)",
-                    )
-
-            try:
-                result = await execute_proxy(target_model)
-                return result
-            except HTTPException as e:
-                is_transient = e.status_code in (429, 500, 502, 503, 504)
-                if is_transient:
-                    # Ollama failure — activate router-side cooldown
-                    _ollama_cooldown_until = time.monotonic() + OLLAMA_COOLDOWN_SECONDS
-                    await save_cooldowns_to_valkey()
-                    logger.error(f"🧊 Ollama failed ({e.status_code}), activating {OLLAMA_COOLDOWN_SECONDS}s cooldown")
-                if client_model == "llm-routing-auto-ollama":
-                    if is_transient:
-                        logger.warning(
-                            f"Ollama proxy failed ({e.detail}), falling back to free tier {original_target_model}"
-                        )
-                        try:
-                            return await execute_proxy(original_target_model)
-                        except HTTPException:
-                            _end_parent_obs(
-                                parent_obs, output={"error": "all_backends_failed", "route": "ollama_fallback"}
-                            )
-                            _close_prop_ctx(_prop_ctx)
-                            _non_streaming_finalized = True
-                            raise
-                    else:
-                        _end_parent_obs(
-                            parent_obs, output={"error": f"ollama_non_transient_{e.status_code}", "route": "ollama"}
-                        )
-                        _close_prop_ctx(_prop_ctx)
-                        _non_streaming_finalized = True
-                        raise e
-                else:
-                    # Direct/fallback llm-routing-ollama request
-                    if is_transient:
-                        logger.error(f"Ollama proxy failed ({e.detail}) for direct/fallback request, returning 429")
-                        _end_parent_obs(parent_obs, output={"error": "ollama_rate_limited", "route": "ollama"})
-                        _close_prop_ctx(_prop_ctx)
-                        _non_streaming_finalized = True
-                        raise HTTPException(
-                            status_code=429,
-                            detail="Ollama backend rate limited/unavailable",
-                        ) from e
-                    else:
-                        _end_parent_obs(
-                            parent_obs, output={"error": f"ollama_non_transient_{e.status_code}", "route": "ollama"}
-                        )
-                        _close_prop_ctx(_prop_ctx)
-                        _non_streaming_finalized = True
-                        raise e
-            except Exception as e:  # pragma: no cover
-                # Unexpected error (timeouts, connection issues) — also cooldown to prevent hammering
-                _ollama_cooldown_until = time.monotonic() + OLLAMA_COOLDOWN_SECONDS
-                await save_cooldowns_to_valkey()
-                logger.error(f"🧊 Ollama unexpected error ({e}), activating {OLLAMA_COOLDOWN_SECONDS}s cooldown")
-                if client_model == "llm-routing-auto-ollama":
-                    logger.warning(f"Ollama proxy error ({e}), falling back to free tier {original_target_model}")
-                    try:
-                        return await execute_proxy(original_target_model)
-                    except HTTPException:
-                        _end_parent_obs(
-                            parent_obs, output={"error": "all_backends_failed", "route": "ollama_unexpected_fallback"}
-                        )
-                        _close_prop_ctx(_prop_ctx)
-                        _non_streaming_finalized = True
-                        raise
-                else:
-                    _end_parent_obs(parent_obs, output={"error": type(e).__name__, "route": "ollama"})
-                    _close_prop_ctx(_prop_ctx)
-                    _non_streaming_finalized = True
-                    raise HTTPException(status_code=429, detail="Ollama backend rate limited/unavailable") from e
-        else:
-            try:
-                if switchyard_headers:
-                    return await _execute_with_sticky_qfn(
-                        request,
-                        target_model,
-                        _trace_session_id,
-                        execute_proxy,
-                        base_response_headers=switchyard_headers,
-                    )
-                return await _execute_with_sticky_qfn(request, target_model, _trace_session_id, execute_proxy)
-            except HTTPException:
-                _end_parent_obs(parent_obs, output={"error": "all_backends_failed", "route": "default_proxy"})
-                _close_prop_ctx(_prop_ctx)
-                _non_streaming_finalized = True
-                raise
+        try:
+            if switchyard_headers:
+                return await _execute_with_sticky_qfn(
+                    request,
+                    target_model,
+                    _trace_session_id,
+                    execute_proxy,
+                    base_response_headers=switchyard_headers,
+                )
+            return await _execute_with_sticky_qfn(request, target_model, _trace_session_id, execute_proxy)
+        except HTTPException:
+            _end_parent_obs(parent_obs, output={"error": "all_backends_failed", "route": "default_proxy"})
+            _close_prop_ctx(_prop_ctx)
+            _non_streaming_finalized = True
+            raise
     finally:
         # _non_streaming_finalized: an error path already ended parent_obs and closed _prop_ctx.
         # A returned StreamingResponse ends parent_obs from its generator, so only close here.
@@ -4511,16 +4160,6 @@ async def metrics():
     lines.append("# HELP circuit_breaker_total_trips Total trips across both breakers")
     lines.append("# TYPE circuit_breaker_total_trips counter")
     lines.append(f"circuit_breaker_total_trips {google['total_trips'] + vendor['total_trips']}")
-
-    # Ollama router-side cooldown metrics
-    _now_mono = time.monotonic()
-    _ollama_remaining = max(0.0, _ollama_cooldown_until - _now_mono)
-    lines.append("# HELP ollama_cooldown_active Whether Ollama is in router-side cooldown (1=active)")
-    lines.append("# TYPE ollama_cooldown_active gauge")
-    lines.append(f"ollama_cooldown_active {int(_ollama_remaining > 0)}")
-    lines.append("# HELP ollama_cooldown_remaining_seconds Seconds remaining in Ollama cooldown")
-    lines.append("# TYPE ollama_cooldown_remaining_seconds gauge")
-    lines.append(f"ollama_cooldown_remaining_seconds {_ollama_remaining:.0f}")
 
     lines.extend(sticky_qfn_router.prometheus_lines())
 

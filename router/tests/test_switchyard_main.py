@@ -30,7 +30,10 @@ async def test_get_switchyard_engine_and_classifier_calls():
     mock_client = AsyncMock()
     mock_client.post.return_value = ok_resp
 
-    with patch("router.main.get_classifier_client", return_value=mock_client):
+    with (
+        patch("router.main.get_classifier_client", return_value=mock_client),
+        patch.dict("os.environ", {"CLASSIFIER_PROTOCOL": "chat_logprobs"}),
+    ):
         res = await main._call_decision_classifier([{"role": "user", "content": "hi"}])
         assert res["choices"][0]["message"]["content"] == "capable"
 
@@ -55,6 +58,7 @@ async def test_get_switchyard_engine_and_classifier_calls():
 @pytest.mark.asyncio
 async def test_decisions_endpoint_auth_and_responses(monkeypatch):
     monkeypatch.setattr(main, "_authenticate_client_request", AsyncMock(return_value=None))
+    monkeypatch.setenv("CLASSIFIER_PROTOCOL", "chat_logprobs")
 
     async def fake_eval(payload, *, call_classifier_fn):
         assert "route" in payload["questions"]
@@ -78,6 +82,137 @@ async def test_decisions_endpoint_auth_and_responses(monkeypatch):
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             fail = await client.post("/v1/decisions", json={"questions": {"route": {}}})
             assert fail.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_system_one_decisions_and_pareto_injection(monkeypatch):
+    monkeypatch.delenv("CLASSIFIER_PROTOCOL", raising=False)
+    assert main.get_classifier_protocol() == "system_one"
+
+    monkeypatch.setenv("CLASSIFIER_PROTOCOL", "bogus-proto")
+    assert main.get_classifier_protocol() == "system_one"
+
+    monkeypatch.delenv("CLASSIFIER_PROTOCOL", raising=False)
+    monkeypatch.setattr(main, "router_api_base", "http://127.0.0.1:18086")
+    assert main._resolve_system_one_url() == "http://127.0.0.1:18086/v1/systemone"
+    monkeypatch.setattr(main, "router_api_base", "http://127.0.0.1:8080/v1")
+    assert main._resolve_system_one_url() == "http://127.0.0.1:8080/v1/systemone"
+
+    s1_ok = MagicMock(status_code=200)
+    s1_ok.json.return_value = {
+        "answers": {"route": {"choice": "capable", "probabilities": {"capable": 0.91, "efficient": 0.09}}}
+    }
+    s1_client = AsyncMock()
+    s1_client.post.return_value = s1_ok
+    with patch("router.main.get_classifier_client", return_value=s1_client):
+        dec = await main._evaluate_switchyard_decision(
+            {
+                "questions": {"route": {"kind": {"data": {"options": [{"id": "capable"}, {"id": "efficient"}]}}}},
+                "input": [{"role": "user", "content": "Design distributed Raft consensus"}],
+            }
+        )
+        assert dec["answers"]["route"]["value"]["data"]["selected"] == "capable"
+
+    s1_err = MagicMock(status_code=503)
+    s1_client.post.return_value = s1_err
+    with (
+        patch("router.main.get_classifier_client", return_value=s1_client),
+        pytest.raises(RuntimeError, match="HTTP 503"),
+    ):
+        await main._call_system_one({"state": "hi", "questions": {}})
+
+    # Pareto extra_body injection and header exposure via route/plan-execute + openrouter-auto-code
+    monkeypatch.setattr(main, "_authenticate_client_request", AsyncMock(return_value=None))
+    monkeypatch.setattr(main, "sync_cooldowns_from_valkey", AsyncMock())
+    monkeypatch.setattr(main, "save_persisted_stats", AsyncMock())
+    monkeypatch.setattr(main, "_validate_litellm_master_key", lambda: "sk-master")
+    fake_obs = MagicMock()
+    fake_span = MagicMock()
+    fake_lf = MagicMock()
+    fake_lf.start_observation.return_value = fake_span
+    monkeypatch.setattr(main, "_start_request_trace", lambda *a, **kw: ("trace-pareto", fake_obs, None))
+    monkeypatch.setattr(main, "_end_parent_obs", lambda *a, **kw: None)
+    monkeypatch.setattr(main, "_close_prop_ctx", lambda ctx: None)
+
+    mock_resp = MagicMock(status_code=200)
+    mock_resp.json.return_value = {
+        "id": "chatcmpl-pareto",
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+    }
+    mock_http = AsyncMock()
+    mock_http.post.return_value = mock_resp
+
+    transport = httpx.ASGITransport(app=main.app)
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=fake_lf),
+        patch.dict("os.environ", {"LOCAL_LLM_CODING_SCORE": "0.271"}, clear=False),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "route/plan-execute",
+                    "messages": [{"role": "user", "content": "Refactor module"}],
+                    "extra_body": {"plugins": [{"id": "pareto-router", "min_coding_score": 0.1}, {"id": "other"}]},
+                },
+            )
+            assert resp.status_code == 200
+            assert resp.headers["X-Switchyard-Selected"] == "openrouter-pareto-code"
+            assert resp.headers["X-Pareto-Min-Coding-Score"] == "0.66"
+            sent = mock_http.post.call_args.kwargs["json"]
+            assert sent["model"] == "openrouter-pareto-code"
+            assert sent["extra_body"]["session_id"]
+            assert sent["extra_body"]["plugins"] == [
+                {"id": "other"},
+                {"id": "pareto-router", "min_coding_score": 0.66},
+            ]
+
+            resp_auto = await client.post(
+                "/v1/chat/completions",
+                json={"model": "openrouter-auto-code", "messages": [{"role": "user", "content": "Fix bug"}]},
+            )
+            assert resp_auto.status_code == 200
+            assert "X-Pareto-Min-Coding-Score" not in resp_auto.headers
+            sent_auto = mock_http.post.call_args.kwargs["json"]
+            assert sent_auto["extra_body"]["session_id"]
+
+            # Empty synthesized session_id skips session_id insertion
+            monkeypatch.setattr(main, "extract_or_synthesize_session_id", lambda *_a, **_kw: "")
+            resp_nosess = await client.post(
+                "/v1/chat/completions",
+                json={"model": "openrouter-auto-code", "messages": [{"role": "user", "content": "No sess"}]},
+            )
+            assert resp_nosess.status_code == 200
+            assert "session_id" not in mock_http.post.call_args.kwargs["json"]["extra_body"]
+
+            # Mid-stream 429 on non-agent model covers non-agent stream 429 branch
+            class Stream429Error(RuntimeError):
+                status_code = 429
+
+            class Stream429Iter:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    raise Stream429Error("upstream 429")
+
+            stream_429_resp = MagicMock(status_code=200)
+            stream_429_resp.aiter_bytes = lambda: Stream429Iter()
+            stream_429_resp.aclose = AsyncMock()
+            mock_http.send.return_value = stream_429_resp
+            stream_res = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "openrouter-auto",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "stream 429"}],
+                },
+            )
+            assert stream_res.status_code == 200
+            await stream_res.aread()
 
 
 @pytest.mark.anyio
@@ -206,7 +341,7 @@ async def test_chat_completions_switchyard_route_and_lan_guard(monkeypatch):
             )
             assert resp_plan.status_code == 200
             assert resp_plan.headers["X-Switchyard-Route"] == "route/plan-execute"
-            assert resp_plan.headers["X-Switchyard-Selected"] == "openrouter-auto"
+            assert resp_plan.headers["X-Switchyard-Selected"] == "openrouter-pareto-code"
             assert resp_plan.headers["X-Switchyard-Algorithm"] == "stage_router"
 
     assert fake_obs.update.called

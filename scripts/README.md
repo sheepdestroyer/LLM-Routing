@@ -31,29 +31,9 @@ Automated database backup script that runs before every stack deployment. Uses `
 
 ---
 
-## 2. Routing & Cooldown Verification Scripts
+## 2. Routing & Verification Scripts
 
-These scripts are located in `scripts/verification/` and are used to assert that the router-side Ollama cooldowns and prompt-classification gating function correctly:
-
-### `scripts/verification/verify_ollama_routing.py`
-Sends sample prompts of varying complexity to `llm-routing-auto-ollama` and `llm-routing-ollama` to verify correct gating and routing.
-
-> [!NOTE]
-> Routing `agent-reasoning-core` to the Pro tier (`ollama-deepseek-v4-pro`) is an intentional design choice rather than routing it to the Flash tier. This ensures that reasoning-tier queries receive the highest accuracy and reasoning capabilities available in the Pro model group.
-
-- **Expected Routing (`llm-routing-auto-ollama`)**:
-  - Simple $\rightarrow$ `agent-simple-core`
-  - Complex $\rightarrow$ `ollama-deepseek-v4-flash`
-  - Reasoning $\rightarrow$ `ollama-deepseek-v4-pro` (Intentional design choice)
-- **Expected Routing (`llm-routing-ollama`)**:
-  - Simple/Complex $\rightarrow$ `ollama-deepseek-v4-flash`
-  - Reasoning/Advanced $\rightarrow$ `ollama-deepseek-v4-pro` (Intentional design choice)
-
-### `scripts/verification/verify_ollama_cooldown.py`
-Simulates fallback cascades to verify that failed Ollama requests activate the router-side cooldown (configured by the OLLAMA_COOLDOWN_SECONDS environment variable) and correctly bypass LiteLLM to prevent crash loops.
-
-### `scripts/verification/verify_direct_ollama_cooldown.py`
-Asserts that direct requests to `llm-routing-ollama` immediately trigger the cooldown response without hammering downstream endpoints.
+Verification scripts in `scripts/verification/` validate circuit-breaker state transitions, canonical endpoint routing, Switchyard decisions, and efficiency scoring:
 
 ### `scripts/efficiency_scorecard.py`
 Queries the Langfuse v2 observations API (`LANGFUSE_READ_*` Viewer credentials via `scripts/langfuse_read_auth.py`) over a configurable window (`--hours`, `--session`, `--json`) to report per-model/session cache-hit rate, uncached prompt tokens, total cost, and latency. Tests: `tests/test_efficiency_scorecard.py`.
