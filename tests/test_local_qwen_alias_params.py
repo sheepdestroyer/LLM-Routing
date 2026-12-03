@@ -49,7 +49,6 @@ def test_model_sync_alias_params():
     sync = ModelRegistrySync(
         litellm_url="http://test-litellm:4000",
         master_key="sk-test-key",
-        agy_daemon_url="http://test-agy:5005",
         llama_server_url="http://test-llama:8083",
         whisper_server_url="http://test-whisper:8084",
         classifier_url="http://test-classifier:8086",

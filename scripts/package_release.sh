@@ -25,7 +25,8 @@ tar -czf "$OUTPUT_TAR" \
     router/config.yaml \
     scripts/backup.sh \
     scripts/litellm_secrets.py \
-    scripts/host_agy_daemon.py \
+    scripts/langfuse_read_auth.py \
+    scripts/efficiency_scorecard.py \
     .release_version \
     README.md
 

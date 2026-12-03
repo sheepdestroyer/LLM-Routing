@@ -149,3 +149,57 @@ async def test_streaming_context_is_closed_before_the_response_streams(langfuse_
     assert spans["triage-strata-qwen"].attributes.get(SESSION_ATTR) == SESSION_ID
     assert SESSION_ATTR not in spans["after-request"].attributes
     assert USER_ATTR not in spans["after-request"].attributes
+
+
+async def _responses(client_lf, *, stream, headers, input_payload="Reply with exactly: pong"):
+    ok = MagicMock(status_code=200, headers={"content-type": "application/json"})
+    ok.content = b'{"id":"resp_1","output_text":"pong"}'
+    stream_resp = MagicMock(status_code=200)
+    stream_resp.aiter_bytes = lambda: _SSEStream([b'data: {"type":"response.created"}\n\n', b"data: [DONE]\n\n"])
+    stream_resp.aclose = AsyncMock()
+    http = AsyncMock()
+    http.post.return_value = ok
+    http.send.return_value = stream_resp
+    http.build_request = MagicMock(return_value=MagicMock())
+
+    with (
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "sk-test-master"}),
+        patch("router.main._authenticate_client_request", side_effect=_as_hermes_key),
+        patch("router.main.get_http_client", return_value=http),
+        patch("router.main.get_langfuse", return_value=client_lf),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+    ):
+        transport = ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r = await client.post(
+                "/v1/responses",
+                json={"model": "gx10-llm-hass", "stream": stream, "input": input_payload},
+                headers={"Authorization": "Bearer sk-virtual", **headers},
+            )
+            body = await r.aread()
+    return r, body, http
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["streaming", "non-streaming"])
+async def test_responses_trace_carries_session_and_user(langfuse_spans, stream):
+    client_lf, exporter = langfuse_spans
+    r, _body, http = await _responses(client_lf, stream=stream, headers={"x-session-id": SESSION_ID})
+
+    assert r.status_code == 200
+    assert r.headers["x-session-id"] == SESSION_ID
+    spans = _spans(client_lf, exporter)
+    assert {"triage-responses-gx10-llm-hass", "litellm-proxy"} <= spans.keys()
+    for name in ("triage-responses-gx10-llm-hass", "litellm-proxy"):
+        attrs = spans[name].attributes
+        assert attrs.get(SESSION_ATTR) == SESSION_ID, name
+        assert attrs.get(USER_ATTR) == KEY_USER, name
+
+    # Verify forwarded trace/session headers and metadata to LiteLLM
+    call_kwargs = http.build_request.call_args.kwargs if stream else http.post.call_args.kwargs
+    assert call_kwargs["headers"]["x-session-id"] == SESSION_ID
+    assert call_kwargs["headers"]["X-Langfuse-Trace-Id"]
+    assert call_kwargs["headers"]["langfuse_existing_trace_id"] == call_kwargs["headers"]["X-Langfuse-Trace-Id"]
+    assert call_kwargs["json"]["metadata"]["trace_name"] == "agent-completion"
+    assert call_kwargs["json"]["metadata"]["session_id"] == SESSION_ID
+    assert call_kwargs["json"]["metadata"]["trace_user_id"] == KEY_USER

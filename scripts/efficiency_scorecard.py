@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Read-only Langfuse efficiency scorecard CLI for LLM-Routing.
+
+Queries ``GET /api/public/v2/observations`` using ``LANGFUSE_READ_PUBLIC_KEY`` /
+``LANGFUSE_READ_SECRET_KEY`` (via ``scripts/langfuse_read_auth.py``) and reports
+core reliability, prompt-cache, LAN-offload, cost, and latency KPIs grouped by
+``session_id``, ``user_id``, and ``model``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import urllib.parse
+import urllib.request
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+try:
+    from langfuse_read_auth import load_env_file, trace_reader_auth
+except ImportError:  # pragma: no cover - invoked as `python -m scripts.efficiency_scorecard`
+    from scripts.langfuse_read_auth import load_env_file, trace_reader_auth
+
+LOCAL_MODEL_PREFIXES = ("local-", "x570-", "gx10-")
+
+
+def resolve_env_path(explicit: Path | None = None) -> Path:
+    """Resolve the .env file holding Langfuse credentials without touching secrets."""
+    if explicit is not None:
+        return explicit
+    repo_env = Path(__file__).resolve().parent.parent / ".env"
+    if repo_env.exists():
+        return repo_env
+    return Path.home() / "prod" / "LLM-Routing" / ".env"
+
+
+def resolve_base_url(env_path: Path, explicit: str | None = None) -> str:
+    """Resolve the Langfuse HTTP base URL from CLI flag, environment, or .env."""
+    if explicit:
+        return explicit.rstrip("/")
+    env_vars = load_env_file(env_path) if env_path.exists() else {}
+    host = os.environ.get("LANGFUSE_HOST") or env_vars.get("LANGFUSE_HOST")
+    if host:
+        return host.rstrip("/")
+    port = os.environ.get("LANGFUSE_WEB_PORT") or env_vars.get("LANGFUSE_WEB_PORT") or "3001"
+    return f"http://127.0.0.1:{port}"
+
+
+def is_local_model(model_name: str | None) -> bool:
+    """Return True when a model name belongs to a LAN-hosted inference endpoint."""
+    if not model_name:
+        return False
+    bare = model_name.strip().lower()
+    if bare.startswith("openai/"):
+        bare = bare[len("openai/") :]
+    return bare.startswith(LOCAL_MODEL_PREFIXES)
+
+
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def extract_latency_ms(obs: Mapping[str, Any]) -> float | None:
+    """Return observation latency in milliseconds from `latency` (seconds) or timestamps."""
+    latency_s = _as_float(obs.get("latency"))
+    if latency_s is not None and latency_s >= 0.0:
+        return latency_s * 1000.0
+    start_dt = _parse_iso_dt(obs.get("startTime"))
+    end_dt = _parse_iso_dt(obs.get("endTime"))
+    if start_dt is not None and end_dt is not None:
+        return max(0.0, (end_dt - start_dt).total_seconds() * 1000.0)
+    return None
+
+
+def extract_token_counts(obs: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Return (prompt_tokens, cached_tokens, completion_tokens) for an observation."""
+    usage = obs.get("usageDetails")
+    usage_map: Mapping[str, Any] = usage if isinstance(usage, Mapping) else {}
+
+    cached = _as_int(
+        usage_map.get("cache_read_input_tokens") or usage_map.get("input_cache_read") or usage_map.get("cached_tokens")
+    )
+    cache_create = _as_int(usage_map.get("cache_creation_input_tokens"))
+    raw_input = _as_int(usage_map.get("input") if "input" in usage_map else obs.get("inputUsage"))
+    raw_output = _as_int(usage_map.get("output") if "output" in usage_map else obs.get("outputUsage"))
+    reasoning_out = _as_int(usage_map.get("output_reasoning_tokens"))
+    raw_total = _as_int(usage_map.get("total") if "total" in usage_map else obs.get("totalUsage"))
+
+    if raw_total > 0 and raw_input + raw_output == raw_total and cached <= raw_input:
+        prompt_tokens = raw_input
+        completion_tokens = raw_output
+    else:
+        prompt_tokens = raw_input + cached + cache_create
+        completion_tokens = raw_output + reasoning_out
+    return prompt_tokens, cached, completion_tokens
+
+
+def extract_cost_usd(obs: Mapping[str, Any]) -> float:
+    """Return total USD cost for an observation."""
+    for key in ("totalCost", "calculatedTotalCost"):
+        val = _as_float(obs.get(key))
+        if val is not None:
+            return max(0.0, val)
+    cost_details = obs.get("costDetails")
+    if isinstance(cost_details, Mapping):
+        val = _as_float(cost_details.get("total"))
+        if val is not None:
+            return max(0.0, val)
+    return 0.0
+
+
+def percentile_ms(sorted_values: Sequence[float], pct: float) -> float:
+    """Compute linear-interpolated percentile on sorted latency values (ms)."""
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return round(sorted_values[0], 2)
+    rank = (pct / 100.0) * (len(sorted_values) - 1)
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
+    if lo == hi:
+        return round(sorted_values[lo], 2)
+    frac = rank - lo
+    interp = sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * frac
+    return round(interp, 2)
+
+
+def compute_kpis(observations: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate the core reliability, cache, local-share, cost, and latency KPIs."""
+    total_calls = 0
+    error_calls = 0
+    prompt_tokens = 0
+    cached_tokens = 0
+    completion_tokens = 0
+    local_tokens = 0
+    total_cost_usd = 0.0
+    latencies: list[float] = []
+
+    for obs in observations:
+        total_calls += 1
+        if str(obs.get("level") or "").upper() == "ERROR":
+            error_calls += 1
+        p_tok, c_tok, out_tok = extract_token_counts(obs)
+        prompt_tokens += p_tok
+        cached_tokens += c_tok
+        completion_tokens += out_tok
+        if is_local_model(obs.get("model")):
+            local_tokens += p_tok + out_tok
+        total_cost_usd += extract_cost_usd(obs)
+        lat_ms = extract_latency_ms(obs)
+        if lat_ms is not None:
+            latencies.append(lat_ms)
+
+    latencies.sort()
+    total_tokens = prompt_tokens + completion_tokens
+    return {
+        "total_calls": total_calls,
+        "error_calls": error_calls,
+        "error_rate": round(error_calls / total_calls, 4) if total_calls > 0 else 0.0,
+        "error_rate_pct": round(error_calls / total_calls * 100.0, 2) if total_calls > 0 else 0.0,
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit_ratio_pct": round(cached_tokens / prompt_tokens * 100.0, 2) if prompt_tokens > 0 else 0.0,
+        "completion_tokens": completion_tokens,
+        "local_tokens": local_tokens,
+        "local_token_share_pct": round(local_tokens / total_tokens * 100.0, 2) if total_tokens > 0 else 0.0,
+        "total_cost_usd": round(total_cost_usd, 6),
+        "latency_p50_ms": percentile_ms(latencies, 50.0),
+        "latency_p95_ms": percentile_ms(latencies, 95.0),
+    }
+
+
+def _group_kpis(observations: Sequence[Mapping[str, Any]], field: str) -> dict[str, dict[str, Any]]:
+    buckets: dict[str, list[Mapping[str, Any]]] = {}
+    for obs in observations:
+        raw_key = obs.get(field)
+        key = str(raw_key).strip() if raw_key else "unknown"
+        buckets.setdefault(key, []).append(obs)
+    return {k: compute_kpis(v) for k, v in sorted(buckets.items(), key=lambda item: (-len(item[1]), item[0]))}
+
+
+def build_scorecard(observations: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Build the full efficiency scorecard grouped by session_id, user_id, and model."""
+    return {
+        "summary": compute_kpis(observations),
+        "by_session_id": _group_kpis(observations, "sessionId"),
+        "by_user_id": _group_kpis(observations, "userId"),
+        "by_model": _group_kpis(observations, "model"),
+    }
+
+
+def fetch_observations(
+    *,
+    base_url: str,
+    auth_b64: str,
+    from_start_time: str,
+    user_id: str | None = None,
+    session_id: str | None = None,
+    limit: int = 200,
+    max_pages: int = 20,
+) -> list[dict[str, Any]]:
+    """Fetch paginated GENERATION observations from Langfuse /api/public/v2/observations."""
+    collected: list[dict[str, Any]] = []
+    cursor: str | None = None
+    bounded_limit = max(1, min(1000, limit))
+
+    for _ in range(max_pages):
+        params: dict[str, str] = {
+            "fields": "core,basic,model,usage",
+            "type": "GENERATION",
+            "fromStartTime": from_start_time,
+            "limit": str(bounded_limit),
+        }
+        if user_id:
+            params["userId"] = user_id
+        if session_id:
+            params["sessionId"] = session_id
+        if cursor:
+            params["cursor"] = cursor
+
+        url = f"{base_url.rstrip('/')}/api/public/v2/observations?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth_b64}"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+
+        page_items = payload.get("data") or []
+        for item in page_items:
+            if isinstance(item, dict):
+                collected.append(item)
+
+        meta = payload.get("meta") or {}
+        cursor = meta.get("cursor") if isinstance(meta, dict) else None
+        if not cursor or not page_items:
+            break
+    return collected
+
+
+def format_text_report(scorecard: Mapping[str, Any], *, hours: float) -> str:
+    """Render a compact human-readable scorecard summary."""
+    s = scorecard["summary"]
+    lines = [
+        f"LLM-Routing Efficiency Scorecard (last {hours:g}h)",
+        f"  Calls: {s['total_calls']} (errors={s['error_calls']}, error_rate={s['error_rate_pct']}%)",
+        f"  Tokens: prompt={s['prompt_tokens']} cached={s['cached_tokens']} "
+        f"(cache_hit={s['cache_hit_ratio_pct']}%) completion={s['completion_tokens']}",
+        f"  Local share: {s['local_token_share_pct']}% ({s['local_tokens']} tokens) | Cost: ${s['total_cost_usd']:.6f}",
+        f"  Latency: p50={s['latency_p50_ms']}ms p95={s['latency_p95_ms']}ms",
+    ]
+    for section, title in (
+        ("by_model", "By Model"),
+        ("by_user_id", "By User"),
+        ("by_session_id", "By Session"),
+    ):
+        groups = scorecard.get(section) or {}
+        if groups:
+            lines.append(f"\n{title}:")
+            for key, kpis in groups.items():
+                lines.append(
+                    f"  - {key}: calls={kpis['total_calls']} err={kpis['error_rate_pct']}% "
+                    f"cache_hit={kpis['cache_hit_ratio_pct']}% local={kpis['local_token_share_pct']}% "
+                    f"cost=${kpis['total_cost_usd']:.6f} p50={kpis['latency_p50_ms']}ms p95={kpis['latency_p95_ms']}ms"
+                )
+    return "\n".join(lines)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for efficiency_scorecard.py."""
+    parser = argparse.ArgumentParser(description="Compute Langfuse efficiency scorecard KPIs.")
+    parser.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24)")
+    parser.add_argument("--user-id", default=None, help="Filter observations by userId")
+    parser.add_argument("--session-id", default=None, help="Filter observations by sessionId")
+    parser.add_argument("--env-file", type=Path, default=None, help="Path to .env file with Langfuse credentials")
+    parser.add_argument("--base-url", default=None, help="Langfuse base URL (default: from .env/LANGFUSE_WEB_PORT)")
+    parser.add_argument("--limit", type=int, default=200, help="Page size for v2 observations API (1..1000)")
+    parser.add_argument("--json", action="store_true", help="Emit JSON scorecard")
+    args = parser.parse_args(argv)
+    if args.hours <= 0:
+        parser.error("--hours must be positive")
+    return args
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint."""
+    args = parse_args(argv)
+    env_path = resolve_env_path(args.env_file)
+    auth_b64 = trace_reader_auth(env_path)
+    base_url = resolve_base_url(env_path, args.base_url)
+    from_dt = datetime.now(UTC) - timedelta(hours=args.hours)
+    from_start_time = from_dt.isoformat().replace("+00:00", "Z")
+
+    observations = fetch_observations(
+        base_url=base_url,
+        auth_b64=auth_b64,
+        from_start_time=from_start_time,
+        user_id=args.user_id,
+        session_id=args.session_id,
+        limit=args.limit,
+    )
+    scorecard = {
+        "window_hours": args.hours,
+        "from_start_time": from_start_time,
+        "filters": {"user_id": args.user_id, "session_id": args.session_id},
+        **build_scorecard(observations),
+    }
+
+    if args.json:
+        print(json.dumps(scorecard, indent=2))
+    else:
+        print(format_text_report(scorecard, hours=args.hours))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

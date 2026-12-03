@@ -40,7 +40,6 @@ def _targets(engine: ModelRegistrySync) -> list[dict]:
         *engine.build_x570_models(),
         *engine.build_gx10_models(),
         *engine.build_local_utility_models(),
-        *engine.build_agy_models(),
         *engine.build_ollama_models(),
         *engine.build_openrouter_models(),
     ]
@@ -93,14 +92,12 @@ async def test_a_full_sync_of_unchanged_deployments_patches_nothing(engine, mock
     rows = [_listed(engine, t) for t in _targets(engine)]
     info = MagicMock(status_code=200)
     info.json.return_value = {"data": rows}
-    agy = MagicMock(status_code=200)
-    agy.json.return_value = {"models": [{"id": "gemini-3.8-flash-low"}]}
-    mock_client.get.side_effect = [info, agy, info, info]
+    mock_client.get.side_effect = [info, info, info]
 
     results = await engine.sync_all_models()
 
     assert results["updated"] == 0
-    assert results["unchanged"] == len(rows) == 28
+    assert results["unchanged"] == len(rows) == 17
     mock_client.patch.assert_not_called()
 
 
@@ -123,7 +120,7 @@ async def test_the_first_sync_after_the_upgrade_stamps_the_digest_once(engine, m
 
 async def test_a_changed_key_is_still_applied(engine, mock_client):
     """/model/info lists the same visible params either way: only the digest sees the change."""
-    old = _target(engine, "agy-gemini")
+    old = _target(engine, "x570-llm")
     new = _with_params(old, api_key="rotated-token")
     listed = _listed(engine, old)
     assert listed["litellm_params"] == _listed(engine, new)["litellm_params"]
@@ -189,11 +186,11 @@ async def test_a_spec_without_write_only_params_needs_no_digest(engine, mock_cli
 
 
 async def test_create_records_the_digest_only_when_needed(engine, mock_client):
-    keyed = _target(engine, "agy-opus")
+    keyed = _target(engine, "x570-llm")
     await engine.upsert_model(keyed, {})
     sent = mock_client.post.call_args.kwargs["json"]
     assert sent["model_info"][WRITE_ONLY_DIGEST_KEY] == engine.write_only_digest(keyed["litellm_params"])
-    assert sent["litellm_params"]["api_key"] == "dummy"
+    assert sent["litellm_params"]["api_key"] == "local-token"
     assert WRITE_ONLY_DIGEST_KEY not in keyed["model_info"]  # the spec itself is not mutated
 
     keyless = _target(engine, "openrouter-auto")

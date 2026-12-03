@@ -15,7 +15,7 @@ litellm_settings:
     type: redis
   caching_backend: redis
   callbacks:
-  - langfuse
+  - langfuse_otel
   detailed_debug: false
   drop_params: true
   public_model_groups:
@@ -35,17 +35,6 @@ litellm_settings:
     - local-embed
     - local-stt
     # External / cloud models
-    - agy-gemini
-    - agy-gemini-sse
-    - agy-opus
-    - agy-opus-sse
-    - agy-sonnet
-    - agy-sonnet-sse
-    - agy-gptoss
-    - agy-gptoss-sse
-    - llm-routing-agy
-    - llm-routing-agy-sse
-    - agy-sse
     - ollama-deepseek-v4-pro
     - ollama-deepseek-v4-flash
     - openrouter-auto
@@ -57,21 +46,6 @@ litellm_settings:
     - agent-medium-core
     - agent-simple-core
   fallbacks:
-  - llm-routing-agy:
-    - agy-opus
-    - agent-advanced-core
-    - ollama-deepseek-v4-pro
-    - openrouter-auto
-  - llm-routing-agy-sse:
-    - agy-opus-sse
-    - agent-advanced-core
-    - ollama-deepseek-v4-pro
-    - openrouter-auto
-  - agy-sse:
-    - agy-opus-sse
-    - agent-advanced-core
-    - ollama-deepseek-v4-pro
-    - openrouter-auto
   # local-llm: pooled LAN chat route (x570 primary + GX10 overflow/failover). Strictly LAN-only:
   # security logs and legal case chats must never leave the LAN. gx10-llm has no fallback of its own.
   - local-llm:
@@ -85,20 +59,6 @@ litellm_settings:
   # gx10-llm-vl have no fallbacks of their own.
   - local-llm-vl:
     - x570-llm-vl
-  - agy-gemini:
-    - local-llm
-  - agy-gemini-sse:
-    - agy-opus-sse
-    - agent-advanced-core
-    - ollama-deepseek-v4-pro
-    - openrouter-auto
-  - agy-opus:
-    - agy-gemini
-    - local-llm
-  - agy-opus-sse:
-    - agent-advanced-core
-    - ollama-deepseek-v4-pro
-    - openrouter-auto
   - agent-simple-core:
     - agent-medium-core
     - agent-complex-core
@@ -122,8 +82,6 @@ litellm_settings:
     - ollama-deepseek-v4-pro
     - openrouter-auto
   - agent-advanced-core:
-    - x570-llm
-    - gx10-llm
     - ollama-deepseek-v4-pro
     - openrouter-auto
 
@@ -351,82 +309,6 @@ model_list:
   model_name: local-embed
   model_info:
     mode: embedding
-    is_public_model_group: true
-
-# --- Agent tier local safety-net bootstraps ---
-- model_name: agent-advanced-core
-  litellm_params:
-    api_base: X570_LLM_URL_PLACEHOLDER
-    api_key: local-token
-    model: openai/x570-llm
-    request_timeout: 120
-  model_info:
-    mode: chat
-    max_tokens: 262144
-    max_input_tokens: 262144
-    supports_function_calling: true
-    supports_reasoning: true
-    supports_vision: true
-    is_public_model_group: true
-
-- model_name: agent-reasoning-core
-  litellm_params:
-    api_base: X570_LLM_URL_PLACEHOLDER
-    api_key: local-token
-    model: openai/x570-llm
-    request_timeout: 120
-  model_info:
-    mode: chat
-    max_tokens: 262144
-    max_input_tokens: 262144
-    supports_function_calling: true
-    supports_reasoning: true
-    supports_vision: true
-    is_public_model_group: true
-
-- model_name: agent-complex-core
-  litellm_params:
-    api_base: X570_LLM_URL_PLACEHOLDER
-    api_key: local-token
-    model: openai/x570-llm
-    request_timeout: 120
-  model_info:
-    mode: chat
-    max_tokens: 262144
-    max_input_tokens: 262144
-    supports_function_calling: true
-    supports_reasoning: true
-    supports_vision: true
-    is_public_model_group: true
-
-- model_name: agent-medium-core
-  litellm_params:
-    api_base: X570_LLM_URL_PLACEHOLDER
-    api_key: local-token
-    model: openai/x570-llm
-    request_timeout: 120
-  model_info:
-    mode: chat
-    max_tokens: 262144
-    max_input_tokens: 262144
-    supports_function_calling: true
-    supports_reasoning: true
-    supports_vision: true
-    is_public_model_group: true
-
-- model_name: agent-simple-core
-  litellm_params:
-    api_base: X570_LLM_URL_PLACEHOLDER
-    api_key: local-token
-    model: openai/x570-llm
-    request_timeout: 120
-  model_info:
-    mode: chat
-    max_tokens: 262144
-    max_input_tokens: 262144
-    supports_function_calling: true
-    supports_reasoning: true
-    supports_vision: true
     is_public_model_group: true
 
 redis_settings:

@@ -14,7 +14,7 @@ Pod=llm-routing.pod
 AddHost=POD_NAME_PLACEHOLDER:127.0.0.1
 # Upstream litellm >= 1.112.0 switched to USER 65532:65532 (nonroot), which maps to an
 # unprivileged subuid under rootless Podman and cannot read 0600/0700 host-owned bind
-# mounts (/config/.env, /config/gemini_auth). Container UID/GID 0 maps to unprivileged
+# mounts (/config/.env). Container UID/GID 0 maps to unprivileged
 # host user `boy` inside the pod's shared rootless user namespace (SELinux container_t).
 User=0
 Group=0
@@ -27,6 +27,7 @@ Environment=DATABASE_URL=postgresql://postgres:POSTGRES_PASSWORD_ENCODED_PLACEHO
 Environment=STORE_MODEL_IN_DB=True
 Environment=LITELLM_LOG=INFO
 Environment=LANGFUSE_HOST=http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER
+Environment=LANGFUSE_OTEL_HOST=http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER
 Environment=LANGFUSE_MEDIA_UPLOAD_ENABLED=false
 Environment=LITELLM_MASTER_KEY=LITELLM_MASTER_KEY_PLACEHOLDER
 Environment=LITELLM_UI_USERNAME=LITELLM_UI_USERNAME_PLACEHOLDER
@@ -46,7 +47,6 @@ Secret=LITELLM_MIGRATE_FROM_SECRET_PLACEHOLDER,type=env,target=LITELLM_MIGRATE_F
 Volume=DATA_ROOT_PLACEHOLDER/litellm-rendered/config.yaml:/app/config.yaml
 Volume=DATA_ROOT_PLACEHOLDER/litellm-rendered/entrypoint.py:/app/entrypoint.py
 Volume=EFFECTIVE_ENV_FILE_PLACEHOLDER:/config/.env
-Volume=HOME_PLACEHOLDER/.gemini:/config/gemini_auth
 HealthCmd=python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:LITELLM_PORT_PLACEHOLDER/health/liveness', timeout=3)"
 HealthInterval=15s
 HealthTimeout=10s

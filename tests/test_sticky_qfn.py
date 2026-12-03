@@ -677,3 +677,97 @@ async def test_cancellation_setup_errors_cooldown_repin_and_stream_failure_cover
                     headers={"Authorization": "Bearer test-key", "x-session-id": "repin-cancel"},
                 )
     assert rm.sticky_qfn_router._inflight == {"x570": 0, "gx10": 0}
+
+
+async def _post_responses(
+    http_client: AsyncMock, model: str, *, session_id: str | None = "resp-sess", stream: bool = False
+):
+    headers = {"Authorization": "Bearer test-key"}
+    if session_id:
+        headers["x-session-id"] = session_id
+    with (
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-key"}),
+        patch("router.main.get_http_client", return_value=http_client),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=None),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+    ):
+        transport = ASGITransport(app=rm.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={"model": model, "stream": stream, "input": "hi"},
+                headers=headers,
+            )
+            await resp.aread()
+            return resp
+
+
+def _responses_ok(text: str = "ok") -> MagicMock:
+    resp = MagicMock(status_code=200, headers={"content-type": "application/json"})
+    resp.content = f'{{"id":"resp_1","output_text":"{text}"}}'.encode()
+    return resp
+
+
+@pytest.mark.asyncio
+async def test_responses_sticky_qfn_chat_and_hass_routing():
+    http = AsyncMock()
+    http.post.return_value = _responses_ok()
+
+    # Hold one x570 slot -> overflow to gx10
+    release_x570 = rm.sticky_qfn_router.acquire("x570")
+    try:
+        r_over = await _post_responses(http, "local-llm", session_id="resp-over")
+        assert r_over.status_code == 200
+        assert r_over.headers["x-llm-backend"] == "gx10"
+        assert r_over.headers["x-llm-route-reason"] == "overflow"
+        assert r_over.headers["x-session-id"] == "resp-over"
+        assert http.post.call_args.kwargs["json"]["model"] == "gx10-llm"
+    finally:
+        release_x570()
+
+    # Pinned to gx10 even when x570 is free
+    r_pin = await _post_responses(http, "local-llm", session_id="resp-over")
+    assert r_pin.status_code == 200
+    assert r_pin.headers["x-llm-backend"] == "gx10"
+    assert r_pin.headers["x-llm-route-reason"] == "pinned"
+
+    # Non-streaming 503 failover from x570 to gx10
+    rm.sticky_qfn_router.reset()
+    http_fb = AsyncMock()
+    http_fb.post.side_effect = [_json_err(503), _responses_ok("fallback")]
+    r_fb = await _post_responses(http_fb, "local-llm", session_id="resp-fb")
+    assert r_fb.status_code == 200
+    assert r_fb.headers["x-llm-backend"] == "gx10"
+    assert r_fb.headers["x-llm-route-reason"] == "failover"
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is True
+
+    # HASS pool primary + failover on /v1/responses
+    rm.sticky_qfn_router.reset()
+    http_hass = AsyncMock()
+    http_hass.post.side_effect = [_json_err(503), _responses_ok("hass fallback")]
+    r_hass = await _post_responses(http_hass, HASS_POOL_MODEL, session_id="resp-hass")
+    assert r_hass.status_code == 200
+    assert r_hass.headers["x-llm-backend"] == "x570"
+    assert r_hass.headers["x-llm-route-reason"] == "hass_failover"
+    assert [c.kwargs["json"]["model"] for c in http_hass.post.call_args_list] == [
+        "gx10-llm-hass",
+        "x570-llm-hass",
+    ]
+
+    # Streaming failover releases slots cleanly
+    rm.sticky_qfn_router.reset()
+    err_stream = MagicMock(status_code=503)
+    err_stream.aread = AsyncMock(return_value=b"busy")
+    err_stream.aclose = AsyncMock()
+    ok_stream = MagicMock(status_code=200)
+    ok_stream.aiter_bytes = lambda: _SSEStream([b'data: {"type":"response.created"}\n\n', b"data: [DONE]\n\n"])
+    ok_stream.aclose = AsyncMock()
+    http_stream = AsyncMock()
+    http_stream.build_request = MagicMock(return_value=MagicMock())
+    http_stream.send.side_effect = [err_stream, ok_stream]
+    r_stream = await _post_responses(http_stream, "local-llm", session_id="resp-stream-fb", stream=True)
+    assert r_stream.status_code == 200
+    assert r_stream.headers["x-llm-backend"] == "gx10"
+    assert r_stream.headers["x-llm-route-reason"] == "failover"
+    assert rm.sticky_qfn_router._inflight == {"x570": 0, "gx10": 0}

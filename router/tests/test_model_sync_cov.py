@@ -14,7 +14,6 @@ def sync_engine(mock_client):
     return ModelRegistrySync(
         litellm_url="http://test-litellm:4000",
         master_key="sk-test-key",
-        agy_daemon_url="http://test-agy:5005",
         llama_server_url="http://test-llama:8083",
         whisper_server_url="http://test-whisper:8084",
         classifier_url="http://test-classifier:8086",
@@ -27,7 +26,6 @@ async def test_aenter_with_external_client(mock_client):
     sync = ModelRegistrySync(
         litellm_url="http://test",
         master_key="sk",
-        agy_daemon_url="http://test",
         llama_server_url="http://test",
         whisper_server_url="http://test",
         classifier_url="http://test",
@@ -42,7 +40,6 @@ async def test_aenter_without_external_client():
     sync = ModelRegistrySync(
         litellm_url="http://test",
         master_key="sk",
-        agy_daemon_url="http://test",
         llama_server_url="http://test",
         whisper_server_url="http://test",
         classifier_url="http://test",
@@ -63,7 +60,6 @@ async def test_aclose_exception():
     sync = ModelRegistrySync(
         litellm_url="http://test",
         master_key="sk",
-        agy_daemon_url="http://test",
         llama_server_url="http://test",
         whisper_server_url="http://test",
         classifier_url="http://test",
@@ -80,7 +76,6 @@ async def test_get_client_creates_and_reuses_owned_client():
     sync = ModelRegistrySync(
         litellm_url="http://test",
         master_key="sk",
-        agy_daemon_url="http://test",
         llama_server_url="http://test",
         whisper_server_url="http://test",
         classifier_url="http://test",
@@ -171,17 +166,6 @@ async def test_remove_stale_models_delete_fails(sync_engine, mock_client):
 
 
 @pytest.mark.anyio
-async def test_discover_agy_latest_flash_no_matching_versions(sync_engine, mock_client):
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"models": [{"id": "gemini-pro"}, {"id": "claude-3-opus"}]}
-    mock_client.get.return_value = mock_resp
-
-    res = await sync_engine.discover_agy_latest_flash()
-    assert res == "gemini-3.8-flash"
-
-
-@pytest.mark.anyio
 async def test_upsert_model_existing_non_db_or_no_id(sync_engine):
     target = {"model_name": "existing-model", "litellm_params": {}, "model_info": {}}
 
@@ -214,7 +198,6 @@ async def test_sync_all_models_refresh_prune_fetch_error(sync_engine):
 
     with (
         patch.object(sync_engine, "get_existing_models", side_effect=fake_get_existing),
-        patch.object(sync_engine, "discover_agy_latest_flash", return_value="gemini-3.8-flash"),
         patch.object(sync_engine, "prune_duplicates", return_value=0),
         patch.object(sync_engine, "remove_stale_models", return_value=0),
         patch.object(sync_engine, "upsert_model", return_value=("unchanged", False)),
@@ -241,7 +224,6 @@ async def test_sync_all_models_refresh_stale_fetch_error(sync_engine):
 
     with (
         patch.object(sync_engine, "get_existing_models", side_effect=fake_get_existing),
-        patch.object(sync_engine, "discover_agy_latest_flash", return_value="gemini-3.8-flash"),
         patch.object(sync_engine, "prune_duplicates", return_value=0),
         patch.object(sync_engine, "remove_stale_models", return_value=0),
         patch.object(sync_engine, "upsert_model", return_value=("unchanged", False)),
@@ -257,7 +239,6 @@ async def test_sync_all_models_unknown_actions(sync_engine):
     # Test action not in results with success=False -> failed incremented
     with (
         patch.object(sync_engine, "get_existing_models", return_value=initial),
-        patch.object(sync_engine, "discover_agy_latest_flash", return_value="gemini-3.8-flash"),
         patch.object(sync_engine, "prune_duplicates", return_value=0),
         patch.object(sync_engine, "remove_stale_models", return_value=0),
         patch.object(sync_engine, "upsert_model", return_value=("unknown_action", False)),
@@ -268,7 +249,6 @@ async def test_sync_all_models_unknown_actions(sync_engine):
     # Test action not in results with success=True -> nothing incremented
     with (
         patch.object(sync_engine, "get_existing_models", return_value=initial),
-        patch.object(sync_engine, "discover_agy_latest_flash", return_value="gemini-3.8-flash"),
         patch.object(sync_engine, "prune_duplicates", return_value=0),
         patch.object(sync_engine, "remove_stale_models", return_value=0),
         patch.object(sync_engine, "upsert_model", return_value=("unknown_action", True)),

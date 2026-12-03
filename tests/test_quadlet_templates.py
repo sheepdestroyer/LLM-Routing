@@ -561,3 +561,22 @@ def test_postgres_password_is_a_podman_secret():
     assert 'printf \'%s\' "$POSTGRES_PASSWORD" | podman secret create --replace "$pg_secret" - >/dev/null' in render
     assert render.index("podman secret create") < render.index('python3 - "$src_dir"')
     assert '"POSTGRES_PASSWORD_SECRET_PLACEHOLDER": f"{namespace}-postgres-password",' in render
+
+
+def test_langfuse_otel_and_retired_agy_mounts():
+    import yaml
+
+    config = yaml.safe_load((ROOT / "litellm" / "config.yaml").read_text())
+    assert config["litellm_settings"]["callbacks"] == ["langfuse_otel"]
+
+    litellm = (QUADLETS / "llm-routing-litellm.container").read_text()
+    router = (QUADLETS / "llm-routing-router.container").read_text()
+    pod_yaml = (ROOT / "pod.yaml").read_text()
+
+    assert "Environment=LANGFUSE_OTEL_HOST=http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER" in litellm
+    assert "name: LANGFUSE_OTEL_HOST\n      value: http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER" in pod_yaml
+
+    for forbidden in (".gemini", "/usr/local/bin/agy", "DBUS_SESSION_BUS_ADDRESS", "keyrings"):
+        assert forbidden not in litellm, forbidden
+        assert forbidden not in router, forbidden
+        assert forbidden not in pod_yaml, forbidden

@@ -18,7 +18,7 @@ dependencies = [
     "aiofiles>=24.1.0",
     "jinja2>=3.1.0",
     "orjson>=3.10.0",
-    "langfuse>=2.0.0",
+    "langfuse>=5.3.0,<6",
 ]
 
 [project.optional-dependencies]
@@ -79,7 +79,7 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.15"
-files = ["router", "scripts/host_agy_daemon.py", "scripts/litellm_secrets.py", "scripts/langfuse_read_auth.py"]
+files = ["router", "scripts/litellm_secrets.py", "scripts/langfuse_read_auth.py", "scripts/efficiency_scorecard.py"]
 ignore_missing_imports = true
 follow_imports = "silent"
 warn_redundant_casts = true

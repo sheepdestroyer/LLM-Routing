@@ -119,7 +119,8 @@ async def test_proxy_models_success():
         body = json.loads(response.body)
         model_ids = [m["id"] for m in body["data"]]
         assert "llm-routing-auto-free" in model_ids
-        assert "llm-routing-auto-agy" in model_ids
+        assert "llm-routing-auto-agy" not in model_ids
+        assert "llm-routing-auto-agy-ollama" not in model_ids
         assert "model-a" in model_ids
 
 

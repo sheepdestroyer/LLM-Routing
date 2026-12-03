@@ -2,7 +2,6 @@
 """Entrypoint for LiteLLM container — loads secrets from bind-mounted files."""
 
 import datetime
-import json
 import os
 import re
 import shlex
@@ -29,21 +28,6 @@ if os.path.exists(env_path):
                 except ValueError:
                     val = val.strip().strip('"').strip("'")
                 os.environ.setdefault(key, val)
-
-# Load Gemini OAuth token from Antigravity CLI token file
-token_path = "/config/gemini_auth/antigravity-cli/antigravity-oauth-token"
-if os.path.exists(token_path) and "GEMINI_OAUTH_TOKEN" not in os.environ:
-    try:
-        with open(token_path) as f:
-            creds = json.load(f)
-            if isinstance(creds, dict):
-                token = creds.get("access_token")
-                if not token and isinstance(creds.get("token"), dict):
-                    token = creds["token"].get("access_token")
-                if token:
-                    os.environ["GEMINI_OAUTH_TOKEN"] = token
-    except (OSError, json.JSONDecodeError, AttributeError):
-        pass
 
 
 # Wait for PostgreSQL to be ready before starting LiteLLM

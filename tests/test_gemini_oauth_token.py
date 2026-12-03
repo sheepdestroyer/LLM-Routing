@@ -1,9 +1,4 @@
-import json
-import os
-import pytest
-from unittest.mock import patch, AsyncMock
 from router import main
-import host_agy_daemon
 
 
 def test_parse_oauth_token_info_nested():
@@ -64,7 +59,7 @@ def test_parse_oauth_token_info_invalid_non_dict():
 
 def test_parse_oauth_token_info_missing_token():
     data = {"expiry": "2026-08-14T15:45:24Z"}
-    token, expiry_ms = main._parse_oauth_token_info(data)
+    token, _expiry_ms = main._parse_oauth_token_info(data)
     assert token is None
 
 
@@ -73,49 +68,3 @@ def test_parse_oauth_token_info_invalid_date_str():
     token, expiry_ms = main._parse_oauth_token_info(data)
     assert token == "ya29.invalid_date"
     assert expiry_ms == 0
-
-
-def test_host_agy_daemon_auth_status_valid(tmp_path, monkeypatch):
-    token_file = tmp_path / "antigravity-oauth-token"
-    token_file.write_text(
-        json.dumps(
-            {
-                "auth_method": "consumer",
-                "token": {
-                    "access_token": "mock_tok_live",
-                    "refresh_token": "mock_ref_live",
-                    "expiry": "2026-08-14T18:00:00+02:00",
-                },
-            }
-        )
-    )
-    monkeypatch.setattr(host_agy_daemon, "CLI_TOKEN_PATH", str(token_file))
-    with patch("time.time", return_value=1786715000.0):
-        status = host_agy_daemon.get_auth_status()
-        assert status["authenticated"] is True
-        assert status["source"] == "cli_token"
-
-
-def test_host_agy_daemon_auth_status_missing(tmp_path, monkeypatch):
-    monkeypatch.setattr(host_agy_daemon, "CLI_TOKEN_PATH", str(tmp_path / "nonexistent"))
-    status = host_agy_daemon.get_auth_status()
-    assert status["authenticated"] is False
-    assert status["status"] == "missing"
-
-
-def test_host_agy_daemon_auth_status_invalid_json(tmp_path, monkeypatch):
-    token_file = tmp_path / "antigravity-oauth-token"
-    token_file.write_text("{broken json")
-    monkeypatch.setattr(host_agy_daemon, "CLI_TOKEN_PATH", str(token_file))
-    status = host_agy_daemon.get_auth_status()
-    assert status["authenticated"] is False
-    assert status["status"] == "error"
-
-
-def test_host_agy_daemon_auth_status_empty_json(tmp_path, monkeypatch):
-    token_file = tmp_path / "antigravity-oauth-token"
-    token_file.write_text("{}")
-    monkeypatch.setattr(host_agy_daemon, "CLI_TOKEN_PATH", str(token_file))
-    status = host_agy_daemon.get_auth_status()
-    assert status["authenticated"] is False
-    assert status["status"] == "missing"

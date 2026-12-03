@@ -219,86 +219,6 @@ if [ -z "${POSTGRES_PASSWORD:-}" ]; then
     chmod 600 "$ENV_FILE"
 fi
 
-# 2. Check Gemini OAuth token
-CLI_TOKEN="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-ACTIVE_OAUTH=""
-if [ -f "$CLI_TOKEN" ]; then
-    ACTIVE_OAUTH=$(jq -r '.token.access_token // .access_token // empty' "$CLI_TOKEN" 2>/dev/null || echo "")
-fi
-if [ -z "$ACTIVE_OAUTH" ]; then
-    echo "⚠️ Warning: Could not resolve Google OAuth token from $CLI_TOKEN."
-    echo "Gemini models may fail. Please ensure you are logged into Antigravity ($ agy auth login)."
-fi
-
-# Ensure host agy daemon systemd service is installed and updated
-# The single shared daemon belongs to production; dev must never retarget/restart it.
-if [ "$QUADLET_NAMESPACE" = "llm-routing-prod" ]; then
-AGY_SERVICE_FILE="${HOME}/.config/systemd/user/agy-daemon.service"
-AGY_DAEMON_SCRIPT="${WORKDIR}/scripts/host_agy_daemon.py"
-
-DESIRED_AGY_SERVICE="[Unit]
-Description=Host agy Daemon for LLM-Routing Gateway
-After=network.target
-Wants=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 "${AGY_DAEMON_SCRIPT}"
-Restart=always
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=agy-daemon
-# Private state: daemon HOME (no host MCP servers, hooks, plugins or skills) and per-run workspaces.
-StateDirectory=agy-daemon
-StateDirectoryMode=0700
-WorkingDirectory=%S/agy-daemon
-Environment=AGY_DAEMON_STATE_DIR=%S/agy-daemon
-# Sandbox (user units get PrivateUsers=self implicitly): read-only file system except the state
-# directory (StateDirectory=), the host agy login directory (refresh write-back) and ~/.cache (agy-run lock).
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ReadWritePaths=-%h/.gemini/antigravity-cli -%h/.cache
-
-[Install]
-WantedBy=default.target"
-
-mkdir -p "$(dirname "$AGY_SERVICE_FILE")"
-
-EXISTING_AGY_SERVICE=""
-if [ -f "$AGY_SERVICE_FILE" ]; then
-    EXISTING_AGY_SERVICE="$(cat "$AGY_SERVICE_FILE")"
-fi
-
-if [ "$EXISTING_AGY_SERVICE" != "$DESIRED_AGY_SERVICE" ]; then
-    echo "📋 Installing/updating agy-daemon.service systemd unit..."
-    echo "$DESIRED_AGY_SERVICE" > "$AGY_SERVICE_FILE"
-    systemctl --user daemon-reload 2>/dev/null || true
-    systemctl --user enable agy-daemon.service --no-pager 2>/dev/null || true
-    if systemctl --user is-active --quiet agy-daemon.service 2>/dev/null; then
-        systemctl --user restart agy-daemon.service --no-pager 2>/dev/null || true
-    fi
-fi
-
-# Check host agy daemon status
-if systemctl --user is-active --quiet agy-daemon.service 2>/dev/null; then
-    echo "✓ Host agy daemon is running"
-else
-    echo "⚠️  Warning: Host agy daemon is not running. Starting it..."
-    systemctl --user start agy-daemon.service --no-pager 2>/dev/null || echo "⚠️  Failed to start agy daemon"
-fi
-else
-    echo "ℹ️  Dev uses the existing shared agy daemon; service management is production-only."
-fi
-
-# Verify daemon is responsive
-if curl -s --max-time 2 http://127.0.0.1:5005/run >/dev/null 2>&1; then
-    echo "✓ Host agy daemon responsive on port 5005"
-else
-    echo "⚠️  Warning: Host agy daemon not responding on port 5005"
-fi
-
 # Ensure the env file exists and has secure permissions (owner read/write only)
 touch "$ENV_FILE"
 chmod 600 "$ENV_FILE"
@@ -506,7 +426,7 @@ import sys
 # LITELLM_SALT_KEY and LITELLM_MIGRATE_FROM_MASTER_KEY (Podman secrets of the LiteLLM container only)
 # and LANGFUSE_READ_PUBLIC_KEY / LANGFUSE_READ_SECRET_KEY (read by host-side trace tools only).
 APPLICATION_ENV = {
-    "AGY_DAEMON_URL", "CLASSIFIER_INPUT_MAX_CHARS", "CLICKHOUSE_HTTP_PORT", "CLICKHOUSE_PASSWORD",
+    "CLASSIFIER_INPUT_MAX_CHARS", "CLICKHOUSE_HTTP_PORT", "CLICKHOUSE_PASSWORD",
     "CLICKHOUSE_TCP_PORT", "DATA_ROOT", "LANGFUSE_INIT_USER_PASSWORD",
     "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_WEB_PORT",
     "LANGFUSE_WORKER_PORT", "LLAMA_CLASSIFIER_URL", "LLAMA_SERVER_URL",
