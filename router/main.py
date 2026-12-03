@@ -44,6 +44,7 @@ try:
         is_transient_status,
         make_pin_session_key,
     )
+    from router.switchyard_engine import SWITCHYARD_ROUTES, SwitchyardEngine, evaluate_decisions
 except ImportError:  # pragma: no cover
     from model_metadata import OpenRouterMetadataSync  # type: ignore[no-redef]
     from model_sync import ModelRegistrySync  # type: ignore[no-redef]
@@ -54,6 +55,7 @@ except ImportError:  # pragma: no cover
         is_transient_status,
         make_pin_session_key,
     )
+    from switchyard_engine import SWITCHYARD_ROUTES, SwitchyardEngine, evaluate_decisions  # type: ignore[no-redef]
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
@@ -175,6 +177,49 @@ def get_classifier_client():
             verify=_resolve_verify("CLASSIFIER_CA_BUNDLE"),
         )
     return _classifier_client
+
+
+_switchyard_engine: SwitchyardEngine | None = None
+
+
+def get_switchyard_engine() -> SwitchyardEngine:
+    """Return the shared singleton SwitchyardEngine configured for this gateway."""
+    global _switchyard_engine
+    if _switchyard_engine is None:
+        router_port = os.getenv("ROUTER_PORT") or "5000"
+        _switchyard_engine = SwitchyardEngine(
+            litellm_url=LITELLM_URL,
+            router_url=f"http://127.0.0.1:{router_port}",
+        )
+    return _switchyard_engine
+
+
+async def _call_decision_classifier(messages: list[dict[str, str]]) -> dict[str, Any]:
+    """Query the local classifier backend with logprobs for /v1/decisions."""
+    client = get_classifier_client()
+    payload = {
+        "model": router_model_name,
+        "messages": messages,
+        "temperature": 0.0,
+        "max_tokens": 16,
+        "logprobs": True,
+        "top_logprobs": 5,
+    }
+    resp = await client.post(
+        f"{router_api_base.rstrip('/')}/chat/completions",
+        json=payload,
+        headers={"Authorization": f"Bearer {router_api_key}"},
+        timeout=5.0,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Decision classifier returned HTTP {resp.status_code}")
+    data: dict[str, Any] = resp.json()
+    return data
+
+
+async def _evaluate_switchyard_decision(req_payload: dict[str, Any]) -> dict[str, Any]:
+    """In-process evaluator invoked by SwitchyardEngine for CallDecision steps."""
+    return await evaluate_decisions(req_payload, call_classifier_fn=_call_decision_classifier)
 
 
 _llama_client: httpx.AsyncClient | None = None
@@ -670,9 +715,12 @@ async def _execute_with_sticky_qfn(
     target_model: str,
     trace_session_id: str,
     execute_fn: Callable[..., Any],
+    base_response_headers: dict[str, str] | None = None,
 ) -> Any:
     """Dispatch pooled LAN models via StickyQfnRouter or forward directly otherwise."""
     if not (sticky_qfn_router.enabled and (target_model in CHAT_POOL_MODELS or target_model == HASS_POOL_MODEL)):
+        if base_response_headers:
+            return await execute_fn(target_model, extra_response_headers=base_response_headers)
         return await execute_fn(target_model)
 
     is_chat_pool = target_model in CHAT_POOL_MODELS
@@ -700,6 +748,7 @@ async def _execute_with_sticky_qfn(
         resp = await execute_fn(
             decision.primary_model,
             extra_response_headers={
+                **(base_response_headers or {}),
                 "X-LLM-Backend": decision.primary_host,
                 "X-LLM-Route-Reason": decision.reason,
             },
@@ -716,6 +765,7 @@ async def _execute_with_sticky_qfn(
             resp = await execute_fn(
                 decision.fallback_model,
                 extra_response_headers={
+                    **(base_response_headers or {}),
                     "X-LLM-Backend": decision.fallback_host,
                     "X-LLM-Route-Reason": fb_reason,
                 },
@@ -3033,6 +3083,7 @@ ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "openrouter-gpt-5.6-luna": 1050000,
     "openrouter-gpt-5.6-luna-max": 1050000,
     "openrouter-auto": 2000000,
+    "free-cloud-auto": 131072,
 }
 DEFAULT_ROUTER_CONTEXT_LIMIT = 262144
 
@@ -3131,6 +3182,18 @@ async def proxy_models():
                             "max_input_tokens": ollama_ctx,
                             "max_tokens": ollama_ctx,
                         },
+                        *[
+                            {
+                                "id": route_id,
+                                "object": "model",
+                                "created": 0,
+                                "owned_by": "switchyard",
+                                "context_length": auto_free_ctx,
+                                "max_input_tokens": auto_free_ctx,
+                                "max_tokens": auto_free_ctx,
+                            }
+                            for route_id in SWITCHYARD_ROUTES
+                        ],
                     ]
                     for entry in reversed(routing_models):
                         data["data"].insert(0, entry)
@@ -3151,6 +3214,23 @@ async def proxy_models():
     except Exception as e:
         logger.error(f"Failed to proxy /v1/models: {e}")
         raise HTTPException(status_code=502, detail="Model proxy failed") from e
+
+
+@app.post("/v1/decisions")
+async def switchyard_decisions(request: Request):
+    """Evaluate OpenAI-Decisions choice prompts against the local classifier."""
+    await _authenticate_client_request(request)
+    try:
+        body = await request.json()
+    except Exception as err:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from err
+
+    try:
+        result = await evaluate_decisions(body, call_classifier_fn=_call_decision_classifier)
+        return JSONResponse(content=result, status_code=200)
+    except Exception as exc:
+        logger.warning(f"/v1/decisions evaluation failed: {exc}")
+        raise HTTPException(status_code=502, detail="Decision classifier failed") from exc
 
 
 _VIRTUAL_KEY_CACHE: dict[str, tuple[float, dict]] = {}
@@ -3769,6 +3849,8 @@ async def chat_completions(request: Request):
 
     try:
         _non_streaming_finalized = False
+        switchyard_headers: dict[str, str] | None = None
+        switchyard_meta: dict[str, Any] = {}
         if client_model in AUTO_MODELS or client_model == "llm-routing-ollama":
             # Full pipeline: classify → route to best tier
             bypass_cache = request.headers.get("x-bypass-cache") == "true"
@@ -3783,6 +3865,29 @@ async def chat_completions(request: Request):
                 langfuse_trace_id=langfuse_trace_id,
             )
             logger.info(f"Triage decision (auto/gated): Routing to -> '{target_model}'")
+        elif client_model in SWITCHYARD_ROUTES:
+            sw_start = time.monotonic()
+            sw_decision = await get_switchyard_engine().decide(
+                client_model,
+                body,
+                headers=dict(request.headers),
+                session_id=_trace_session_id,
+                decision_fn=_evaluate_switchyard_decision,
+            )
+            target_model = sw_decision.selected_model
+            triage_latency = (time.monotonic() - sw_start) * 1000.0
+            was_cache_hit = False
+            raw_classification = f"switchyard:{sw_decision.algorithm}:{sw_decision.selected_model}"
+            switchyard_headers = sw_decision.response_headers()
+            switchyard_meta = {
+                "switchyard_route": sw_decision.route,
+                "switchyard_algorithm": sw_decision.algorithm,
+                "switchyard_lan_only": sw_decision.lan_only,
+            }
+            logger.info(
+                f"Switchyard decision ({client_model}): selected='{target_model}' "
+                f"algo={sw_decision.algorithm} lan_only={sw_decision.lan_only}"
+            )
         else:
             # Direct routing: client requested a specific model (DB model, alias, or tier), forward directly to LiteLLM
             target_model = client_model
@@ -3821,6 +3926,8 @@ async def chat_completions(request: Request):
                     update_meta["session_id"] = _trace_session_id
                 if _trace_user_id:
                     update_meta["user_id"] = _trace_user_id
+                if switchyard_meta:
+                    update_meta.update(switchyard_meta)
                 parent_obs.update(
                     output={"tier": target_model, "raw": raw_classification},
                     metadata=update_meta,
@@ -4310,6 +4417,14 @@ async def chat_completions(request: Request):
                     raise HTTPException(status_code=429, detail="Ollama backend rate limited/unavailable") from e
         else:
             try:
+                if switchyard_headers:
+                    return await _execute_with_sticky_qfn(
+                        request,
+                        target_model,
+                        _trace_session_id,
+                        execute_proxy,
+                        base_response_headers=switchyard_headers,
+                    )
                 return await _execute_with_sticky_qfn(request, target_model, _trace_session_id, execute_proxy)
             except HTTPException:
                 _end_parent_obs(parent_obs, output={"error": "all_backends_failed", "route": "default_proxy"})

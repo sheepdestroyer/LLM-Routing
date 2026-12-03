@@ -57,7 +57,7 @@ jobs:
         if: steps.classify.outputs.code == 'true'
         run: |
           uv venv .venv --python "$pythonLocation/bin/python"
-          uv pip install --python .venv/bin/python httpx==0.28.1 pytest pytest-asyncio pytest-xdist anyio pyyaml fastapi "pydantic>=2.0,<3.0" uvicorn python-multipart asyncpg "langfuse>=5.3.0,<6" redis aiofiles==25.1.0 jinja2 orjson playwright ruff mypy pytest-cov coverage
+          uv pip install --python .venv/bin/python httpx==0.28.1 pytest pytest-asyncio pytest-xdist anyio pyyaml fastapi "pydantic>=2.0,<3.0" uvicorn python-multipart asyncpg "langfuse>=5.3.0,<6" redis aiofiles==25.1.0 jinja2 orjson "nemo-switchyard>=0.4.0,<0.5" playwright ruff mypy pytest-cov coverage
           .venv/bin/playwright install --with-deps chromium
 
       - name: Run Ruff Lint & Format Check
