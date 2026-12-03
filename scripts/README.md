@@ -21,8 +21,8 @@ Called by `start-stack.sh` only: `apply` (before the pre-deploy backup and the t
 
 ### `scripts/upgrade-prod.sh`
 Release-driven prod upgrade: `scripts/upgrade-prod.sh [--dry-run] [<tag>]` clones the release tag, syncs the runtime files into `~/prod/LLM-Routing` and redeploys with `start-stack.sh --pull`.
-- Host units that run synced files (`HOST_UNITS`: `agy-daemon.service` runs `scripts/host_agy_daemon.py`) are restarted when their script or unit file changed: right after the sync, and after the redeploy for a unit file `start-stack.sh` regenerated (`daemon-reload` first, no second restart unless that one ran on the old definition). Digests in `~/prod/LLM-Routing/.host-units.sha256` advance only once the unit runs the new content (active and settled), so a failed run is completed by the next one and a repeated run restarts nothing. Details: [README §5.4](../README.md#4-upgrading-production-scriptsupgrade-prodsh).
-- Tests: `tests/test_upgrade_prod_host_units.py` runs the script in a temporary `PROD_DIR` against recording stubs (git, systemctl, mktemp, the release's `start-stack.sh`).
+- Optional host units listed in `HOST_UNITS` (currently empty since `agy-daemon.service` was retired in `v0.1.106`) are restarted only when their synced script or unit file changes, with SHA-256 digests tracked in `~/prod/LLM-Routing/.host-units.sha256` advancing only after the unit settles active. Details: [README §5.4](../README.md#4-upgrading-production-scriptsupgrade-prodsh).
+- Tests: `tests/test_upgrade_prod_host_units.py` runs the script in a temporary `PROD_DIR` against recording stubs (git, systemctl, mktemp, the release's `start-stack.sh`) and verifies retired `agy-daemon.service` stays absent.
 
 ### `scripts/backup.sh`
 Automated database backup script that runs before every stack deployment. Uses `pg_isready` to safely wait for database connections and manages timestamped backups under `backups/`.
@@ -55,6 +55,12 @@ Simulates fallback cascades to verify that failed Ollama requests activate the r
 ### `scripts/verification/verify_direct_ollama_cooldown.py`
 Asserts that direct requests to `llm-routing-ollama` immediately trigger the cooldown response without hammering downstream endpoints.
 
+### `scripts/efficiency_scorecard.py`
+Queries the Langfuse v2 observations API (`LANGFUSE_READ_*` Viewer credentials via `scripts/langfuse_read_auth.py`) over a configurable window (`--hours`, `--session`, `--json`) to report per-model/session cache-hit rate, uncached prompt tokens, total cost, and latency. Tests: `tests/test_efficiency_scorecard.py`.
+
+### `scripts/verification/verify_canonical_endpoints.py`
+Live-stack E2E smoke test for prod or dev (`--dev`), validating canonical routing endpoints, Switchyard routes, LAN-only guards, and Langfuse ingestion visibility.
+
 ### `scripts/verification/mock_rate_limit_server.py`
 A simple HTTP server that returns `429 Rate Limit Exceeded` to simulate rate limits when testing cooldowns.
 - **Usage**: `python3 scripts/verification/mock_rate_limit_server.py` (Runs on `127.0.0.1:9999`)
@@ -75,28 +81,26 @@ These tools are used to benchmark the prompt classifier and extract datasets fro
 
 ---
 
-## 4. Integration Test Suite
+## 4. Integration & Contract Test Suite
 
-The integration test suite is located in the `tests/` and `scripts/` directories. Tests are categorized below based on their primary function:
+The test suite lives under `tests/` and `router/tests/`. Key suites include:
 
-### Circuit Breaker Tests
-- **`tests/test_circuit_breaker.py`**: Unit/integration tests for the dual circuit breaker (`router/circuit_breaker.py`), covering independent Google/Vendor tiers and probe-granting logic.
+### Circuit Breaker & Cooldown Tests
+- **`tests/test_circuit_breaker.py`**: Unit/integration tests for the exponential cooldown breaker (`router/circuit_breaker.py`).
 - **`scripts/verification/verify_breaker.py`**: Sanity verification check for the circuit breaker.
-- **`tests/test_a2_verify.py`**: Quick sanity integration check for the agy proxy circuit breaker.
 
-### Classifier Tests
+### Classifier, Switchyard & Sticky QFN Tests
 - **`tests/test_classifier_accuracy.py`**: Accuracy evaluation suite covering 25 system prompts.
-
-### Routing & Proxy Tests
-- **`tests/test_agy_tiers.py`**: Validates `agy` proxy model tier routing.
-- **`tests/test_antigravity.py`**: Tests the connection to the host Antigravity CLI daemon (`agentapi`).
-- **`router/tests/test_routing_behavior.py`**: Validates Qwen classifier prompt truncation and direct `llm-routing-agy` request fallback routing.
+- **`router/tests/test_switchyard_engine.py`**: Unit tests for Switchyard `v0.4.0` routes (`route/stage-coding`, `route/plan-execute`, `route/auto`, `route/free-overflow`), `POST /v1/decisions`, and fail-closed `X-Lan-Only` / `metadata.lan_only` enforcement.
+- **`tests/test_sticky_qfn.py`**: Validates Sticky QFN Valkey session pinning, overflow to `gx10-llm`, failover cooldowns, and `/v1/responses` coverage.
+- **`tests/test_agy_fallback_policy.py`**: Enforces zero cloud fallback on `local-llm*` / `x570-llm*` / `gx10-llm*`, absence of retired `agy*` routes, and absence of static `x570-llm` inside `agent-*-core` cascades.
+- **`router/tests/test_routing_behavior.py`**: Validates classifier truncation, Switchyard headers, and routing fallback behavior.
 - **`scripts/verification/verify_reasoning_tiers.py`**: Sends prompts across all 5 triage tiers and validates routing to the expected model.
 
 ### Performance & Monitoring Tests
 - **`tests/test_stream_latency.py`**: Measures Time-To-First-Token (TTFT) and token generation speed.
+- **`tests/test_efficiency_scorecard.py`**: Unit tests for the Langfuse v2 observations efficiency scorecard CLI.
 
-### Simulation Tests
-- **`tests/test_agy_behavior.py`**: Asserts the behavior of the `agy` CLI client under quota limits.
+### Quota Observation Utilities
 - **`scripts/test_quota_reset.sh`**: Simulates/triggers quota reset conditions.
 - **`scripts/watch_quota.sh`**: Watch/polling script for observing quota status.
