@@ -143,7 +143,9 @@ sequenceDiagram
 
 | Model | Behavior | Context Length |
 |-------|----------|----------------|
-| `local-llm` | **Pooled LAN chat (strictly LAN-only)**: `StickyQfnRouter` pins single-slot sessions to `x570-llm` (`:8087`) and overflows concurrent requests to `gx10-llm` (`192.168.0.31:8080`, 4-slot `kv-pool`). Zero cloud fallback. | 262,144 |
+| `local-llm` | **Pooled LAN chat (strictly LAN-only)**: `StickyQfnRouter` pins single-slot sessions to `x570-llm` (`:8087`) by default (or `gx10-llm` when virtual-key `metadata.local_llm_primary == "gx10"`) and overflows concurrent requests to the peer host. Zero cloud fallback. | 262,144 |
+| `local-llm-x570` | **Pooled LAN chat — x570 primary (strictly LAN-only)**: always prefers `x570-llm` (`1` slot) first, overflowing/failing over only to `gx10-llm`. Zero cloud fallback. | 262,144 |
+| `local-llm-gx10` | **Pooled LAN chat — GX10 primary (strictly LAN-only)**: always prefers `gx10-llm` (`4` slots) first, overflowing/failing over only to `x570-llm`. Zero cloud fallback. | 262,144 |
 | `local-llm-vl` | **Pooled LAN vision/OCR (strictly LAN-only)**: `gx10-llm` primary (500 s timeout, 0 timeout retries) -> `x570-llm-vl` fallback only. | 262,144 |
 | `local-llm-hass` | **Pooled LAN Home Assistant Assist (strictly LAN-only)**: `gx10-llm-hass` primary -> `x570-llm-hass` failover (`enable_thinking: false`). Works on `/v1/responses` and `/v1/chat/completions`. | 262,144 |
 | `x570-llm` / `-vl` / `-hass` | **Direct single-host x570 Strata (`:8087`)**, no cross-host fallback. | 262,144 |
@@ -200,14 +202,14 @@ sequenceDiagram
 Exposes the entry endpoint (`http://localhost:5000/v1`, HTTPS `https://llm-routing.vendeuvre.lan/v1`) and handles:
 - **Switchyard `v0.4.0` Policy Engine (`router/switchyard_engine.py`)**: Drives `route/stage-coding`, `route/plan-execute`, `route/auto`, and `route/free-overflow`, plus authenticated `POST /v1/decisions` evaluated via `local-classifier` (`logprobs=True, top_logprobs=5`).
 - **Fail-Closed LAN Privacy Guard**: Any `route/*` call carrying `X-Lan-Only: true` (or `1`/`yes`) or `metadata.lan_only: true` bypasses Switchyard and cloud targets immediately and executes on `local-llm` (`X-Switchyard-Algorithm: lan_privacy_guard`).
-- **Sticky QFN Router (`router/sticky_qfn.py`)**: Active on both `/v1/chat/completions` and `/v1/responses`. Pins single-slot `local-llm` sessions to `x570-llm` via Valkey (`qfn:pin:chat:{tenant}:{session}`) and overflows concurrent sessions to `gx10-llm` (`4` elastic `kv-pool` slots), with `60 s` transient-failure cooldown.
+- **Sticky QFN Router (`router/sticky_qfn.py`)**: Active on both `/v1/chat/completions` and `/v1/responses`. Pins single-slot `local-llm` sessions to `x570-llm` by default (overridable via `metadata.local_llm_primary: "gx10"` or explicit `local-llm-x570` / `local-llm-gx10` pools) via Valkey (`qfn:pin:{pool}:{tenant}:{session}`) and overflows concurrent sessions to the peer host (`LOCAL_LLM_PRIMARY_MAX_SLOTS=1`, `LOCAL_LLM_GX10_MAX_SLOTS=4`), with `60 s` transient-failure cooldown.
 - **Context Pre-Screen (`ROUTER_CONTEXT_LIMITS`)**: Rejects prompts exceeding downstream context limits with HTTP 400 and clamps `/v1/models` advertised limits accordingly.
 
 ### B. LiteLLM Proxy Gateway (`litellm/config.yaml`)
 - **`drop_params: true`** and **`callbacks: [langfuse_otel]`** (via `LANGFUSE_OTEL_HOST`).
 - **Local Embedding Model (`local-embed`)**: Zero-cost local `nomic-embed-text-v1.5-Q4_K_M` on `llama-router` (`:8083`), backing PostgreSQL `pgvector` semantic cache (`litellm_semantic_cache`).
 - **Strict LAN Isolation vs Cloud Fallback Chains**:
-  - `local-llm*` (`local-llm`, `local-llm-vl`, `local-llm-hass`) and direct per-host models (`x570-llm*`, `gx10-llm*`) have **zero cloud fallback** (`tests/test_agy_fallback_policy.py` enforces this in CI).
+  - `local-llm*` (`local-llm`, `local-llm-x570`, `local-llm-gx10`, `local-llm-vl`, `local-llm-hass`) and direct per-host models (`x570-llm*`, `gx10-llm*`) have **zero cloud fallback** (`tests/test_agy_fallback_policy.py` enforces this in CI).
   - `agent-*-core` tiers have **no static `x570-llm` deployment** (protecting x570's single slot from fallback cache thrashing) and cascade strictly across OpenRouter free tiers (`agent-simple-core` -> ... -> `agent-advanced-core`) into `openrouter-auto`.
   - `free-cloud-auto` (`FreeLLMAPI` `:3015`) falls back only to `openrouter-auto`.
 
@@ -220,6 +222,8 @@ graph TD
 
     subgraph LANOnly ["Strictly LAN-Only Chains (Zero Cloud Path)"]
         LL[local-llm]:::lan -->|"Sticky overflow / failover"| GX[gx10-llm]:::lan
+        LX[local-llm-x570]:::lan -->|"x570 primary -> gx10 overflow"| GX
+        LG[local-llm-gx10]:::lan -->|"gx10 primary (4 slots) -> x570 overflow"| X[x570-llm]:::lan
         LV[local-llm-vl]:::lan -->|"0 timeout retries"| XV[x570-llm-vl]:::lan
         LH[local-llm-hass]:::lan -->|"Thinking off"| XH[x570-llm-hass]:::lan
     end

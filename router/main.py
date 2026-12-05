@@ -38,6 +38,7 @@ try:
     from router.model_metadata import OpenRouterMetadataSync
     from router.model_sync import ModelRegistrySync
     from router.sticky_qfn import (
+        CHAT_POOL_FIXED_PRIMARY,
         CHAT_POOL_MODELS,
         HASS_POOL_MODEL,
         StickyQfnRouter,
@@ -56,6 +57,7 @@ except ImportError:  # pragma: no cover
     from model_metadata import OpenRouterMetadataSync  # type: ignore[no-redef]
     from model_sync import ModelRegistrySync  # type: ignore[no-redef]
     from sticky_qfn import (  # type: ignore[no-redef]
+        CHAT_POOL_FIXED_PRIMARY,
         CHAT_POOL_MODELS,
         HASS_POOL_MODEL,
         StickyQfnRouter,
@@ -754,9 +756,20 @@ async def _execute_with_sticky_qfn(
     pin_tenant = (raw_alias if isinstance(raw_alias, str) and raw_alias else None) or (
         raw_uid if isinstance(raw_uid, str) and raw_uid else None
     )
+    pin_pool = "chat" if target_model == "local-llm" else f"chat:{target_model}"
+    raw_metadata = getattr(request.state, "auth_metadata", None)
+    meta_primary = raw_metadata.get("local_llm_primary") if isinstance(raw_metadata, dict) else None
+    chat_primary = CHAT_POOL_FIXED_PRIMARY.get(target_model) or (
+        meta_primary if isinstance(meta_primary, str) and meta_primary in ("x570", "gx10") else "x570"
+    )
     pin_session_key = make_pin_session_key(trace_session_id, pin_tenant) if is_chat_pool else None
     if is_chat_pool:
-        decision, release_primary = await sticky_qfn_router.reserve_chat_route(get_redis(), pin_session_key)
+        decision, release_primary = await sticky_qfn_router.reserve_chat_route(
+            get_redis(),
+            pin_session_key,
+            primary_host=chat_primary,
+            pool=pin_pool,
+        )
     else:
         decision = sticky_qfn_router.select_hass_route()
         release_primary = sticky_qfn_router.acquire(decision.primary_host)
@@ -764,7 +777,7 @@ async def _execute_with_sticky_qfn(
 
     async def _finalize_success_pin(host: str, release_fn: Callable[[], None]) -> None:
         try:
-            await sticky_qfn_router.repin(get_redis(), "chat", pin_session_key, host)
+            await sticky_qfn_router.repin(get_redis(), pin_pool, pin_session_key, host)
         except BaseException:
             release_fn()
             raise
@@ -1503,7 +1516,7 @@ LANGFUSE_MANAGED_MODELS = [
     (
         "local-llm-model-def",
         "local-llm",
-        "(?i)^(openai/)?(local-llm|x570-llm|gx10-llm)(-(vl|hass))?$",
+        "(?i)^(openai/)?(local-llm|x570-llm|gx10-llm)(-(vl|hass|x570|gx10))?$",
         "TOKENS",
         0.0,
         0.0,
@@ -2863,6 +2876,8 @@ async def health():
 # limits, 240,896 (the bootstrap) since #738 stopped that.
 ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "local-llm": 262144,
+    "local-llm-x570": 262144,
+    "local-llm-gx10": 262144,
     "local-llm-vl": 262144,
     "local-llm-hass": 262144,
     "x570-llm": 262144,
@@ -2904,8 +2919,16 @@ def extract_model_context_length(entry: dict) -> int | None:
 
 
 @app.get("/v1/models")
-async def proxy_models():
+async def proxy_models(request: Request = None):  # type: ignore[assignment]
     """Proxy /v1/models to LiteLLM, dynamically normalizing model context lengths and injecting routing models."""
+    allowed_models: frozenset[str] | None = None
+    if request is not None:
+        client_token = _extract_bearer_token(request)
+        if client_token and client_token.startswith("sk-") and client_token not in _get_valid_static_keys():
+            vkey_info = await _validate_litellm_virtual_key(client_token)
+            if vkey_info is not None:
+                allowed_models = _get_allowed_models_for_vkey_info(vkey_info)
+
     litellm_key = os.getenv("LITELLM_MASTER_KEY")
     try:
         client = get_http_client()
@@ -2973,6 +2996,12 @@ async def proxy_models():
                     ]
                     for entry in reversed(routing_models):
                         data["data"].insert(0, entry)
+                    if allowed_models is not None:
+                        data["data"] = [
+                            entry
+                            for entry in data["data"]
+                            if isinstance(entry, dict) and entry.get("id") in allowed_models
+                        ]
                     return JSONResponse(content=data, status_code=200)
             except Exception as parse_err:
                 logger.warning(f"Failed to parse /v1/models JSON despite status 200: {parse_err}")
@@ -3000,6 +3029,12 @@ async def switchyard_decisions(request: Request):
         body = await request.json()
     except Exception as err:
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from err
+
+    if isinstance(body, dict):
+        decision_model = _resolve_key_alias(request, body.get("model") or "local-classifier")
+    else:
+        decision_model = "local-classifier"
+    _enforce_key_model_access(request, decision_model)
 
     try:
         result = await _evaluate_switchyard_decision(body)
@@ -3097,35 +3132,50 @@ async def _validate_litellm_virtual_key(token: str) -> dict | None:
     return None
 
 
-async def _authenticate_client_request(request: Request) -> str:
-    """Validate client authorization header against configured secrets and virtual keys in a fail-closed manner.
+_UNRESTRICTED_KEY_MODEL_WILDCARDS = frozenset({"all-proxy-models", "all-team-models", "*"})
 
-    Returns:
-        client_token: The authenticated bearer token.
 
-    Raises:
-        HTTPException(401): If authorization header is missing, malformed, or invalid.
-    """
+def _extract_bearer_token(request: Request) -> str | None:
+    """Extract stripped bearer token from Authorization header, or None if missing/malformed."""
     auth_header = request.headers.get("Authorization") or request.headers.get("authorization")
     if not auth_header:
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-
+        return None
     parts = auth_header.split(maxsplit=1)
     if len(parts) != 2 or parts[0].lower() != "bearer":
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+        return None
+    token = parts[1].strip()
+    return token or None
 
-    client_token = parts[1].strip()
-    if not client_token:  # pragma: no cover
-        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
 
-    # In test environments (pytest), allow test credentials; in production, strictly exclude them.
+def _get_allowed_models_for_vkey_info(vkey_info: dict[str, Any]) -> frozenset[str] | None:
+    """Return allowed model IDs for a virtual key, or None when the key is unrestricted."""
+    raw_models = vkey_info.get("models")
+    if not isinstance(raw_models, list) or not raw_models:
+        return None
+    cleaned = frozenset(m.strip() for m in raw_models if isinstance(m, str) and m.strip())
+    if not cleaned or (cleaned & _UNRESTRICTED_KEY_MODEL_WILDCARDS):
+        return None
+    return cleaned
+
+
+def _enforce_key_model_access(request: Request, model: Any) -> None:
+    """Raise 403 if the authenticated virtual key restricts models and excludes the target model."""
+    allowed = getattr(request.state, "auth_allowed_models", None)
+    if isinstance(allowed, frozenset) and model not in allowed:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Virtual key is not permitted to access model {model!r}",
+        )
+
+
+def _get_valid_static_keys() -> set[str]:
+    """Return configured static API/master keys (plus pytest fixtures during test runs)."""
     hardcoded_test_keys = (
         ["gateway-pass", "local-token", "test-key", "test-token", "test-master-key", "sk-router-testkey", "valid-token"]
         if "pytest" in sys.modules
         else []
     )
-
-    valid_keys = {
+    return {
         k.strip()
         for k in [
             os.getenv("ROUTER_API_KEY"),
@@ -3136,6 +3186,22 @@ async def _authenticate_client_request(request: Request) -> str:
         ]
         if k and str(k).strip() not in _INVALID_MASTER_KEYS and "PLACEHOLDER" not in str(k).upper()
     }
+
+
+async def _authenticate_client_request(request: Request) -> str:
+    """Validate client authorization header against configured secrets and virtual keys in a fail-closed manner.
+
+    Returns:
+        client_token: The authenticated bearer token.
+
+    Raises:
+        HTTPException(401): If authorization header is missing, malformed, or invalid.
+    """
+    client_token = _extract_bearer_token(request)
+    if not client_token:
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+
+    valid_keys = _get_valid_static_keys()
 
     if valid_keys and client_token in valid_keys:
         return client_token
@@ -3149,6 +3215,7 @@ async def _authenticate_client_request(request: Request) -> str:
             request.state.auth_key_alias = vkey_info.get("key_alias")
             request.state.auth_metadata = vkey_info.get("metadata") or {}
             request.state.auth_aliases = vkey_info.get("aliases") or {}
+            request.state.auth_allowed_models = _get_allowed_models_for_vkey_info(vkey_info)
             return client_token
 
     raise HTTPException(status_code=401, detail="Invalid Authorization token")
@@ -3184,6 +3251,7 @@ async def responses_api(request: Request):
     await sync_cooldowns_from_valkey()
 
     client_model = _resolve_key_alias(request, body.get("model", "llm-routing-auto-free"))
+    _enforce_key_model_access(request, client_model)
 
     AUTO_MODELS = {
         "llm-routing-auto-free",
@@ -3605,6 +3673,7 @@ async def chat_completions(request: Request):
     }
 
     client_model = _resolve_key_alias(request, body.get("model", "llm-routing-auto-free"))
+    _enforce_key_model_access(request, client_model)
 
     # Extract or synthesize session_id and user_id for Langfuse tracing
     _trace_session_id = extract_or_synthesize_session_id(body, request)

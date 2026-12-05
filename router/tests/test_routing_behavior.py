@@ -503,3 +503,187 @@ def test_models_endpoint_dynamic_context_normalization():
         assert models_by_id["llm-routing-auto-free"]["max_tokens"] == 262144
         assert "llm-routing-auto-agy" not in models_by_id
         assert "llm-routing-ollama" not in models_by_id
+
+
+@pytest.mark.parametrize(
+    "vkey_models",
+    [
+        [],
+        ["all-proxy-models"],
+        ["all-team-models"],
+        ["*"],
+        ["  "],
+        None,
+    ],
+)
+def test_virtual_key_unrestricted_models_helper_and_catalog(vkey_models):
+    """Unrestricted virtual keys keep full /v1/models catalog and model access."""
+    client = TestClient(app)
+    mock_response = MagicMock(status_code=200)
+    mock_response.json.return_value = {
+        "data": [
+            {"id": "local-llm", "max_input_tokens": 262144},
+            {"id": "local-llm-gx10", "max_input_tokens": 262144},
+            {"id": "openrouter-auto", "max_input_tokens": 2000000},
+        ]
+    }
+    mock_http = AsyncMock()
+    mock_http.get.return_value = mock_response
+    mock_http.post.return_value = MagicMock(
+        status_code=200,
+        json=MagicMock(return_value={"id": "c1", "choices": [{"message": {"content": "ok"}}]}),
+        headers={},
+    )
+    vkey_info = {"user_id": "u-open", "key_alias": "open-key", "metadata": {}, "aliases": {}}
+    if vkey_models is not None:
+        vkey_info["models"] = vkey_models
+
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main._validate_litellm_virtual_key", AsyncMock(return_value=vkey_info)),
+        patch("router.main.sync_cooldowns_from_valkey", AsyncMock()),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=None),
+        patch("router.main.save_persisted_stats", AsyncMock()),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-key"}),
+    ):
+        models_resp = client.get("/v1/models", headers={"Authorization": "Bearer sk-open-vkey"})
+        assert models_resp.status_code == 200
+        ids = {m["id"] for m in models_resp.json()["data"]}
+        assert {"llm-routing-auto-free", "local-llm", "local-llm-gx10", "openrouter-auto"} <= ids
+
+        chat_resp = client.post(
+            "/v1/chat/completions",
+            json={"model": "openrouter-auto", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": "Bearer sk-open-vkey"},
+        )
+        assert chat_resp.status_code == 200
+
+
+def test_virtual_key_acl_enforced_across_endpoints_and_models():
+    """Restricted virtual keys filter /v1/models and block disallowed models with 403 across endpoints."""
+    client = TestClient(app)
+    vkey_info = {
+        "user_id": "florent",
+        "key_alias": "florent",
+        "models": ["local-llm", "local-llm-gx10"],
+        "aliases": {"strata-qwen": "local-llm"},
+        "metadata": {"local_llm_primary": "gx10"},
+    }
+    mock_models_resp = MagicMock(status_code=200)
+    mock_models_resp.json.return_value = {
+        "data": [
+            {"id": "local-llm", "max_input_tokens": 262144},
+            {"id": "local-llm-x570", "max_input_tokens": 262144},
+            {"id": "local-llm-gx10", "max_input_tokens": 262144},
+            {"id": "openrouter-auto", "max_input_tokens": 2000000},
+        ]
+    }
+    mock_ok_chat = MagicMock(
+        status_code=200,
+        json=MagicMock(return_value={"id": "c1", "choices": [{"message": {"content": "ok"}}]}),
+        headers={},
+    )
+    mock_ok_resp = MagicMock(
+        status_code=200,
+        json=MagicMock(return_value={"id": "resp-1", "output": []}),
+        headers={"content-type": "application/json"},
+    )
+    mock_http = AsyncMock()
+    mock_http.get.return_value = mock_models_resp
+    mock_http.post.side_effect = [mock_ok_chat, mock_ok_chat, mock_ok_resp]
+    validate_mock = AsyncMock(return_value=vkey_info)
+
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main._validate_litellm_virtual_key", validate_mock),
+        patch("router.main.sync_cooldowns_from_valkey", AsyncMock()),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=None),
+        patch("router.main.save_persisted_stats", AsyncMock()),
+        patch("router.main.sticky_qfn_router.reset"),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-key"}),
+    ):
+        headers = {"Authorization": "Bearer sk-restricted-florent"}
+
+        # /v1/models filtered strictly to key's allowed models
+        m_resp = client.get("/v1/models", headers=headers)
+        assert m_resp.status_code == 200
+        assert [m["id"] for m in m_resp.json()["data"]] == ["local-llm", "local-llm-gx10"]
+
+        # Disallowed models -> 403 on chat/completions, responses, decisions
+        for bad_model in ("openrouter-auto", "local-llm-x570"):
+            r_bad_chat = client.post(
+                "/v1/chat/completions",
+                json={"model": bad_model, "messages": [{"role": "user", "content": "hi"}]},
+                headers=headers,
+            )
+            assert r_bad_chat.status_code == 403
+            assert bad_model in r_bad_chat.json()["detail"]
+
+        r_bad_resp = client.post(
+            "/v1/responses",
+            json={"model": "openrouter-auto", "input": "hi"},
+            headers=headers,
+        )
+        assert r_bad_resp.status_code == 403
+
+        r_bad_dec = client.post("/v1/decisions", json={"questions": {}}, headers=headers)
+        assert r_bad_dec.status_code == 403
+
+        # Non-dict JSON body on /v1/decisions resolves to local-classifier -> 403 for restricted key
+        r_bad_dec_list = client.post("/v1/decisions", json=[], headers=headers)
+        assert r_bad_dec_list.status_code == 403
+
+        # Allowed models (alias strata-qwen -> local-llm, direct local-llm-gx10, responses local-llm) -> 200
+        r_alias = client.post(
+            "/v1/chat/completions",
+            json={"model": "strata-qwen", "messages": [{"role": "user", "content": "hi"}]},
+            headers=headers,
+        )
+        assert r_alias.status_code == 200
+
+        r_gx10 = client.post(
+            "/v1/chat/completions",
+            json={"model": "local-llm-gx10", "messages": [{"role": "user", "content": "hi"}]},
+            headers=headers,
+        )
+        assert r_gx10.status_code == 200
+
+        r_ok_resp = client.post(
+            "/v1/responses",
+            json={"model": "local-llm", "input": "hi"},
+            headers=headers,
+        )
+        assert r_ok_resp.status_code == 200
+
+
+def test_proxy_models_header_edge_cases():
+    """Static keys, malformed/missing auth, and unknown sk- keys return unfiltered /v1/models without crashing."""
+    client = TestClient(app)
+    mock_models_resp = MagicMock(status_code=200)
+    mock_models_resp.json.return_value = {"data": [{"id": "local-llm", "max_input_tokens": 262144}]}
+    mock_http = AsyncMock()
+    mock_http.get.return_value = mock_models_resp
+    validate_mock = AsyncMock(return_value=None)
+
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main._validate_litellm_virtual_key", validate_mock),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "sk-master-static"}),
+    ):
+        # Static sk-* key must NOT call _validate_litellm_virtual_key
+        r_static = client.get("/v1/models", headers={"Authorization": "Bearer sk-master-static"})
+        assert r_static.status_code == 200
+        validate_mock.assert_not_called()
+
+        # Unknown sk-* key calls _validate_litellm_virtual_key, gets None, returns full catalog
+        r_unknown = client.get("/v1/models", headers={"Authorization": "Bearer sk-unknown-key"})
+        assert r_unknown.status_code == 200
+        assert validate_mock.await_count == 1
+        assert len(r_unknown.json()["data"]) > 1
+
+        # Missing / malformed auth header does not break /v1/models
+        for hdrs in ({}, {"Authorization": "Basic abc"}, {"Authorization": "Bearer   "}):
+            r_hdr = client.get("/v1/models", headers=hdrs)
+            assert r_hdr.status_code == 200

@@ -22,7 +22,11 @@ from urllib.parse import quote
 logger = logging.getLogger("sticky-qfn")
 
 HOSTS: tuple[str, str] = ("x570", "gx10")
-CHAT_POOL_MODELS: frozenset[str] = frozenset({"local-llm"})
+CHAT_POOL_MODELS: frozenset[str] = frozenset({"local-llm", "local-llm-x570", "local-llm-gx10"})
+CHAT_POOL_FIXED_PRIMARY: dict[str, str] = {
+    "local-llm-x570": "x570",
+    "local-llm-gx10": "gx10",
+}
 HASS_POOL_MODEL = "local-llm-hass"
 
 CHAT_TARGETS: dict[str, str] = {
@@ -132,6 +136,14 @@ class StickyQfnRouter:
         """Return max concurrent chat slots on primary x570 before overflowing to gx10."""
         return _env_pos_int("LOCAL_LLM_PRIMARY_MAX_SLOTS", 1, legacy_name="LOCAL_QWEN_PRIMARY_MAX_SLOTS")
 
+    def gx10_max_slots(self) -> int:
+        """Return max concurrent chat slots on GX10 before overflowing to x570."""
+        return _env_pos_int("LOCAL_LLM_GX10_MAX_SLOTS", 4)
+
+    def host_max_slots(self, host: str) -> int:
+        """Return max concurrent chat slots configured for the given host."""
+        return self.gx10_max_slots() if host == "gx10" else self.primary_max_slots()
+
     def sticky_ttl_seconds(self) -> int:
         """Return sliding session pin TTL in seconds."""
         return _env_pos_int("LOCAL_LLM_STICKY_TTL_SECONDS", 1800, legacy_name="LOCAL_QWEN_STICKY_TTL_SECONDS")
@@ -217,7 +229,9 @@ class StickyQfnRouter:
             except Exception as exc:
                 logger.warning("Sticky QFN Redis set_pin failed (pool=%s): %s", pool, type(exc).__name__)
 
-    def _plan_chat_decision(self, pinned: str | None) -> tuple[RouteDecision, str | None, str]:
+    def _plan_chat_decision(
+        self, pinned: str | None, *, primary_host: str = "x570"
+    ) -> tuple[RouteDecision, str | None, str]:
         if pinned is not None:
             fb = _peer(pinned)
             if not self.is_cooled_down(pinned):
@@ -227,46 +241,80 @@ class StickyQfnRouter:
             decision = RouteDecision(fb, pinned, CHAT_TARGETS[fb], CHAT_TARGETS[pinned], "failover_cooldown")
             return decision, None, "failover_cooldown"
 
-        x570_cooled = self.is_cooled_down("x570")
-        gx10_cooled = self.is_cooled_down("gx10")
-        x570_avail = not x570_cooled and self._inflight["x570"] < self.primary_max_slots()
+        primary = primary_host if primary_host in HOSTS else "x570"
+        secondary = _peer(primary)
+        primary_cooled = self.is_cooled_down(primary)
+        secondary_cooled = self.is_cooled_down(secondary)
+        primary_avail = not primary_cooled and self._inflight[primary] < self.host_max_slots(primary)
 
-        if x570_avail:
-            primary, fallback, reason = "x570", "gx10", "primary"
-        elif not gx10_cooled:
-            reason = "failover_cooldown" if x570_cooled else "overflow"
-            primary, fallback = "gx10", "x570"
+        if primary_avail:
+            chosen, fallback, reason = primary, secondary, "primary"
+        elif not secondary_cooled:
+            reason = "failover_cooldown" if primary_cooled else "overflow"
+            chosen, fallback = secondary, primary
         else:
-            primary, fallback, reason = "x570", "gx10", "primary"
+            chosen, fallback, reason = primary, secondary, "primary"
 
-        decision = RouteDecision(primary, fallback, CHAT_TARGETS[primary], CHAT_TARGETS[fallback], reason)
-        return decision, primary, reason
+        decision = RouteDecision(chosen, fallback, CHAT_TARGETS[chosen], CHAT_TARGETS[fallback], reason)
+        return decision, chosen, reason
 
     async def _resolve_chat_route(
-        self, redis: Any, session_id: str | None, *, acquire_slot: bool
+        self,
+        redis: Any,
+        session_id: str | None,
+        *,
+        acquire_slot: bool,
+        primary_host: str = "x570",
+        pool: str = "chat",
     ) -> tuple[RouteDecision, Callable[[], None] | None]:
-        pinned = await self.get_pin(redis, "chat", session_id)
-        decision, pin_target, metric_key = self._plan_chat_decision(pinned)
+        pinned = await self.get_pin(redis, pool, session_id)
+        decision, pin_target, metric_key = self._plan_chat_decision(pinned, primary_host=primary_host)
         release = self.acquire(decision.primary_host) if acquire_slot else None
         self.metrics[metric_key] += 1
         if pin_target is not None:
             try:
-                await self.set_pin(redis, "chat", session_id, pin_target)
+                await self.set_pin(redis, pool, session_id, pin_target)
             except BaseException:
                 if release is not None:
                     release()
                 raise
         return decision, release
 
-    async def reserve_chat_route(self, redis: Any, session_id: str | None) -> tuple[RouteDecision, Callable[[], None]]:
+    async def reserve_chat_route(
+        self,
+        redis: Any,
+        session_id: str | None,
+        *,
+        primary_host: str = "x570",
+        pool: str = "chat",
+    ) -> tuple[RouteDecision, Callable[[], None]]:
         """Atomically plan, acquire the primary slot, and persist the pin for a chat request."""
-        decision, release = await self._resolve_chat_route(redis, session_id, acquire_slot=True)
+        decision, release = await self._resolve_chat_route(
+            redis,
+            session_id,
+            acquire_slot=True,
+            primary_host=primary_host,
+            pool=pool,
+        )
         assert release is not None
         return decision, release
 
-    async def select_chat_route(self, redis: Any, session_id: str | None) -> RouteDecision:
+    async def select_chat_route(
+        self,
+        redis: Any,
+        session_id: str | None,
+        *,
+        primary_host: str = "x570",
+        pool: str = "chat",
+    ) -> RouteDecision:
         """Select primary and fallback chat targets honoring sticky pins, slots, and cooldowns."""
-        decision, _ = await self._resolve_chat_route(redis, session_id, acquire_slot=False)
+        decision, _ = await self._resolve_chat_route(
+            redis,
+            session_id,
+            acquire_slot=False,
+            primary_host=primary_host,
+            pool=pool,
+        )
         return decision
 
     async def repin(self, redis: Any, pool: str, session_id: str | None, host: str) -> None:

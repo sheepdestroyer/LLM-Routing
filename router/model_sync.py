@@ -340,6 +340,26 @@ class ModelRegistrySync:
                 },
             },
             {
+                "model_name": "local-llm-x570",
+                "litellm_params": {
+                    "model": "openai/x570-llm",
+                    "api_base": x570_base,
+                    "api_key": "local-token",
+                    "request_timeout": 600,
+                    "stream_timeout": 120,
+                    "extra_body": {"chat_template_kwargs": {"preserve_thinking": True}},
+                },
+                "model_info": {
+                    "mode": "chat",
+                    "max_tokens": 262144,
+                    "max_input_tokens": 262144,
+                    "supports_vision": True,
+                    "supports_reasoning": True,
+                    "supports_function_calling": True,
+                    "is_public_model_group": True,
+                },
+            },
+            {
                 "model_name": "x570-llm",
                 "litellm_params": {
                     "model": "openai/x570-llm",
@@ -412,6 +432,25 @@ class ModelRegistrySync:
                     "api_base": gx10_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
+                },
+                "model_info": {
+                    "mode": "chat",
+                    "max_tokens": 262144,
+                    "max_input_tokens": 262144,
+                    "supports_vision": True,
+                    "supports_reasoning": True,
+                    "supports_function_calling": True,
+                    "is_public_model_group": True,
+                },
+            },
+            {
+                "model_name": "local-llm-gx10",
+                "litellm_params": {
+                    "model": "openai/gx10-llm",
+                    "api_base": gx10_base,
+                    "api_key": "local-token",
+                    "request_timeout": 600,
+                    "stream_timeout": 120,
                 },
                 "model_info": {
                     "mode": "chat",

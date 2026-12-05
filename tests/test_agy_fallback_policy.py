@@ -69,11 +69,14 @@ def test_local_llm_fallback_closure_stays_local():
     assert not config["router_settings"].get("default_fallbacks")
     seen = _fallback_closure(config, "local-llm")
     assert seen == {"local-llm", "gx10-llm"}
+    assert _fallback_closure(config, "local-llm-x570") == {"local-llm-x570", "gx10-llm"}
+    assert _fallback_closure(config, "local-llm-gx10") == {"local-llm-gx10", "x570-llm"}
     assert "free-cloud-auto" not in seen
     assert "openrouter-auto" not in seen
-    for dep in config["model_list"]:
-        if dep["model_name"] in seen:
-            assert dep["litellm_params"]["api_base"] in LOCAL_API_BASES
+    for group in ("local-llm", "local-llm-x570", "local-llm-gx10"):
+        for dep in config["model_list"]:
+            if dep["model_name"] in _fallback_closure(config, group):
+                assert dep["litellm_params"]["api_base"] in LOCAL_API_BASES
     assert "free-cloud-auto" in config["litellm_settings"]["public_model_groups"]
     assert "free-cloud-auto" not in _fallback_closure(config, "local-llm-vl")
 

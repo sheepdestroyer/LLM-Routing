@@ -21,6 +21,8 @@ litellm_settings:
   public_model_groups:
     # Pooled LAN models (auto-failover across x570 & GX10, strictly LAN-only)
     - local-llm
+    - local-llm-x570
+    - local-llm-gx10
     - local-llm-vl
     - local-llm-hass
     # Direct single-host LAN endpoints (no cross-host fallback)
@@ -49,6 +51,10 @@ litellm_settings:
   # security logs and legal case chats must never leave the LAN. gx10-llm has no fallback of its own.
   - local-llm:
     - gx10-llm
+  - local-llm-x570:
+    - gx10-llm
+  - local-llm-gx10:
+    - x570-llm
   # local-llm-hass: pooled Home Assistant Assist route (GX10 primary + x570 failover, thinking off).
   # Works identically for /v1/responses and /v1/chat/completions, strictly LAN-only.
   - local-llm-hass:
@@ -112,6 +118,51 @@ model_list:
     is_public_model_group: true
     # Deployment-level cooldown override: tolerate one failure so the retry policy below gets
     # a real second attempt, then cool down briefly and let the peer LAN host (gx10-llm) answer.
+    allowed_fails_policy:
+      InternalServerErrorAllowedFails: 1
+      TimeoutErrorAllowedFails: 1
+      RateLimitErrorAllowedFails: 1
+    cooldown_time: 60
+
+- litellm_params:
+    api_base: X570_LLM_URL_PLACEHOLDER
+    api_key: local-token
+    model: openai/x570-llm
+    extra_body:
+      chat_template_kwargs:
+        preserve_thinking: true
+    request_timeout: 600
+    stream_timeout: 120
+  model_name: local-llm-x570
+  model_info:
+    supports_vision: true
+    supports_reasoning: true
+    supports_function_calling: true
+    mode: chat
+    max_tokens: 262144
+    max_input_tokens: 262144
+    is_public_model_group: true
+    allowed_fails_policy:
+      InternalServerErrorAllowedFails: 1
+      TimeoutErrorAllowedFails: 1
+      RateLimitErrorAllowedFails: 1
+    cooldown_time: 60
+
+- litellm_params:
+    api_base: GX10_LLM_URL_PLACEHOLDER
+    api_key: local-token
+    model: openai/gx10-llm
+    request_timeout: 600
+    stream_timeout: 120
+  model_name: local-llm-gx10
+  model_info:
+    supports_vision: true
+    supports_reasoning: true
+    supports_function_calling: true
+    mode: chat
+    max_tokens: 262144
+    max_input_tokens: 262144
+    is_public_model_group: true
     allowed_fails_policy:
       InternalServerErrorAllowedFails: 1
       TimeoutErrorAllowedFails: 1
@@ -333,6 +384,26 @@ router_settings:
   # local-llm: retry connection errors / 5xx / timeouts before the gx10-llm fallback; never retry 4xx.
   model_group_retry_policy:
     local-llm:
+      InternalServerErrorRetries: 2
+      ServiceUnavailableErrorRetries: 2
+      TimeoutErrorRetries: 1
+      RateLimitErrorRetries: 1
+      BadRequestErrorRetries: 0
+      AuthenticationErrorRetries: 0
+      ContentPolicyViolationErrorRetries: 0
+      NotFoundErrorRetries: 0
+      DefaultRetries: 1
+    local-llm-x570:
+      InternalServerErrorRetries: 2
+      ServiceUnavailableErrorRetries: 2
+      TimeoutErrorRetries: 1
+      RateLimitErrorRetries: 1
+      BadRequestErrorRetries: 0
+      AuthenticationErrorRetries: 0
+      ContentPolicyViolationErrorRetries: 0
+      NotFoundErrorRetries: 0
+      DefaultRetries: 1
+    local-llm-gx10:
       InternalServerErrorRetries: 2
       ServiceUnavailableErrorRetries: 2
       TimeoutErrorRetries: 1

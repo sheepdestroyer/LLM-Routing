@@ -176,7 +176,13 @@ def test_deprecated_model_names_include_retired_agy_models():
 
 def test_build_model_suites(sync_engine):
     x570 = sync_engine.build_x570_models()
-    assert {m["model_name"] for m in x570} == {"local-llm", "x570-llm", "x570-llm-hass", "x570-llm-vl"}
+    assert {m["model_name"] for m in x570} == {
+        "local-llm",
+        "local-llm-x570",
+        "x570-llm",
+        "x570-llm-hass",
+        "x570-llm-vl",
+    }
     assert all(m["litellm_params"]["model"] == "openai/x570-llm" for m in x570)
 
     util = sync_engine.build_local_utility_models()
@@ -217,6 +223,7 @@ def test_build_model_suites(sync_engine):
         "gx10-llm",
         "gx10-llm-hass",
         "gx10-llm-vl",
+        "local-llm-gx10",
         "local-llm-hass",
         "local-llm-vl",
     }
