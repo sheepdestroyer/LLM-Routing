@@ -83,4 +83,4 @@ def test_scope_is_the_vision_route_only():
     assert "retry_policy" not in router
     assert _timeout_retries(config, "local-llm") == 1
     assert _timeout_retries(config, "x570-llm") == 1
-    assert set(router["model_group_retry_policy"]) == {"local-llm", *VISION_GROUPS}
+    assert set(router["model_group_retry_policy"]) == {"local-llm", "local-llm-x570", "local-llm-gx10", *VISION_GROUPS}

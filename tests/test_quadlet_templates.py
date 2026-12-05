@@ -580,3 +580,12 @@ def test_langfuse_otel_and_retired_agy_mounts():
         assert forbidden not in litellm, forbidden
         assert forbidden not in router, forbidden
         assert forbidden not in pod_yaml, forbidden
+
+
+def test_pod_uses_host_systemd_resolved_dns():
+    # containers.conf sets dns_servers = ["169.254.1.1", "1.1.1.1"] for pasta
+    # namespaces, but Network=host pods have no pasta listener on 169.254.1.1
+    # and stall 5 s per DNS query before falling back. Pin to 127.0.0.53.
+    pod_template = (QUADLETS / "llm-routing.pod").read_text()
+    assert "Network=host" in pod_template
+    assert "DNS=127.0.0.53" in pod_template

@@ -13,8 +13,8 @@ import yaml
 
 from router.model_sync import ModelRegistrySync
 
-GX10_GROUPS = {"gx10-llm", "gx10-llm-hass", "gx10-llm-vl", "local-llm-hass", "local-llm-vl"}
-X570_GROUPS = {"local-llm", "x570-llm", "x570-llm-hass", "x570-llm-vl"}
+GX10_GROUPS = {"gx10-llm", "gx10-llm-hass", "gx10-llm-vl", "local-llm-gx10", "local-llm-hass", "local-llm-vl"}
+X570_GROUPS = {"local-llm", "local-llm-x570", "x570-llm", "x570-llm-hass", "x570-llm-vl"}
 GX10_SERVED = "openai/gx10-llm"
 X570_SERVED = "openai/x570-llm"
 

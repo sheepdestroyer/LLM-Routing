@@ -15,6 +15,7 @@ from httpx import ASGITransport
 
 import router.main as rm
 from router.sticky_qfn import (
+    CHAT_POOL_FIXED_PRIMARY,
     CHAT_POOL_MODELS,
     HASS_POOL_MODEL,
     StickyQfnRouter,
@@ -352,7 +353,7 @@ async def _post_chat(http_client: AsyncMock, model: str, *, session_id: str | No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_model", sorted(CHAT_POOL_MODELS))
+@pytest.mark.parametrize("client_model", ["local-llm", "local-llm-x570"])
 async def test_chat_pool_routing_sticky_and_overflow(client_model):
     http = AsyncMock()
     http.post.return_value = _json_ok()
@@ -524,6 +525,8 @@ async def test_metrics_endpoint_exposes_qfn_metrics():
 def test_context_limits_and_litellm_fallback_contracts():
     for model in (
         "local-llm",
+        "local-llm-x570",
+        "local-llm-gx10",
         "local-llm-hass",
         "local-llm-vl",
         "x570-llm",
@@ -538,6 +541,8 @@ def test_context_limits_and_litellm_fallback_contracts():
     config = yaml.safe_load((Path(__file__).resolve().parents[1] / "litellm/config.yaml").read_text())
     fallbacks = {name: targets for entry in config["litellm_settings"]["fallbacks"] for name, targets in entry.items()}
     assert fallbacks["local-llm"] == ["gx10-llm"]
+    assert fallbacks["local-llm-x570"] == ["gx10-llm"]
+    assert fallbacks["local-llm-gx10"] == ["x570-llm"]
     assert fallbacks["local-llm-hass"] == ["x570-llm-hass"]
     assert "gx10-llm-hass" not in fallbacks
     assert "x570-llm-hass" not in fallbacks
@@ -546,7 +551,14 @@ def test_context_limits_and_litellm_fallback_contracts():
     # Langfuse managed model definition matches all generic/host local LLM names
     local_defs = [entry for entry in rm.LANGFUSE_MANAGED_MODELS if entry[0] == "local-llm-model-def"]
     assert len(local_defs) == 1
-    for sample in ("local-llm", "gx10-llm-hass", "openai/x570-llm-vl", "openai/gx10-llm"):
+    for sample in (
+        "local-llm",
+        "local-llm-x570",
+        "openai/local-llm-gx10",
+        "gx10-llm-hass",
+        "openai/x570-llm-vl",
+        "openai/gx10-llm",
+    ):
         assert re.match(local_defs[0][2], sample)
 
 
@@ -771,3 +783,98 @@ async def test_responses_sticky_qfn_chat_and_hass_routing():
     assert r_stream.headers["x-llm-backend"] == "gx10"
     assert r_stream.headers["x-llm-route-reason"] == "failover"
     assert rm.sticky_qfn_router._inflight == {"x570": 0, "gx10": 0}
+
+
+@pytest.mark.asyncio
+async def test_chat_pool_gx10_primary_metadata_and_pin_isolation(monkeypatch):
+    assert CHAT_POOL_MODELS == frozenset({"local-llm", "local-llm-x570", "local-llm-gx10"})
+    assert CHAT_POOL_FIXED_PRIMARY == {"local-llm-x570": "x570", "local-llm-gx10": "gx10"}
+
+    qfn = StickyQfnRouter()
+    # gx10_max_slots() and host_max_slots()
+    monkeypatch.delenv("LOCAL_LLM_GX10_MAX_SLOTS", raising=False)
+    assert qfn.gx10_max_slots() == 4
+    monkeypatch.setenv("LOCAL_LLM_GX10_MAX_SLOTS", "2")
+    assert qfn.gx10_max_slots() == 2
+    monkeypatch.setenv("LOCAL_LLM_GX10_MAX_SLOTS", "0")
+    assert qfn.gx10_max_slots() == 4
+    monkeypatch.setenv("LOCAL_LLM_GX10_MAX_SLOTS", "bad")
+    assert qfn.gx10_max_slots() == 4
+    monkeypatch.delenv("LOCAL_LLM_GX10_MAX_SLOTS", raising=False)
+
+    assert qfn.host_max_slots("x570") == 1
+    assert qfn.host_max_slots("gx10") == 4
+
+    # Invalid primary_host falls back cleanly to x570
+    d_bad_host, _, _ = qfn._plan_chat_decision(None, primary_host="unknown")
+    assert d_bad_host.primary_host == "x570"
+
+    # local-llm-gx10 lands on gx10 primary, allows 4 concurrent slots, then overflows to x570
+    http = AsyncMock()
+    http.post.return_value = _json_ok()
+    r1 = await _post_chat(http, "local-llm-gx10", session_id="gx10-s1")
+    assert r1.status_code == 200
+    assert r1.headers["x-llm-backend"] == "gx10"
+    assert r1.headers["x-llm-route-reason"] == "primary"
+
+    releases = [rm.sticky_qfn_router.acquire("gx10") for _ in range(4)]
+    try:
+        r_over = await _post_chat(http, "local-llm-gx10", session_id="gx10-s2")
+        assert r_over.status_code == 200
+        assert r_over.headers["x-llm-backend"] == "x570"
+        assert r_over.headers["x-llm-route-reason"] == "overflow"
+    finally:
+        for rel in releases:
+            rel()
+
+    # Virtual key metadata local_llm_primary=gx10 routes local-llm -> gx10, while local-llm-x570 stays x570
+    # and pool pins stay isolated across pools for the same session.
+    rm.sticky_qfn_router.reset()
+    vkey_info = {
+        "user_id": "florent",
+        "key_alias": "florent",
+        "models": ["local-llm", "local-llm-x570", "local-llm-gx10"],
+        "aliases": {"strata-qwen": "local-llm"},
+        "metadata": {"local_llm_primary": "gx10"},
+    }
+    headers = {"Authorization": "Bearer sk-vkey-florent", "x-session-id": "shared-sess"}
+    with (
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-key"}),
+        patch("router.main._validate_litellm_virtual_key", AsyncMock(return_value=vkey_info)),
+        patch("router.main.get_http_client", return_value=http),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=None),
+        patch("router.main.save_persisted_stats", new=AsyncMock()),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch("router.main.record_tool_usage"),
+    ):
+        transport = ASGITransport(app=rm.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_meta = await client.post(
+                "/v1/chat/completions",
+                json={"model": "strata-qwen", "messages": [{"role": "user", "content": "hi"}]},
+                headers=headers,
+            )
+            assert r_meta.status_code == 200
+            assert r_meta.headers["x-llm-backend"] == "gx10"
+            assert r_meta.headers["x-llm-route-reason"] == "primary"
+
+            # Same session on local-llm-x570 ignores local-llm's gx10 pin and routes to x570
+            r_x570 = await client.post(
+                "/v1/chat/completions",
+                json={"model": "local-llm-x570", "messages": [{"role": "user", "content": "hi"}]},
+                headers=headers,
+            )
+            assert r_x570.status_code == 200
+            assert r_x570.headers["x-llm-backend"] == "x570"
+            assert r_x570.headers["x-llm-route-reason"] == "primary"
+
+    assert (
+        rm.sticky_qfn_router._local_pins[f"qfn:pin:chat:{make_pin_session_key('shared-sess', 'florent')}"][0] == "gx10"
+    )
+    assert (
+        rm.sticky_qfn_router._local_pins[
+            f"qfn:pin:chat:local-llm-x570:{make_pin_session_key('shared-sess', 'florent')}"
+        ][0]
+        == "x570"
+    )

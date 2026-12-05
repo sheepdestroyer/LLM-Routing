@@ -8,6 +8,7 @@ After=network-online.target
 [Pod]
 PodName=POD_NAME_PLACEHOLDER
 Network=host
+DNS=127.0.0.53
 
 [Install]
 WantedBy=default.target
