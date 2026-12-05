@@ -8,7 +8,8 @@ After=network-online.target
 [Pod]
 PodName=POD_NAME_PLACEHOLDER
 Network=host
-DNS=127.0.0.53
+DNS=none
+Volume=/etc/resolv.conf:/etc/resolv.conf:ro
 
 [Install]
 WantedBy=default.target
