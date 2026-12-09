@@ -75,7 +75,7 @@ spec:
       value: 'LITELLM_PORT_PLACEHOLDER'
     - name: POSTGRES_PORT
       value: 'POSTGRES_PORT_PLACEHOLDER'
-    image: ghcr.io/berriai/litellm:1.112.0
+    image: ghcr.io/berriai/litellm:1.113.0
     livenessProbe:
       exec:
         command:
