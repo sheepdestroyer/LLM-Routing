@@ -48,6 +48,17 @@ DEFAULT_STATE_FILE = Path.home() / ".local" / "state" / "raven-trajectory-score"
 DEFAULT_ALERT_SMTP_PATH = Path("/mnt/DATA/boy/prod/infra-scripts/current/bin/lib/alert_smtp.py")
 DEFAULT_ALERT_EMAIL_TO = "sheepyboy.x570@gmail.com"
 DEFAULT_ALERT_EMAIL_FROM = "Raven Trajectory Eval <sheepyboy@free.fr>"
+DEFAULT_HINDSIGHT_URL = "http://127.0.0.1:8888"
+DEFAULT_HINDSIGHT_BANK = "hermes"
+HINDSIGHT_METRIC_NAMES: tuple[str, ...] = (
+    "hindsight_llm_calls_total",
+    "hindsight_llm_tokens_input_tokens_total",
+    "hindsight_llm_tokens_cached_input_tokens_total",
+    "hindsight_llm_tokens_output_tokens_total",
+    "hindsight_llm_tokens_thoughts_tokens_total",
+    "hindsight_retain_documents_total",
+    "hindsight_recall_phase_duration_seconds_count",
+)
 
 PRIMARY_SCORE_NAME = "raven_task_completed"
 SCORE_NAMES: tuple[str, ...] = (
@@ -1069,6 +1080,102 @@ def summarize_eval_results(results: Sequence[SessionEvalResult]) -> dict[str, An
     }
 
 
+def parse_prometheus_counter_totals(metrics_text: str, metric_names: Sequence[str]) -> dict[str, float]:
+    """Sum Prometheus exposition counter samples for each metric in ``metric_names``."""
+    targets = set(metric_names)
+    totals: dict[str, float] = {name: 0.0 for name in metric_names}
+    for raw_line in metrics_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        metric_key = parts[0].split("{", 1)[0]
+        if metric_key not in targets:
+            continue
+        try:
+            totals[metric_key] += float(parts[1])
+        except ValueError:
+            continue
+    return totals
+
+
+def fetch_hindsight_summary(
+    base_url: str = DEFAULT_HINDSIGHT_URL,
+    *,
+    bank: str = DEFAULT_HINDSIGHT_BANK,
+    timeout: float = 5.0,
+) -> dict[str, Any] | None:
+    """Query local Hindsight bank stats and Prometheus counters (fail-open)."""
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned:
+        return None
+    bank_encoded = urllib.parse.quote(bank, safe="")
+    stats_url = f"{cleaned}/v1/default/banks/{bank_encoded}/stats"
+    try:
+        with urllib.request.urlopen(stats_url, timeout=timeout) as resp:
+            stats = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(stats, Mapping):
+            raise ValueError("Hindsight stats response is not a JSON object")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return {"available": False, "bank_id": bank, "error": str(exc)}
+
+    counters: dict[str, float] = {name: 0.0 for name in HINDSIGHT_METRIC_NAMES}
+    metrics_url = f"{cleaned}/metrics"
+    try:
+        with urllib.request.urlopen(metrics_url, timeout=timeout) as resp:
+            metrics_text = resp.read().decode("utf-8", errors="replace")
+        counters = parse_prometheus_counter_totals(metrics_text, HINDSIGHT_METRIC_NAMES)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+    return {
+        "available": True,
+        "bank_id": str(stats.get("bank_id") or bank),
+        "total_documents": int(stats.get("total_documents") or 0),
+        "total_nodes": int(stats.get("total_nodes") or 0),
+        "total_observations": int(stats.get("total_observations") or 0),
+        "total_links": int(stats.get("total_links") or 0),
+        "pending_operations": int(stats.get("pending_operations") or 0),
+        "failed_operations": int(stats.get("failed_operations") or 0),
+        "pending_consolidation": int(stats.get("pending_consolidation") or 0),
+        "failed_consolidation": int(stats.get("failed_consolidation") or 0),
+        "last_consolidated_at": stats.get("last_consolidated_at"),
+        "llm_calls_total": int(counters["hindsight_llm_calls_total"]),
+        "llm_input_tokens": int(counters["hindsight_llm_tokens_input_tokens_total"]),
+        "llm_cached_tokens": int(counters["hindsight_llm_tokens_cached_input_tokens_total"]),
+        "llm_output_tokens": int(counters["hindsight_llm_tokens_output_tokens_total"]),
+        "llm_thoughts_tokens": int(counters["hindsight_llm_tokens_thoughts_tokens_total"]),
+        "retain_documents_total": int(counters["hindsight_retain_documents_total"]),
+        "recall_calls_total": int(counters["hindsight_recall_phase_duration_seconds_count"]),
+    }
+
+
+def _format_hindsight_header_line(hindsight_summary: Mapping[str, Any]) -> str:
+    """Format a compact 1-line Hindsight memory health bullet for the digest header."""
+    bank = str(hindsight_summary.get("bank_id") or DEFAULT_HINDSIGHT_BANK)
+    if not hindsight_summary.get("available"):
+        err = str(hindsight_summary.get("error") or "unreachable")
+        return f"- **Hindsight Memory (`{bank}`):** unavailable ({err})"
+    return (
+        f"- **Hindsight Memory (`{bank}`):** "
+        f"docs={int(hindsight_summary.get('total_documents') or 0)}, "
+        f"nodes={int(hindsight_summary.get('total_nodes') or 0)} "
+        f"(obs={int(hindsight_summary.get('total_observations') or 0)}), "
+        f"links={int(hindsight_summary.get('total_links') or 0)} | "
+        f"pending={int(hindsight_summary.get('pending_operations') or 0)}/"
+        f"{int(hindsight_summary.get('pending_consolidation') or 0)}, "
+        f"failed={int(hindsight_summary.get('failed_operations') or 0)}/"
+        f"{int(hindsight_summary.get('failed_consolidation') or 0)} | "
+        f"LLM calls={int(hindsight_summary.get('llm_calls_total') or 0)} "
+        f"(in={int(hindsight_summary.get('llm_input_tokens') or 0)}, "
+        f"cached={int(hindsight_summary.get('llm_cached_tokens') or 0)}, "
+        f"out={int(hindsight_summary.get('llm_output_tokens') or 0)}, "
+        f"thoughts={int(hindsight_summary.get('llm_thoughts_tokens') or 0)})"
+    )
+
+
 def _format_quota_header_line(quota_summary: Mapping[str, Any]) -> str:
     """Format a compact 1-line Google AI Ultra Quota status bullet for the daily digest header."""
     used = float(quota_summary["current_used_pct"])
@@ -1093,6 +1200,7 @@ def render_digest_markdown(
     failed_count: int,
     dry_run: bool,
     quota_summary: Mapping[str, Any] | None = None,
+    hindsight_summary: Mapping[str, Any] | None = None,
 ) -> str:
     """Render a daily Markdown digest with KPI summary and top 5 actionable sessions."""
     summary = summarize_eval_results(results)
@@ -1107,6 +1215,8 @@ def render_digest_markdown(
     ]
     if quota_summary is not None:
         lines.append(_format_quota_header_line(quota_summary))
+    if hindsight_summary is not None:
+        lines.append(_format_hindsight_header_line(hindsight_summary))
     lines.extend(
         [
             "",
@@ -1280,6 +1390,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Optional Google AI Ultra quota JSONL log (default: {DEFAULT_QUOTA_LOG}).",
     )
     parser.add_argument(
+        "--hindsight-url",
+        default=DEFAULT_HINDSIGHT_URL,
+        help=f"Optional Hindsight API base URL for bank health summary; pass '' to disable (default: {DEFAULT_HINDSIGHT_URL}).",
+    )
+    parser.add_argument(
+        "--hindsight-bank",
+        default=DEFAULT_HINDSIGHT_BANK,
+        help=f"Hindsight memory bank ID to inspect (default: {DEFAULT_HINDSIGHT_BANK}).",
+    )
+    parser.add_argument(
         "--output", type=Path, default=None, help="Optional file path to also write the rendered report."
     )
     return parser
@@ -1403,6 +1523,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     quota_summary = load_quota_summary(args.quota_log, hours=args.hours)
+    hindsight_summary = fetch_hindsight_summary(args.hindsight_url, bank=args.hindsight_bank)
     markdown_report = render_digest_markdown(
         results,
         model=model,
@@ -1411,6 +1532,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         failed_count=failed_count,
         dry_run=args.dry_run,
         quota_summary=quota_summary,
+        hindsight_summary=hindsight_summary,
     )
 
     emailed = False
@@ -1439,6 +1561,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         if quota_summary is not None:
             json_payload["google_ultra_quota"] = quota_summary
+        if hindsight_summary is not None:
+            json_payload["hindsight_memory"] = hindsight_summary
         output_text = json.dumps(json_payload, indent=2)
     else:
         output_text = markdown_report
