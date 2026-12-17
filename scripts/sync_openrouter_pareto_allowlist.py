@@ -50,6 +50,8 @@ DEFAULT_GUARDRAIL_EXTRA_MODELS: tuple[str, ...] = (
     "google/gemini-decision-2",
     "perplexity/pplx-decider-v1.3:free",
     "perplexity/pplx-decider-flash-v1.3:free",
+    "langchain/raven-1:free",
+    "langchain/raven-1",
 )
 DEFAULT_ALERT_THRESHOLDS: tuple[int, ...] = (50, 80, 95, 100)
 DEFAULT_ENV_FILE = Path("/mnt/DATA/boy/prod/LLM-Routing/.env")
@@ -411,6 +413,26 @@ def get_guardrail(
     return dict(data) if isinstance(data, Mapping) else payload
 
 
+def _parse_invalid_allowed_models(error_body: str) -> set[str]:
+    """Extract rejected model IDs from an OpenRouter 400 Invalid allowed_models error body."""
+    message = error_body
+    try:
+        decoded = json.loads(error_body)
+        if isinstance(decoded, Mapping):
+            err = decoded.get("error")
+            if isinstance(err, Mapping) and isinstance(err.get("message"), str):
+                message = err["message"]
+    except json.JSONDecodeError:
+        pass
+    marker = "invalid allowed_models:"
+    lower = message.lower()
+    idx = lower.find(marker)
+    if idx < 0:
+        return set()
+    tail = message[idx + len(marker) :]
+    return {_canonicalize_guardrail_model(part) for part in tail.split(",") if part.strip()}
+
+
 def patch_guardrail_allowed_models(
     guardrail_id: str,
     allowed_models: Sequence[str],
@@ -421,19 +443,46 @@ def patch_guardrail_allowed_models(
     base_url: str = OPENROUTER_GUARDRAILS_URL,
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
-    """Update OpenRouter guardrail `allowed_models` (and optional budget cap) via PATCH."""
+    """Update OpenRouter guardrail `allowed_models` (and optional budget cap) via PATCH.
+
+    If OpenRouter returns HTTP 400 naming unavailable model slug(s) under
+    `Invalid allowed_models:` (e.g. a pre-launch paid slug not yet in catalog),
+    retries once without those unavailable slugs so the remaining models stay synced.
+    """
     url = f"{base_url.rstrip('/')}/{guardrail_id}"
     body: dict[str, Any] = {"allowed_models": list(allowed_models)}
     if limit_usd is not None:
         body["limit_usd"] = limit_usd
         body["reset_interval"] = reset_interval or "monthly"
-    payload = _http_json(
-        url,
-        method="PATCH",
-        headers={"Authorization": f"Bearer {management_key}"},
-        payload=body,
-        timeout_s=timeout_s,
-    )
+    try:
+        payload = _http_json(
+            url,
+            method="PATCH",
+            headers={"Authorization": f"Bearer {management_key}"},
+            payload=body,
+            timeout_s=timeout_s,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code != 400:
+            raise
+        err_body = exc.read().decode("utf-8", errors="replace")
+        invalid = _parse_invalid_allowed_models(err_body)
+        filtered = [m for m in body["allowed_models"] if _canonicalize_guardrail_model(m) not in invalid]
+        if not invalid or not filtered or len(filtered) == len(body["allowed_models"]):
+            raise
+        print(
+            f"Warning: OpenRouter rejected unavailable guardrail model(s) ({', '.join(sorted(invalid))}); "
+            "retrying without them.",
+            file=sys.stderr,
+        )
+        body["allowed_models"] = filtered
+        payload = _http_json(
+            url,
+            method="PATCH",
+            headers={"Authorization": f"Bearer {management_key}"},
+            payload=body,
+            timeout_s=timeout_s,
+        )
     data = payload.get("data")
     return dict(data) if isinstance(data, Mapping) else payload
 
