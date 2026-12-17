@@ -41,7 +41,8 @@ litellm_settings:
     - openrouter-pareto-code
     - openrouter-auto-code
     - openrouter-muse-ember
-    - openrouter-deepseek-v4-flash
+    - openrouter-deepseek-flash-latest
+    - openrouter-gpt-6.2-sol
     - free-cloud-auto
     - agent-advanced-core
     - agent-reasoning-core
@@ -86,8 +87,9 @@ litellm_settings:
     - openrouter-auto
   - agent-advanced-core:
     - openrouter-auto
+  # free-cloud-auto: strictly free overflow — fall back to local-llm, NEVER paid OpenRouter.
   - free-cloud-auto:
-    - openrouter-auto
+    - local-llm
 
 # ================================================================================
 # MINIMAL SAFETY-NET BOOTSTRAP MODEL LIST

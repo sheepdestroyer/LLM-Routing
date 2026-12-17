@@ -243,7 +243,8 @@ def test_build_model_suites(sync_engine):
         "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-v4-flash",
+        "openrouter-deepseek-flash-latest",
+        "openrouter-gpt-6.2-sol",
     } <= openrouter_names
 
     aliases = sync_engine.build_legacy_aliases()

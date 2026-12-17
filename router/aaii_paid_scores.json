@@ -1,0 +1,21 @@
+{
+  "_source": "Artificial Analysis Intelligence Index v5 — https://artificialanalysis.ai/api/v2/language/models/free",
+  "_updated": "2026-12-17T22:35:00Z",
+  "_note": "Fallback paid-model AAII v5 scores keyed by canonical OpenRouter model ID. Automatically refreshed and expanded with newly released models from Artificial Analysis V2 API when ARTIFICIAL_ANALYSIS_API_KEY is configured.",
+  "scores": {
+    "meta/muse-ember-1.1": 41.0,
+    "deepseek/deepseek-v4.1-flash": 41.0,
+    "deepseek/deepseek-v4.1-flash-1214": 41.0,
+    "stepfun/step-5": 40.0,
+    "z-ai/glm-5.4": 42.0,
+    "qwen/qwen4-max": 43.0,
+    "minimax/minimax-m4": 47.0,
+    "moonshotai/kimi-k3.1-pro": 47.0,
+    "openai/gpt-6.1-terra": 51.0,
+    "google/gemini-4-hydrogen": 54.0,
+    "anthropic/claude-sonnet-5.5": 55.0,
+    "openai/gpt-6.1-sol": 55.0,
+    "openai/gpt-6.2-sol": 57.0,
+    "google/gemini-4-neon": 62.0
+  }
+}

@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -56,6 +57,7 @@ try:
         get_decision_backend,
         get_openrouter_decision_config,
         is_lan_only_request,
+        resolve_openrouter_auto_allowed_models,
         resolve_pareto_config_from_env,
     )
 except ImportError:  # pragma: no cover
@@ -80,6 +82,7 @@ except ImportError:  # pragma: no cover
         get_decision_backend,
         get_openrouter_decision_config,
         is_lan_only_request,
+        resolve_openrouter_auto_allowed_models,
         resolve_pareto_config_from_env,
     )
 from typing import Any, Literal
@@ -832,7 +835,14 @@ OPENROUTER_EXTRA_BODY_MODELS: frozenset[str] = frozenset(
         "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-v4-flash",
+        "openrouter-deepseek-flash-latest",
+        "openrouter-gpt-6.2-sol",
+    }
+)
+OPENROUTER_AUTO_ROUTER_MODELS: frozenset[str] = frozenset(
+    {
+        "openrouter-auto",
+        "openrouter-auto-code",
     }
 )
 _SECRET_IDENTIFIER_RE = re.compile(
@@ -874,9 +884,10 @@ def _apply_openrouter_extra_body(
     session_id: str | None,
     user_id: str | None,
     pareto_min_coding_score: float | None = None,
+    auto_allowed_models: list[str] | None = None,
     proxy_headers: dict[str, str] | None = None,
 ) -> None:
-    """Forward secret-safe session_id/user (and Pareto plugin when applicable) via extra_body for OpenRouter models."""
+    """Forward secret-safe session_id/user, usage billing, and router plugins via extra_body for OpenRouter models."""
     if model_name not in OPENROUTER_EXTRA_BODY_MODELS:
         return
     extra_body_raw = body_to_send.get("extra_body")
@@ -887,18 +898,104 @@ def _apply_openrouter_extra_body(
     safe_user = _sanitize_openrouter_identifier(user_id)
     if safe_user:
         extra_body.setdefault("user", safe_user)
+
+    # Always request exact OpenRouter billed cost & served-model usage accounting.
+    usage_raw = extra_body.get("usage")
+    usage_cfg = dict(usage_raw) if isinstance(usage_raw, dict) else {}
+    usage_cfg["include"] = True
+    extra_body["usage"] = usage_cfg
+
+    existing_plugins = extra_body.get("plugins")
+    plugins: list[dict[str, Any]] = (
+        [dict(p) for p in existing_plugins if isinstance(p, dict)] if isinstance(existing_plugins, list) else []
+    )
+    plugins_modified = False
+
     if pareto_min_coding_score is not None:
-        existing_plugins = extra_body.get("plugins")
-        plugins = (
-            [dict(p) for p in existing_plugins if isinstance(p, dict) and p.get("id") != "pareto-router"]
-            if isinstance(existing_plugins, list)
-            else []
-        )
+        plugins = [p for p in plugins if p.get("id") != "pareto-router"]
         plugins.append({"id": "pareto-router", "min_coding_score": pareto_min_coding_score})
-        extra_body["plugins"] = plugins
+        plugins_modified = True
         if proxy_headers is not None:
             proxy_headers["X-Pareto-Min-Coding-Score"] = str(pareto_min_coding_score)
+
+    if model_name in OPENROUTER_AUTO_ROUTER_MODELS:
+        allowed_list = (
+            list(auto_allowed_models) if auto_allowed_models is not None else resolve_openrouter_auto_allowed_models()
+        )
+        if allowed_list:
+            plugins = [p for p in plugins if p.get("id") != "auto-router"]
+            plugins.append({"id": "auto-router", "enabled": True, "allowed_models": allowed_list})
+            plugins_modified = True
+            if proxy_headers is not None:
+                proxy_headers["X-OpenRouter-Allowed-Models"] = ",".join(allowed_list)
+
+    if plugins_modified:
+        extra_body["plugins"] = plugins
     body_to_send["extra_body"] = extra_body
+
+
+def _extract_openrouter_telemetry(payload: Any) -> tuple[str | None, float | None]:
+    """Extract actual served model ID and numeric billed USD cost from a LiteLLM/OpenRouter payload."""
+    if not isinstance(payload, Mapping):
+        return None, None
+    served_model: str | None = None
+    raw_model = payload.get("model")
+    if isinstance(raw_model, str):
+        cleaned = raw_model.strip()
+        if cleaned.startswith("openrouter/") and cleaned.count("/") >= 2:
+            cleaned = cleaned[len("openrouter/") :]
+        if cleaned:
+            served_model = cleaned
+    billed_cost_usd: float | None = None
+    usage = payload.get("usage")
+    if isinstance(usage, Mapping):
+        raw_cost = usage.get("cost")
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+            cost_f = float(raw_cost)
+            if math.isfinite(cost_f) and cost_f >= 0.0:
+                billed_cost_usd = cost_f
+    return served_model, billed_cost_usd
+
+
+def _record_openrouter_telemetry(
+    *,
+    model_name: str,
+    served_model: str | None,
+    billed_cost_usd: float | None,
+    span_meta: dict[str, Any],
+    parent_meta: dict[str, Any],
+    langfuse_trace_id: str | None,
+    session_id: str | None,
+) -> None:
+    """Attach exact OpenRouter served model & billed USD cost to Langfuse metadata and emit cost score."""
+    if model_name not in OPENROUTER_EXTRA_BODY_MODELS:
+        return
+    if served_model:
+        span_meta["openrouter_served_model"] = served_model
+        parent_meta["openrouter_served_model"] = served_model
+    if billed_cost_usd is not None:
+        span_meta["openrouter_billed_cost_usd"] = billed_cost_usd
+        parent_meta["openrouter_billed_cost_usd"] = billed_cost_usd
+        if billed_cost_usd > 0.0:
+            lf = get_langfuse()
+            if lf:
+                try:
+                    score_kwargs: dict[str, Any] = {
+                        "name": "openrouter_billed_cost_usd",
+                        "value": billed_cost_usd,
+                        "data_type": "NUMERIC",
+                        "metadata": {
+                            "requested_model": model_name,
+                            "openrouter_served_model": served_model,
+                        },
+                    }
+                    if langfuse_trace_id:
+                        score_kwargs["trace_id"] = langfuse_trace_id
+                    elif session_id:
+                        score_kwargs["session_id"] = session_id
+                    lf.create_score(**score_kwargs)
+                except Exception as exc:
+                    logger.debug("OpenRouter billed cost score emit failed (non-fatal): %s", exc)
 
 
 def _inject_langfuse_forward(
@@ -1692,9 +1789,19 @@ async def _register_openrouter_models_in_db(master_key: str):
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-deepseek-v4-flash",
+                "model_name": "openrouter-deepseek-flash-latest",
                 "litellm_params": {
-                    "model": "openrouter/deepseek/deepseek-v4-flash",
+                    "model": "openrouter/~deepseek/deepseek-flash-latest",
+                    "api_key": "os.environ/OPENROUTER_API_KEY",
+                    "drop_params": True,
+                    "request_timeout": 120,
+                },
+                "model_info": {"is_public_model_group": True},
+            },
+            {
+                "model_name": "openrouter-gpt-6.2-sol",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-6.2-sol",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
                     "drop_params": True,
                     "request_timeout": 120,
@@ -1805,12 +1912,21 @@ LANGFUSE_MANAGED_MODELS = [
         0.0,
     ),
     (
-        "openrouter-deepseek-v4-flash-def",
-        "openrouter-deepseek-v4-flash",
-        "(?i)^(openrouter/)?(deepseek/deepseek-v4-flash|openrouter-deepseek-v4-flash)$",
+        "openrouter-deepseek-flash-latest-def",
+        "openrouter-deepseek-flash-latest",
+        "(?i)^(openrouter/)?(~deepseek/deepseek-flash-latest|openrouter-deepseek-flash-latest)$",
         "TOKENS",
         0.0,
         0.0,
+        0.0,
+    ),
+    (
+        "openrouter-gpt-6.2-sol-def",
+        "openrouter-gpt-6.2-sol",
+        "(?i)^(openrouter/)?(openai/gpt-6\\.2-sol|openrouter-gpt-6\\.2-sol)$",
+        "TOKENS",
+        0.000002,
+        0.000010,
         0.0,
     ),
 ]
@@ -3136,7 +3252,8 @@ ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "openrouter-pareto-code": 2000000,
     "openrouter-auto-code": 2000000,
     "openrouter-muse-ember": 2000000,
-    "openrouter-deepseek-v4-flash": 2000000,
+    "openrouter-deepseek-flash-latest": 2000000,
+    "openrouter-gpt-6.2-sol": 1050000,
     "free-cloud-auto": 131072,
 }
 DEFAULT_ROUTER_CONTEXT_LIMIT = 262144
@@ -4165,6 +4282,8 @@ async def chat_completions(request: Request):
 
                             completion_chars = 0
                             request_tokens = estimate_prompt_tokens(body_to_send)
+                            or_served_model: str | None = None
+                            or_billed_cost_usd: float | None = None
                             sse_buffer = ""
                             decoder = codecs.getincrementaldecoder("utf-8")()
                             finalized = False
@@ -4182,6 +4301,11 @@ async def chat_completions(request: Request):
                                                     continue
                                                 try:
                                                     data_json = orjson.loads(data_str)
+                                                    chunk_model, chunk_cost = _extract_openrouter_telemetry(data_json)
+                                                    if chunk_model:
+                                                        or_served_model = chunk_model
+                                                    if chunk_cost is not None:
+                                                        or_billed_cost_usd = chunk_cost
                                                     choices = data_json.get("choices", [])
                                                     if choices and isinstance(choices[0], dict):
                                                         delta = choices[0].get("delta")
@@ -4205,14 +4329,28 @@ async def chat_completions(request: Request):
                                         route="litellm_fallback",
                                     )
                                 )
+                                stream_span_meta: dict[str, Any] = {
+                                    "latency_ms": proxy_latency,
+                                    "tokens": completion_chars // 4,
+                                }
+                                stream_parent_meta: dict[str, Any] = {
+                                    "latency_ms": proxy_latency,
+                                    "completion_tokens": completion_chars // 4,
+                                }
+                                _record_openrouter_telemetry(
+                                    model_name=model_name,
+                                    served_model=or_served_model,
+                                    billed_cost_usd=or_billed_cost_usd,
+                                    span_meta=stream_span_meta,
+                                    parent_meta=stream_parent_meta,
+                                    langfuse_trace_id=langfuse_trace_id,
+                                    session_id=_trace_session_id,
+                                )
                                 # Finalize LiteLLM span (streaming path)
                                 _end_child_span(
                                     litellm_span_obj,
                                     output={"model": model_name, "stream": True},
-                                    metadata={
-                                        "latency_ms": proxy_latency,
-                                        "tokens": completion_chars // 4,
-                                    },
+                                    metadata=stream_span_meta,
                                 )
                                 # Finalize parent trace (streaming path)
                                 _end_parent_obs(
@@ -4223,7 +4361,7 @@ async def chat_completions(request: Request):
                                         "tier": target_model,
                                         "route": "litellm_fallback",
                                     },
-                                    metadata={"latency_ms": proxy_latency, "completion_tokens": completion_chars // 4},
+                                    metadata=stream_parent_meta,
                                 )
                                 finalized = True
                             except Exception as ex:
@@ -4299,6 +4437,7 @@ async def chat_completions(request: Request):
                         stats["total_proxy_time_ms"] += proxy_latency
                         stats["avg_proxy_latency_ms"] = stats["total_proxy_time_ms"] / stats["total_requests"]
                         resp_json = response.json()
+                        or_served_model, or_billed_cost_usd = _extract_openrouter_telemetry(resp_json)
                         usage = resp_json.get("usage") or {}
                         prompt_tokens = usage.get("prompt_tokens") or estimate_prompt_tokens(body_to_send)
                         choices = resp_json.get("choices") or []
@@ -4318,6 +4457,21 @@ async def chat_completions(request: Request):
                                 route="litellm_fallback",
                             )
                         )
+                        non_stream_span_meta: dict[str, Any] = {"latency_ms": proxy_latency}
+                        non_stream_parent_meta: dict[str, Any] = {
+                            "latency_ms": proxy_latency,
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                        }
+                        _record_openrouter_telemetry(
+                            model_name=model_name,
+                            served_model=or_served_model,
+                            billed_cost_usd=or_billed_cost_usd,
+                            span_meta=non_stream_span_meta,
+                            parent_meta=non_stream_parent_meta,
+                            langfuse_trace_id=langfuse_trace_id,
+                            session_id=_trace_session_id,
+                        )
                         # Finalize LiteLLM span (non-streaming path)
                         _end_child_span(
                             litellm_span_obj,
@@ -4325,21 +4479,19 @@ async def chat_completions(request: Request):
                                 "model": model_name,
                                 "tokens": completion_tokens,
                             },
-                            metadata={"latency_ms": proxy_latency},
+                            metadata=non_stream_span_meta,
                         )
                         # Finalize parent trace (non-streaming path)
                         _end_parent_obs(
                             parent_obs,
                             output={"model": model_name, "tier": target_model, "route": "litellm_fallback"},
-                            metadata={
-                                "latency_ms": proxy_latency,
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": completion_tokens,
-                            },
+                            metadata=non_stream_parent_meta,
                         )
                         _close_prop_ctx(_prop_ctx)
                         _non_streaming_finalized = True
                         non_stream_headers: dict[str, str] = dict(proxy_headers)
+                        if model_name in OPENROUTER_EXTRA_BODY_MODELS and or_served_model:
+                            non_stream_headers["X-OpenRouter-Served-Model"] = or_served_model
                         if _trace_session_id:
                             non_stream_headers["X-Session-ID"] = _trace_session_id
                         return JSONResponse(

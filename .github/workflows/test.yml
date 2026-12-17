@@ -73,7 +73,7 @@ jobs:
       - name: Run Unit Tests with 100% Coverage Gate
         if: steps.classify.outputs.code == 'true'
         run: |
-          CONFIG_PATH=router/config.yaml PYTHONPATH=".:scripts" COVERAGE_CORE=sysmon .venv/bin/pytest -n auto --dist loadfile --cov=router --cov=litellm_secrets --cov=langfuse_read_auth --cov=efficiency_scorecard --cov=eval_switchyard_decisions --cov-branch --cov-report=term-missing --cov-fail-under=100
+          CONFIG_PATH=router/config.yaml PYTHONPATH=".:scripts" COVERAGE_CORE=sysmon .venv/bin/pytest -n auto --dist loadfile --cov=router --cov=litellm_secrets --cov=langfuse_read_auth --cov=efficiency_scorecard --cov=eval_switchyard_decisions --cov=sync_openrouter_pareto_allowlist --cov=score_trajectories_raven --cov-branch --cov-report=term-missing --cov-fail-under=100
 
       - name: Run Breaker Verification
         if: steps.classify.outputs.code == 'true'

@@ -72,6 +72,7 @@ DEPRECATED_MODEL_NAMES = [
     "agy-sse",
     "openrouter-gpt-5.6-luna",
     "openrouter-gpt-5.6-luna-max",
+    "openrouter-deepseek-v4-flash",
     "ollama-deepseek-v4-pro",
     "ollama-deepseek-v4-flash",
     "llm-routing-ollama",
@@ -646,9 +647,19 @@ class ModelRegistrySync:
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-deepseek-v4-flash",
+                "model_name": "openrouter-deepseek-flash-latest",
                 "litellm_params": {
-                    "model": "openrouter/deepseek/deepseek-v4-flash",
+                    "model": "openrouter/~deepseek/deepseek-flash-latest",
+                    "api_key": "os.environ/OPENROUTER_API_KEY",
+                    "drop_params": True,
+                    "request_timeout": 120,
+                },
+                "model_info": {"is_public_model_group": True},
+            },
+            {
+                "model_name": "openrouter-gpt-6.2-sol",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-6.2-sol",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
                     "drop_params": True,
                     "request_timeout": 120,

@@ -160,12 +160,35 @@ async def test_system_one_decisions_and_pareto_injection(monkeypatch):
                 },
             )
             assert resp.status_code == 200
-            assert resp.headers["X-Switchyard-Selected"] == "openrouter-pareto-code"
-            assert resp.headers["X-Pareto-Min-Coding-Score"] == "0.66"
+            assert resp.headers["X-Switchyard-Selected"] == "openrouter-auto-code"
+            assert resp.headers["X-OpenRouter-Allowed-Models"] == "meta/muse-ember-1.1,openai/gpt-6.2-sol"
+            assert "X-Pareto-Min-Coding-Score" not in resp.headers
             sent = mock_http.post.call_args.kwargs["json"]
-            assert sent["model"] == "openrouter-pareto-code"
+            assert sent["model"] == "openrouter-auto-code"
             assert sent["extra_body"]["session_id"]
+            assert sent["extra_body"]["usage"] == {"include": True}
             assert sent["extra_body"]["plugins"] == [
+                {"id": "pareto-router", "min_coding_score": 0.1},
+                {"id": "other"},
+                {
+                    "id": "auto-router",
+                    "enabled": True,
+                    "allowed_models": ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"],
+                },
+            ]
+
+            resp_pareto = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "openrouter-pareto-code",
+                    "messages": [{"role": "user", "content": "Pareto direct"}],
+                    "extra_body": {"plugins": [{"id": "pareto-router", "min_coding_score": 0.1}, {"id": "other"}]},
+                },
+            )
+            assert resp_pareto.status_code == 200
+            assert resp_pareto.headers["X-Pareto-Min-Coding-Score"] == "0.66"
+            sent_pareto = mock_http.post.call_args.kwargs["json"]
+            assert sent_pareto["extra_body"]["plugins"] == [
                 {"id": "other"},
                 {"id": "pareto-router", "min_coding_score": 0.66},
             ]
@@ -178,6 +201,14 @@ async def test_system_one_decisions_and_pareto_injection(monkeypatch):
             assert "X-Pareto-Min-Coding-Score" not in resp_auto.headers
             sent_auto = mock_http.post.call_args.kwargs["json"]
             assert sent_auto["extra_body"]["session_id"]
+            assert sent_auto["extra_body"]["usage"] == {"include": True}
+            assert sent_auto["extra_body"]["plugins"] == [
+                {
+                    "id": "auto-router",
+                    "enabled": True,
+                    "allowed_models": ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"],
+                }
+            ]
 
             # Empty synthesized session_id skips session_id insertion
             monkeypatch.setattr(main, "extract_or_synthesize_session_id", lambda *_a, **_kw: "")
@@ -341,7 +372,7 @@ async def test_chat_completions_switchyard_route_and_lan_guard(monkeypatch):
             )
             assert resp_plan.status_code == 200
             assert resp_plan.headers["X-Switchyard-Route"] == "route/plan-execute"
-            assert resp_plan.headers["X-Switchyard-Selected"] == "openrouter-pareto-code"
+            assert resp_plan.headers["X-Switchyard-Selected"] == "openrouter-auto-code"
             assert resp_plan.headers["X-Switchyard-Algorithm"] == "stage_router"
 
     assert fake_obs.update.called
@@ -510,13 +541,14 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
     assert main._sanitize_openrouter_identifier("Bearer tok123") is None
     assert main._sanitize_openrouter_identifier("boy-hermes") == "boy-hermes"
 
-    # Applies user + session_id to all OpenRouter aliases, never forwards secrets
+    # Applies user + session_id + usage accounting to all OpenRouter aliases, never forwards secrets
     for alias in (
         "openrouter-auto",
         "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-v4-flash",
+        "openrouter-deepseek-flash-latest",
+        "openrouter-gpt-6.2-sol",
     ):
         body = {"model": alias}
         main._apply_openrouter_extra_body(
@@ -525,7 +557,60 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
             session_id="sess-or-1",
             user_id="boy-hermes",
         )
-        assert body["extra_body"] == {"session_id": "sess-or-1", "user": "boy-hermes"}
+        expected_extra: dict = {
+            "session_id": "sess-or-1",
+            "user": "boy-hermes",
+            "usage": {"include": True},
+        }
+        if alias in main.OPENROUTER_AUTO_ROUTER_MODELS:
+            expected_extra["plugins"] = [
+                {
+                    "id": "auto-router",
+                    "enabled": True,
+                    "allowed_models": ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"],
+                }
+            ]
+        assert body["extra_body"] == expected_extra
+
+    # Preserves existing usage keys and caller plugins while replacing auto-router cleanly
+    merged_body = {
+        "model": "openrouter-auto-code",
+        "extra_body": {
+            "usage": {"extra_flag": 1},
+            "plugins": [
+                {"id": "pareto-router", "min_coding_score": 0.66},
+                {"id": "auto-router", "allowed_models": ["stale/model"]},
+                "non-dict-entry",
+            ],
+        },
+    }
+    hdrs: dict[str, str] = {}
+    main._apply_openrouter_extra_body(
+        merged_body,
+        model_name="openrouter-auto-code",
+        session_id="sess-merge",
+        user_id="boy",
+        auto_allowed_models=["meta/muse-ember-1.1"],
+        proxy_headers=hdrs,
+    )
+    assert merged_body["extra_body"]["usage"] == {"extra_flag": 1, "include": True}
+    assert merged_body["extra_body"]["plugins"] == [
+        {"id": "pareto-router", "min_coding_score": 0.66},
+        {"id": "auto-router", "enabled": True, "allowed_models": ["meta/muse-ember-1.1"]},
+    ]
+    assert hdrs["X-OpenRouter-Allowed-Models"] == "meta/muse-ember-1.1"
+
+    # Empty explicit auto_allowed_models skips auto-router plugin injection
+    empty_allow_body = {"model": "openrouter-auto"}
+    main._apply_openrouter_extra_body(
+        empty_allow_body,
+        model_name="openrouter-auto",
+        session_id=None,
+        user_id=None,
+        auto_allowed_models=[],
+    )
+    assert "plugins" not in empty_allow_body["extra_body"]
+    assert empty_allow_body["extra_body"]["usage"] == {"include": True}
 
     secret_body = {"model": "openrouter-auto"}
     main._apply_openrouter_extra_body(
@@ -538,7 +623,14 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
     )
     assert "user" not in secret_body["extra_body"]
     assert "session_id" not in secret_body["extra_body"]
-    assert secret_body["extra_body"]["plugins"] == [{"id": "pareto-router", "min_coding_score": 0.66}]
+    assert secret_body["extra_body"]["plugins"] == [
+        {"id": "pareto-router", "min_coding_score": 0.66},
+        {
+            "id": "auto-router",
+            "enabled": True,
+            "allowed_models": ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"],
+        },
+    ]
 
     local_body = {"model": "local-llm"}
     main._apply_openrouter_extra_body(
@@ -548,3 +640,174 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
         user_id="boy-hermes",
     )
     assert "extra_body" not in local_body
+
+
+@pytest.mark.asyncio
+async def test_openrouter_served_model_and_billed_cost_langfuse_telemetry(monkeypatch):
+    monkeypatch.setattr(main, "_authenticate_client_request", AsyncMock(return_value=None))
+    # Unit coverage for _extract_openrouter_telemetry
+    assert main._extract_openrouter_telemetry("not-a-dict") == (None, None)
+    assert main._extract_openrouter_telemetry({"model": 123, "usage": "bad"}) == (None, None)
+    assert main._extract_openrouter_telemetry({"model": "   ", "usage": {"cost": True}}) == (None, None)
+    assert main._extract_openrouter_telemetry({"model": "openrouter/auto", "usage": {"cost": -0.5}}) == (
+        "openrouter/auto",
+        None,
+    )
+    assert main._extract_openrouter_telemetry(
+        {"model": "openrouter/meta/muse-ember-1.1", "usage": {"cost": float("nan")}}
+    ) == (
+        "meta/muse-ember-1.1",
+        None,
+    )
+    assert main._extract_openrouter_telemetry({"model": "openai/gpt-6.2-sol", "usage": {"cost": 0.0025}}) == (
+        "openai/gpt-6.2-sol",
+        0.0025,
+    )
+
+    # Unit coverage for _record_openrouter_telemetry edge branches
+    span_m: dict = {}
+    parent_m: dict = {}
+    main._record_openrouter_telemetry(
+        model_name="local-llm",
+        served_model="x570-llm",
+        billed_cost_usd=0.01,
+        span_meta=span_m,
+        parent_meta=parent_m,
+        langfuse_trace_id="t1",
+        session_id="s1",
+    )
+    assert span_m == {} and parent_m == {}
+
+    mock_lf = MagicMock()
+    with patch("router.main.get_langfuse", return_value=mock_lf):
+        # Zero cost: metadata recorded, no score emitted
+        main._record_openrouter_telemetry(
+            model_name="openrouter-auto-code",
+            served_model=None,
+            billed_cost_usd=0.0,
+            span_meta=span_m,
+            parent_meta=parent_m,
+            langfuse_trace_id="t1",
+            session_id="s1",
+        )
+        assert span_m == {"openrouter_billed_cost_usd": 0.0}
+        assert mock_lf.create_score.call_count == 0
+
+        # Session fallback when trace_id is None
+        main._record_openrouter_telemetry(
+            model_name="openrouter-auto-code",
+            served_model="meta/muse-ember-1.1",
+            billed_cost_usd=0.0004,
+            span_meta=span_m,
+            parent_meta=parent_m,
+            langfuse_trace_id=None,
+            session_id="sess-cost-1",
+        )
+        assert mock_lf.create_score.call_args.kwargs["session_id"] == "sess-cost-1"
+        assert "trace_id" not in mock_lf.create_score.call_args.kwargs
+
+        # Neither trace_id nor session_id
+        mock_lf.reset_mock()
+        main._record_openrouter_telemetry(
+            model_name="openrouter-auto-code",
+            served_model="meta/muse-ember-1.1",
+            billed_cost_usd=0.0005,
+            span_meta=span_m,
+            parent_meta=parent_m,
+            langfuse_trace_id=None,
+            session_id=None,
+        )
+        assert "trace_id" not in mock_lf.create_score.call_args.kwargs
+        assert "session_id" not in mock_lf.create_score.call_args.kwargs
+
+        # Non-fatal create_score failure
+        mock_lf.create_score.side_effect = RuntimeError("lf score boom")
+        main._record_openrouter_telemetry(
+            model_name="openrouter-auto-code",
+            served_model="openai/gpt-6.2-sol",
+            billed_cost_usd=0.001,
+            span_meta=span_m,
+            parent_meta=parent_m,
+            langfuse_trace_id="trace-err",
+            session_id="s1",
+        )
+
+    with patch("router.main.get_langfuse", return_value=None):
+        main._record_openrouter_telemetry(
+            model_name="openrouter-auto-code",
+            served_model="openai/gpt-6.2-sol",
+            billed_cost_usd=0.002,
+            span_meta=span_m,
+            parent_meta=parent_m,
+            langfuse_trace_id="trace-nolf",
+            session_id="s1",
+        )
+
+    # End-to-end non-streaming + streaming telemetry verification via /v1/chat/completions
+    parent_obs = MagicMock()
+    child_obs = MagicMock()
+    fake_lf = MagicMock()
+    fake_lf.create_trace_id.return_value = "a" * 32
+    fake_lf.start_observation.side_effect = [parent_obs, child_obs, parent_obs, child_obs]
+
+    non_stream_resp = MagicMock()
+    non_stream_resp.status_code = 200
+    non_stream_resp.json.return_value = {
+        "id": "chatcmpl-or1",
+        "model": "openrouter/meta/muse-ember-1.1",
+        "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3, "cost": 0.00012},
+    }
+
+    sse_chunks = [
+        b'data: {"id":"1","model":"openai/gpt-6.2-sol","choices":[{"delta":{"content":"ok"}}]}\n\n',
+        b'data: {"id":"1","model":"openai/gpt-6.2-sol","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"cost":0.00042}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    class FakeStreamResp:
+        status_code = 200
+
+        async def aiter_bytes(self):
+            for c in sse_chunks:
+                yield c
+
+        async def aclose(self):
+            return None
+
+    mock_http = AsyncMock()
+    mock_http.post.return_value = non_stream_resp
+    mock_http.build_request = MagicMock(return_value="built-req")
+    mock_http.send.return_value = FakeStreamResp()
+
+    transport = httpx.ASGITransport(app=main.app)
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=fake_lf),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r1 = await client.post(
+                "/v1/chat/completions",
+                json={"model": "openrouter-auto-code", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r1.status_code == 200
+            assert r1.headers["X-OpenRouter-Served-Model"] == "meta/muse-ember-1.1"
+            assert child_obs.update.call_args.kwargs["metadata"]["openrouter_served_model"] == "meta/muse-ember-1.1"
+            assert child_obs.update.call_args.kwargs["metadata"]["openrouter_billed_cost_usd"] == 0.00012
+            assert parent_obs.update.call_args.kwargs["metadata"]["openrouter_served_model"] == "meta/muse-ember-1.1"
+            assert parent_obs.update.call_args.kwargs["metadata"]["openrouter_billed_cost_usd"] == 0.00012
+            assert fake_lf.create_score.call_args.kwargs["name"] == "openrouter_billed_cost_usd"
+            assert fake_lf.create_score.call_args.kwargs["value"] == 0.00012
+
+            r2 = await client.post(
+                "/v1/chat/completions",
+                json={"model": "openrouter-auto-code", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r2.status_code == 200
+            assert "openai/gpt-6.2-sol" in r2.text
+            assert child_obs.update.call_args.kwargs["metadata"]["openrouter_served_model"] == "openai/gpt-6.2-sol"
+            assert child_obs.update.call_args.kwargs["metadata"]["openrouter_billed_cost_usd"] == 0.00042
+            assert parent_obs.update.call_args.kwargs["metadata"]["openrouter_served_model"] == "openai/gpt-6.2-sol"
+            assert parent_obs.update.call_args.kwargs["metadata"]["openrouter_billed_cost_usd"] == 0.00042
+            assert fake_lf.create_score.call_args.kwargs["value"] == 0.00042

@@ -80,7 +80,7 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.15"
-files = ["router", "scripts/litellm_secrets.py", "scripts/langfuse_read_auth.py", "scripts/efficiency_scorecard.py", "scripts/eval_switchyard_decisions.py"]
+files = ["router", "scripts/litellm_secrets.py", "scripts/langfuse_read_auth.py", "scripts/efficiency_scorecard.py", "scripts/eval_switchyard_decisions.py", "scripts/sync_openrouter_pareto_allowlist.py", "scripts/score_trajectories_raven.py"]
 ignore_missing_imports = true
 follow_imports = "silent"
 warn_redundant_casts = true
