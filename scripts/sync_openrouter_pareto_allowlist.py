@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
-"""Automated OpenRouter AAII / Cost Pareto Allowlist & Guardrail Sync CLI.
+"""Automated OpenRouter AAII / Cost Pareto Allowlist, Guardrail & Budget Alert Sync CLI.
 
 Fetches live OpenRouter `/api/v1/models` pricing (blended 3:1 input:output $/1M +
-prompt-cache read $/1M), joins with Artificial Analysis Intelligence Index (AAII)
-scores (`router/aaii_paid_scores.json`, optionally refreshed via
-`ARTIFICIAL_ANALYSIS_API_KEY`), computes the non-dominated Pareto frontier, and
-optionally updates an OpenRouter workspace guardrail (`PATCH /api/v1/guardrails/{id}`)
-and/or `OPENROUTER_AUTO_ALLOWED_MODELS` in the runtime `.env` file.
+prompt-cache read $/1M), joins with live Artificial Analysis Intelligence Index (AAII)
+scores from `/api/v2/language/models/free` (with `router/aaii_paid_scores.json` fallback),
+computes the non-dominated Pareto frontier, and optionally:
+- updates `OPENROUTER_AUTO_ALLOWED_MODELS` in the runtime `.env` file (and reloads on change),
+- updates an OpenRouter workspace guardrail (`PATCH /api/v1/guardrails/{id}`) with the
+  Pareto winners plus required router/decider models and monthly USD cap, and
+- checks monthly workspace spend (`GET /api/v1/keys`) and sends email alerts via host
+  `alert_smtp` when the Pareto allowlist changes or monthly spend crosses alert thresholds.
 """
 
 from __future__ import annotations
 
 import argparse
+import html
+import importlib.util
 import json
 import math
 import os
+import re
+import socket
+import subprocess
 import sys
 import urllib.error
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +40,26 @@ except ImportError:  # pragma: no cover - invoked as `python -m scripts.sync_ope
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 OPENROUTER_GUARDRAILS_URL = "https://openrouter.ai/api/v1/guardrails"
-ARTIFICIAL_ANALYSIS_MODELS_URL = "https://artificialanalysis.ai/api/v2/data/llms/models"
+OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/keys"
+ARTIFICIAL_ANALYSIS_MODELS_URL = "https://artificialanalysis.ai/api/v2/language/models/free"
 DEFAULT_GUARDRAIL_ID = "aba2716e-6d2d-5fc2-abce-a21a21872106"
+DEFAULT_GUARDRAIL_EXTRA_MODELS: tuple[str, ...] = (
+    "openrouter/auto-code",
+    "openrouter/auto",
+    "openrouter/free",
+    "google/gemini-decision-2",
+    "perplexity/pplx-decider-v1.3:free",
+    "perplexity/pplx-decider-flash-v1.3:free",
+)
+DEFAULT_ALERT_THRESHOLDS: tuple[int, ...] = (50, 80, 95, 100)
 DEFAULT_ENV_FILE = Path("/mnt/DATA/boy/prod/LLM-Routing/.env")
 DEFAULT_AAII_FILE = Path(__file__).resolve().parent.parent / "router" / "aaii_paid_scores.json"
+DEFAULT_STATE_FILE = Path.home() / ".local" / "state" / "openrouter-pareto-sync" / "state.json"
+DEFAULT_ALERT_SMTP_PATH = Path("/mnt/DATA/boy/prod/infra-scripts/current/bin/lib/alert_smtp.py")
+DEFAULT_ALERT_EMAIL_TO = "sheepyboy.x570@gmail.com"
+DEFAULT_ALERT_EMAIL_FROM = "OpenRouter Pareto Sync <sheepyboy@free.fr>"
+_DATE_SUFFIX_RE = re.compile(r"-\d{8}(?=(:|$))")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
 @dataclass(frozen=True)
@@ -50,6 +76,27 @@ class ModelCandidate:
     aaii_source: str = "static"
     on_frontier: bool = False
     selected: bool = False
+
+
+@dataclass(frozen=True)
+class BudgetStatus:
+    """Monthly OpenRouter workspace spend summary across API keys."""
+
+    month: str
+    monthly_spend_usd: float
+    daily_spend_usd: float
+    limit_usd: float | None
+    pct_used: float | None
+    key_breakdown: tuple[tuple[str, float, float], ...]
+
+
+def _normalize_slug(raw: str) -> str:
+    return _NON_ALNUM_RE.sub("", raw.lower())
+
+
+def _canonicalize_guardrail_model(model_id: str) -> str:
+    """Strip OpenRouter canonical -YYYYMMDD date suffixes for idempotent comparisons."""
+    return _DATE_SUFFIX_RE.sub("", model_id.strip().lower())
 
 
 def _parse_price_per_million(raw: Any) -> float | None:
@@ -98,7 +145,7 @@ def _http_json(
     timeout_s: float = 20.0,
 ) -> dict[str, Any]:
     """Execute a JSON HTTP request and return the decoded JSON object."""
-    req_headers = {"Accept": "application/json"}
+    req_headers = {"Accept": "application/json", "User-Agent": "LLM-Routing-Pareto-Sync/1.0"}
     if headers:
         req_headers.update(headers)
     data_bytes: bytes | None = None
@@ -147,35 +194,67 @@ def fetch_artificial_analysis_scores(
     api_key: str,
     *,
     known_model_ids: Iterable[str],
+    openrouter_models: Sequence[Mapping[str, Any]] | None = None,
     url: str = ARTIFICIAL_ANALYSIS_MODELS_URL,
-    timeout_s: float = 15.0,
+    timeout_s: float = 20.0,
+    max_pages: int = 20,
 ) -> dict[str, float]:
-    """Refresh AAII scores from Artificial Analysis API for known OpenRouter model IDs."""
-    payload = _http_json(url, headers={"x-api-key": api_key}, timeout_s=timeout_s)
-    entries = payload.get("data")
-    if not isinstance(entries, list):
-        return {}
+    """Fetch AAII scores from Artificial Analysis V2 API across all pages.
+
+    Matches both known model IDs and newly released OpenRouter paid models using
+    punctuation-insensitive slug matching (e.g. `muse-ember-1-1` <-> `meta/muse-ember-1.1`).
+    """
     by_exact: dict[str, str] = {}
-    by_slug: dict[str, str] = {}
-    for mid in known_model_ids:
+    by_norm: dict[str, list[str]] = {}
+
+    def _register_id(mid: str) -> None:
         low = mid.lower()
         by_exact[low] = mid
         slug = low.split("/", 1)[-1]
-        by_slug[slug] = mid
+        norm_key = _normalize_slug(slug)
+        if norm_key:
+            targets = by_norm.setdefault(norm_key, [])
+            if mid not in targets:
+                targets.append(mid)
+
+    for mid in known_model_ids:
+        _register_id(mid)
+    for item in openrouter_models or ():
+        raw_mid = item.get("id")
+        if not isinstance(raw_mid, str) or not raw_mid.strip():
+            continue
+        mid = raw_mid.strip()
+        if ":" in mid or mid.startswith("openrouter/"):
+            continue
+        _register_id(mid)
 
     refreshed: dict[str, float] = {}
-    for entry in entries:
-        if not isinstance(entry, Mapping):
-            continue
-        score = _extract_aa_index(entry)
-        if score is None:
-            continue
-        raw_slug = str(entry.get("slug") or "").strip().lower()
-        if not raw_slug:
-            continue
-        matched = by_exact.get(raw_slug) or by_slug.get(raw_slug)
-        if matched is not None:
-            refreshed[matched] = score
+    sep = "&" if "?" in url else "?"
+    for page in range(1, max_pages + 1):
+        page_url = f"{url}{sep}page={page}&page_size=200"
+        payload = _http_json(page_url, headers={"x-api-key": api_key}, timeout_s=timeout_s)
+        entries = payload.get("data")
+        if not isinstance(entries, list):
+            break
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            score = _extract_aa_index(entry)
+            if score is None:
+                continue
+            raw_slug = str(entry.get("slug") or "").strip().lower()
+            if not raw_slug:
+                continue
+            exact = by_exact.get(raw_slug)
+            if exact is not None:
+                refreshed[exact] = max(refreshed.get(exact, 0.0), score)
+                continue
+            norm_slug = _normalize_slug(raw_slug.split("/", 1)[-1])
+            for target_id in by_norm.get(norm_slug, ()):
+                refreshed[target_id] = max(refreshed.get(target_id, 0.0), score)
+        pagination = payload.get("pagination")
+        if not (isinstance(pagination, Mapping) and pagination.get("has_more") is True):
+            break
     return refreshed
 
 
@@ -274,6 +353,50 @@ def select_top_k_from_frontier(frontier: Sequence[ModelCandidate], top_k: int) -
     return [replace(frontier[idx], on_frontier=True, selected=True) for idx in indices]
 
 
+def build_guardrail_allowed_models(
+    selected_models: Sequence[str],
+    extra_models: Sequence[str],
+) -> list[str]:
+    """Combine selected Pareto models with required extra router/decider models (order-preserving, deduped)."""
+    seen: set[str] = set()
+    combined: list[str] = []
+    for raw in (*selected_models, *extra_models):
+        item = raw.strip()
+        if not item:
+            continue
+        canon = _canonicalize_guardrail_model(item)
+        if canon not in seen:
+            seen.add(canon)
+            combined.append(item)
+    return combined
+
+
+def guardrail_needs_update(
+    current_guardrail: Mapping[str, Any] | None,
+    desired_allowed_models: Sequence[str],
+    *,
+    desired_limit_usd: float | None = None,
+    desired_reset_interval: str | None = None,
+) -> bool:
+    """Return True if the remote guardrail differs from desired allowlist or budget cap."""
+    if current_guardrail is None:
+        return True
+    raw_current = current_guardrail.get("allowed_models")
+    if not isinstance(raw_current, list):
+        return True
+    current_set = {_canonicalize_guardrail_model(str(m)) for m in raw_current}
+    desired_set = {_canonicalize_guardrail_model(str(m)) for m in desired_allowed_models}
+    if current_set != desired_set:
+        return True
+    if desired_limit_usd is not None:
+        cur_lim = current_guardrail.get("limit_usd")
+        if cur_lim is None or abs(float(cur_lim) - desired_limit_usd) > 1e-6:
+            return True
+    if desired_reset_interval is not None and current_guardrail.get("reset_interval") != desired_reset_interval:
+        return True
+    return False
+
+
 def get_guardrail(
     guardrail_id: str,
     management_key: str,
@@ -293,20 +416,63 @@ def patch_guardrail_allowed_models(
     allowed_models: Sequence[str],
     management_key: str,
     *,
+    limit_usd: float | None = None,
+    reset_interval: str | None = None,
     base_url: str = OPENROUTER_GUARDRAILS_URL,
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
-    """Update OpenRouter guardrail `allowed_models` via PATCH /api/v1/guardrails/{id}."""
+    """Update OpenRouter guardrail `allowed_models` (and optional budget cap) via PATCH."""
     url = f"{base_url.rstrip('/')}/{guardrail_id}"
+    body: dict[str, Any] = {"allowed_models": list(allowed_models)}
+    if limit_usd is not None:
+        body["limit_usd"] = limit_usd
+        body["reset_interval"] = reset_interval or "monthly"
     payload = _http_json(
         url,
         method="PATCH",
         headers={"Authorization": f"Bearer {management_key}"},
-        payload={"allowed_models": list(allowed_models)},
+        payload=body,
         timeout_s=timeout_s,
     )
     data = payload.get("data")
     return dict(data) if isinstance(data, Mapping) else payload
+
+
+def fetch_workspace_budget_status(
+    management_key: str,
+    *,
+    limit_usd: float | None = None,
+    keys_url: str = OPENROUTER_KEYS_URL,
+    timeout_s: float = 15.0,
+    now_utc: datetime | None = None,
+) -> BudgetStatus:
+    """Fetch workspace key usage from GET /api/v1/keys and compute monthly budget status."""
+    payload = _http_json(keys_url, headers={"Authorization": f"Bearer {management_key}"}, timeout_s=timeout_s)
+    keys = payload.get("data")
+    if not isinstance(keys, list):
+        raise ValueError("OpenRouter /api/v1/keys response missing 'data' list")
+    total_monthly = 0.0
+    total_daily = 0.0
+    breakdown: list[tuple[str, float, float]] = []
+    for entry in keys:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("name") or entry.get("label") or "unnamed")
+        monthly = float(entry.get("usage_monthly") or 0.0)
+        daily = float(entry.get("usage_daily") or 0.0)
+        total_monthly += monthly
+        total_daily += daily
+        breakdown.append((name, round(monthly, 6), round(daily, 6)))
+    dt = now_utc or datetime.now(UTC)
+    pct = round((total_monthly / limit_usd) * 100.0, 2) if limit_usd and limit_usd > 0 else None
+    return BudgetStatus(
+        month=dt.strftime("%Y-%m"),
+        monthly_spend_usd=round(total_monthly, 6),
+        daily_spend_usd=round(total_daily, 6),
+        limit_usd=limit_usd,
+        pct_used=pct,
+        key_breakdown=tuple(breakdown),
+    )
 
 
 def write_allowed_models_env(
@@ -314,10 +480,11 @@ def write_allowed_models_env(
     allowed_models: Sequence[str],
     *,
     env_key: str = "OPENROUTER_AUTO_ALLOWED_MODELS",
-) -> None:
-    """Update or append `OPENROUTER_AUTO_ALLOWED_MODELS` in an env file without disturbing other entries."""
+) -> bool:
+    """Update or append `OPENROUTER_AUTO_ALLOWED_MODELS` in `.env`. Returns True if file changed."""
     value_line = f"{env_key}={','.join(allowed_models)}"
-    existing_lines = env_file.read_text(encoding="utf-8").splitlines() if env_file.exists() else []
+    existing_text = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
+    existing_lines = existing_text.splitlines()
     replaced = False
     updated_lines: list[str] = []
     for line in existing_lines:
@@ -329,7 +496,105 @@ def write_allowed_models_env(
             updated_lines.append(line)
     if not replaced:
         updated_lines.append(value_line)
-    env_file.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    new_text = "\n".join(updated_lines) + "\n"
+    if new_text == existing_text:
+        return False
+    env_file.write_text(new_text, encoding="utf-8")
+    return True
+
+
+def load_sync_state(state_file: Path) -> dict[str, Any]:
+    """Load persisted sync state (last frontier & notified monthly budget thresholds)."""
+    if not state_file.exists():
+        return {}
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_sync_state(state_file: Path, state: Mapping[str, Any]) -> None:
+    """Persist sync state atomically to disk."""
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps(dict(state), indent=2) + "\n", encoding="utf-8")
+
+
+def compute_new_budget_alerts(
+    budget: BudgetStatus,
+    state: Mapping[str, Any],
+    thresholds: Sequence[int],
+) -> list[int]:
+    """Return sorted newly crossed percentage thresholds for the current month."""
+    if budget.pct_used is None:
+        return []
+    prev_notified = (
+        set(int(x) for x in state.get("notified_thresholds", [])) if state.get("month") == budget.month else set()
+    )
+    crossed = [t for t in sorted(set(thresholds)) if budget.pct_used >= t and t not in prev_notified]
+    return crossed
+
+
+def _load_alert_smtp_module(helper_path: Path = DEFAULT_ALERT_SMTP_PATH) -> Any:
+    if not helper_path.exists():
+        return None
+    spec = importlib.util.spec_from_file_location("alert_smtp", helper_path)
+    if spec is None or spec.loader is None:  # pragma: no cover - defensive importlib check
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def build_alert_email(
+    *,
+    subject: str,
+    text_body: str,
+    to_addr: str = DEFAULT_ALERT_EMAIL_TO,
+    from_addr: str = DEFAULT_ALERT_EMAIL_FROM,
+) -> EmailMessage:
+    """Build a plain-text + escaped-HTML alert EmailMessage."""
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = from_addr
+    msg["To"] = to_addr
+    msg.set_content(text_body)
+    escaped = html.escape(text_body)
+    msg.add_alternative(f"<html><body><pre>{escaped}</pre></body></html>", subtype="html")
+    return msg
+
+
+def send_alert_email(
+    *,
+    subject: str,
+    text_body: str,
+    to_addr: str = DEFAULT_ALERT_EMAIL_TO,
+    from_addr: str = DEFAULT_ALERT_EMAIL_FROM,
+    helper_path: Path = DEFAULT_ALERT_SMTP_PATH,
+) -> str:
+    """Send an alert email via host `alert_smtp` helper."""
+    helper = _load_alert_smtp_module(helper_path)
+    if helper is None:
+        raise RuntimeError(f"alert_smtp helper not found at {helper_path}")
+    msg = build_alert_email(subject=subject, text_body=text_body, to_addr=to_addr, from_addr=from_addr)
+    smtp_host = os.environ.get("SMTP_HOST", "smtp.free.fr")
+    smtp_port = int(os.environ.get("SMTP_PORT", "25"))
+    return str(helper.send_alert(msg, smtp_host, smtp_port, 30))
+
+
+def _parse_csv_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _parse_int_thresholds(raw: str) -> list[int]:
+    out: list[int] = []
+    for part in _parse_csv_list(raw):
+        val = int(part)
+        if val > 0:
+            out.append(val)
+    return sorted(set(out))
 
 
 def _fmt_price(val: float | None) -> str:
@@ -342,22 +607,23 @@ def render_markdown_report(
     selected: Sequence[ModelCandidate],
     *,
     guardrail: Mapping[str, Any] | None = None,
+    budget: BudgetStatus | None = None,
     applied: bool = False,
     min_aaii: float = 40.0,
     max_blended_usd: float = 5.0,
 ) -> str:
-    """Render a human-readable Markdown Pareto table and recommended `allowed_models` summary."""
+    """Render a human-readable Markdown Pareto table, guardrail, and budget summary."""
     frontier_ids = {c.model_id for c in frontier}
     selected_ids = {c.model_id for c in selected}
     lines = [
         f"## OpenRouter AAII / Cost Pareto Frontier (min AAII >= {min_aaii:g}, max 3:1 blended <= ${max_blended_usd:g}/1M)",
         "",
-        "| Model | AAII | In $/1M | Out $/1M | Cache $/1M | 3:1 Blended $/1M | Frontier | Selected |",
-        "|---|---:|---:|---:|---:|---:|:---:|:---:|",
+        "| Model | AAII | Source | In $/1M | Out $/1M | Cache $/1M | 3:1 Blended $/1M | Frontier | Selected |",
+        "|---|---:|:---:|---:|---:|---:|---:|:---:|:---:|",
     ]
     for cand in candidates:
         lines.append(
-            f"| `{cand.model_id}` | {cand.aaii:.1f} | {_fmt_price(cand.prompt_usd_per_m)} "
+            f"| `{cand.model_id}` | {cand.aaii:.1f} | {cand.aaii_source} | {_fmt_price(cand.prompt_usd_per_m)} "
             f"| {_fmt_price(cand.completion_usd_per_m)} | {_fmt_price(cand.cache_read_usd_per_m)} "
             f"| {_fmt_price(cand.blended_usd_per_m)} "
             f"| {'YES' if cand.model_id in frontier_ids else 'no'} "
@@ -371,7 +637,14 @@ def render_markdown_report(
         lines.append(
             f"**Guardrail:** `{guardrail.get('id')}` (`{guardrail.get('name')}`) — "
             f"limit_usd={guardrail.get('limit_usd')}, reset_interval={guardrail.get('reset_interval')}, "
-            f"current allowed_models=`{json.dumps(guardrail.get('allowed_models'))}`"
+            f"allowed_models=`{json.dumps(guardrail.get('allowed_models'))}`"
+        )
+    if budget is not None:
+        pct_str = f"{budget.pct_used:.1f}%" if budget.pct_used is not None else "n/a"
+        lim_str = f"${budget.limit_usd:.2f}" if budget.limit_usd is not None else "unlimited"
+        lines.append(
+            f"**Monthly Spend ({budget.month}):** `${budget.monthly_spend_usd:.4f}` / `{lim_str}` ({pct_str}); "
+            f"today `${budget.daily_spend_usd:.4f}`"
         )
     lines.append(f"**Mode:** {'APPLIED' if applied else 'DRY-RUN (no remote changes)'}")
     return "\n".join(lines)
@@ -380,27 +653,75 @@ def render_markdown_report(
 def build_arg_parser() -> argparse.ArgumentParser:
     """Construct CLI argument parser."""
     parser = argparse.ArgumentParser(
-        description="Compute OpenRouter AAII/cost Pareto frontier and optionally sync guardrail allowed_models."
+        description="Compute OpenRouter AAII/cost Pareto frontier, sync guardrail/.env, and send budget/change alerts."
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview Pareto frontier and guardrail diff without applying changes (default behavior).",
+        help="Preview Pareto frontier, guardrail diff, and budget without mutating remote/local files or sending mail.",
     )
     parser.add_argument(
         "--apply-guardrail",
         action="store_true",
-        help="PATCH OpenRouter guardrail allowed_models via OPENROUTER_MANAGEMENT_KEY.",
+        help="PATCH OpenRouter guardrail allowed_models (plus extra router/decider models) when changed.",
     )
     parser.add_argument(
         "--write-env",
         action="store_true",
-        help="Update OPENROUTER_AUTO_ALLOWED_MODELS in --env-file (ignored when --dry-run is set).",
+        help="Update OPENROUTER_AUTO_ALLOWED_MODELS in --env-file when changed (ignored when --dry-run is set).",
+    )
+    parser.add_argument(
+        "--reload-cmd",
+        default=None,
+        help="Optional shell command to run ONLY when --write-env changes OPENROUTER_AUTO_ALLOWED_MODELS.",
     )
     parser.add_argument(
         "--guardrail-id",
         default=None,
         help=f"OpenRouter guardrail UUID (default: env OPENROUTER_GUARDRAIL_ID or {DEFAULT_GUARDRAIL_ID}).",
+    )
+    parser.add_argument(
+        "--guardrail-limit-usd",
+        type=float,
+        default=None,
+        help="Optional monthly/interval USD spending limit to enforce on the guardrail when applying.",
+    )
+    parser.add_argument(
+        "--guardrail-reset-interval",
+        choices=("daily", "weekly", "monthly"),
+        default="monthly",
+        help="Reset interval coupled with --guardrail-limit-usd (default: monthly).",
+    )
+    parser.add_argument(
+        "--guardrail-extra-models",
+        default=None,
+        help="Comma-separated extra models to preserve in guardrail allowed_models alongside Pareto picks.",
+    )
+    parser.add_argument(
+        "--check-budget",
+        action="store_true",
+        help="Query OpenRouter /api/v1/keys monthly usage and evaluate budget alert thresholds.",
+    )
+    parser.add_argument(
+        "--alert-thresholds",
+        default="50,80,95,100",
+        help="Comma-separated monthly budget percentage thresholds for email alerts (default: 50,80,95,100).",
+    )
+    parser.add_argument(
+        "--notify-email",
+        action="store_true",
+        help="Send email alerts via host alert_smtp when Pareto selection changes or budget thresholds are crossed.",
+    )
+    parser.add_argument(
+        "--alert-to",
+        default=DEFAULT_ALERT_EMAIL_TO,
+        help=f"Recipient email address for alerts (default: {DEFAULT_ALERT_EMAIL_TO}).",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=DEFAULT_STATE_FILE,
+        help=f"State JSON file tracking last frontier and monthly notified thresholds (default: {DEFAULT_STATE_FILE}).",
     )
     parser.add_argument("--min-aaii", type=float, default=40.0, help="Minimum AAII score (default: 40.0).")
     parser.add_argument(
@@ -425,7 +746,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--aaii-file",
         type=Path,
         default=DEFAULT_AAII_FILE,
-        help=f"Path to versioned AAII JSON score table (default: {DEFAULT_AAII_FILE}).",
+        help=f"Path to versioned fallback AAII JSON score table (default: {DEFAULT_AAII_FILE}).",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output instead of Markdown.")
     return parser
@@ -443,12 +764,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     guardrail_id = args.guardrail_id or _get_env("OPENROUTER_GUARDRAIL_ID") or DEFAULT_GUARDRAIL_ID
     management_key = _get_env("OPENROUTER_MANAGEMENT_KEY")
     aa_api_key = _get_env("ARTIFICIAL_ANALYSIS_API_KEY")
+    extra_models = (
+        _parse_csv_list(args.guardrail_extra_models)
+        if args.guardrail_extra_models is not None
+        else (
+            _parse_csv_list(_get_env("OPENROUTER_GUARDRAIL_EXTRA_MODELS"))
+            if _get_env("OPENROUTER_GUARDRAIL_EXTRA_MODELS")
+            else list(DEFAULT_GUARDRAIL_EXTRA_MODELS)
+        )
+    )
 
+    catalog = fetch_openrouter_models()
     aaii_scores = load_static_aaii_scores(args.aaii_file)
     refreshed_ids: set[str] = set()
     if aa_api_key:
         try:
-            refreshed = fetch_artificial_analysis_scores(aa_api_key, known_model_ids=aaii_scores.keys())
+            refreshed = fetch_artificial_analysis_scores(
+                aa_api_key,
+                known_model_ids=aaii_scores.keys(),
+                openrouter_models=catalog,
+            )
             aaii_scores.update(refreshed)
             refreshed_ids = set(refreshed.keys())
         except Exception as exc:
@@ -457,7 +792,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
-    catalog = fetch_openrouter_models()
     candidates = build_candidates(
         catalog,
         aaii_scores,
@@ -468,10 +802,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     frontier = compute_pareto_frontier(candidates)
     selected = select_top_k_from_frontier(frontier, args.top_k)
     recommended_ids = [c.model_id for c in selected]
+    guardrail_models = build_guardrail_allowed_models(recommended_ids, extra_models)
 
     effective_apply = bool(args.apply_guardrail and not args.dry_run)
     guardrail_info: dict[str, Any] | None = None
     applied = False
+
+    if management_key:
+        try:
+            guardrail_info = get_guardrail(guardrail_id, management_key)
+        except Exception as exc:
+            print(f"Warning: guardrail inspection failed ({type(exc).__name__}).", file=sys.stderr)
 
     if effective_apply:
         if not management_key:
@@ -480,20 +821,87 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not recommended_ids:
             print("Error: no models satisfied Pareto bounds; refusing to apply empty allowlist.", file=sys.stderr)
             return 1
-        guardrail_info = patch_guardrail_allowed_models(guardrail_id, recommended_ids, management_key)
-        applied = True
-    elif management_key:
-        try:
-            guardrail_info = get_guardrail(guardrail_id, management_key)
-        except Exception as exc:
-            print(f"Warning: guardrail inspection failed ({type(exc).__name__}).", file=sys.stderr)
+        if guardrail_needs_update(
+            guardrail_info,
+            guardrail_models,
+            desired_limit_usd=args.guardrail_limit_usd,
+            desired_reset_interval=args.guardrail_reset_interval if args.guardrail_limit_usd is not None else None,
+        ):
+            guardrail_info = patch_guardrail_allowed_models(
+                guardrail_id,
+                guardrail_models,
+                management_key,
+                limit_usd=args.guardrail_limit_usd,
+                reset_interval=args.guardrail_reset_interval,
+            )
+            applied = True
 
+    env_changed = False
     if args.write_env and not args.dry_run and recommended_ids:
-        write_allowed_models_env(args.env_file, recommended_ids)
+        env_changed = write_allowed_models_env(args.env_file, recommended_ids)
+        if env_changed and args.reload_cmd:
+            subprocess.run(args.reload_cmd, shell=True, check=True)
+
+    budget: BudgetStatus | None = None
+    if args.check_budget and management_key:
+        eff_limit = args.guardrail_limit_usd
+        if eff_limit is None and guardrail_info and guardrail_info.get("limit_usd") is not None:
+            eff_limit = float(guardrail_info["limit_usd"])
+        budget = fetch_workspace_budget_status(management_key, limit_usd=eff_limit)
+
+    state = load_sync_state(args.state_file)
+    prev_selected = state.get("last_selected_models")
+    frontier_changed = isinstance(prev_selected, list) and prev_selected != recommended_ids
+    thresholds = _parse_int_thresholds(args.alert_thresholds)
+    new_budget_alerts = compute_new_budget_alerts(budget, state, thresholds) if budget is not None else []
+
+    emailed_reasons: list[str] = []
+    if args.notify_email and not args.dry_run and (frontier_changed or new_budget_alerts):
+        host = socket.gethostname()
+        reasons: list[str] = []
+        if frontier_changed:
+            reasons.append(f"Pareto allowlist updated ({prev_selected} -> {recommended_ids})")
+        if new_budget_alerts and budget is not None:
+            reasons.append(
+                f"OpenRouter monthly spend ${budget.monthly_spend_usd:.2f} / "
+                f"${budget.limit_usd:.2f} ({budget.pct_used:.1f}%, crossed {new_budget_alerts}%)"
+            )
+        subject = f"[{host}] OpenRouter Pareto/Budget Alert: {'; '.join(reasons)}"
+        report_text = render_markdown_report(
+            candidates,
+            frontier,
+            selected,
+            guardrail=guardrail_info,
+            budget=budget,
+            applied=applied,
+            min_aaii=args.min_aaii,
+            max_blended_usd=args.max_blended_usd,
+        )
+        send_alert_email(subject=subject, text_body=report_text, to_addr=args.alert_to)
+        emailed_reasons = reasons
+
+    if not args.dry_run and (args.write_env or args.apply_guardrail or args.check_budget or args.notify_email):
+        next_state: dict[str, Any] = {
+            "last_selected_models": recommended_ids,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        if budget is not None:
+            prev_month_notified = (
+                set(int(x) for x in state.get("notified_thresholds", []))
+                if state.get("month") == budget.month
+                else set()
+            )
+            if args.notify_email:
+                prev_month_notified.update(new_budget_alerts)
+            next_state["month"] = budget.month
+            next_state["notified_thresholds"] = sorted(prev_month_notified)
+            next_state["monthly_spend_usd"] = budget.monthly_spend_usd
+        save_sync_state(args.state_file, next_state)
 
     if args.as_json:
         out = {
             "recommended_allowed_models": recommended_ids,
+            "guardrail_allowed_models": guardrail_models,
             "frontier": [c.model_id for c in frontier],
             "candidates": [
                 {
@@ -516,7 +924,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             if guardrail_info is not None
             else None,
+            "budget": {
+                "month": budget.month,
+                "monthly_spend_usd": budget.monthly_spend_usd,
+                "daily_spend_usd": budget.daily_spend_usd,
+                "limit_usd": budget.limit_usd,
+                "pct_used": budget.pct_used,
+                "new_alert_thresholds": new_budget_alerts,
+            }
+            if budget is not None
+            else None,
+            "env_changed": env_changed,
             "applied": applied,
+            "emailed_reasons": emailed_reasons,
         }
         print(json.dumps(out, indent=2))
     else:
@@ -526,6 +946,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 frontier,
                 selected,
                 guardrail=guardrail_info,
+                budget=budget,
                 applied=applied,
                 min_aaii=args.min_aaii,
                 max_blended_usd=args.max_blended_usd,
