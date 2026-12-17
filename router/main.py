@@ -832,7 +832,7 @@ OPENROUTER_EXTRA_BODY_MODELS: frozenset[str] = frozenset(
         "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-v4-flash",
+        "openrouter-deepseek-flash-latest",
     }
 )
 _SECRET_IDENTIFIER_RE = re.compile(
@@ -1692,9 +1692,9 @@ async def _register_openrouter_models_in_db(master_key: str):
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-deepseek-v4-flash",
+                "model_name": "openrouter-deepseek-flash-latest",
                 "litellm_params": {
-                    "model": "openrouter/deepseek/deepseek-v4-flash",
+                    "model": "openrouter/~deepseek/deepseek-flash-latest",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
                     "drop_params": True,
                     "request_timeout": 120,
@@ -1805,9 +1805,9 @@ LANGFUSE_MANAGED_MODELS = [
         0.0,
     ),
     (
-        "openrouter-deepseek-v4-flash-def",
-        "openrouter-deepseek-v4-flash",
-        "(?i)^(openrouter/)?(deepseek/deepseek-v4-flash|openrouter-deepseek-v4-flash)$",
+        "openrouter-deepseek-flash-latest-def",
+        "openrouter-deepseek-flash-latest",
+        "(?i)^(openrouter/)?(~deepseek/deepseek-flash-latest|openrouter-deepseek-flash-latest)$",
         "TOKENS",
         0.0,
         0.0,
@@ -3136,7 +3136,7 @@ ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "openrouter-pareto-code": 2000000,
     "openrouter-auto-code": 2000000,
     "openrouter-muse-ember": 2000000,
-    "openrouter-deepseek-v4-flash": 2000000,
+    "openrouter-deepseek-flash-latest": 2000000,
     "free-cloud-auto": 131072,
 }
 DEFAULT_ROUTER_CONTEXT_LIMIT = 262144

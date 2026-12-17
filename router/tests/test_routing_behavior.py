@@ -299,7 +299,7 @@ async def test_classify_request_system_one_default():
         "openrouter-auto-code",
         "openrouter-auto",
         "openrouter-muse-ember",
-        "openrouter-deepseek-v4-flash",
+        "openrouter-deepseek-flash-latest",
     ],
 )
 def test_direct_routing_openrouter_code_variants(model_name):
