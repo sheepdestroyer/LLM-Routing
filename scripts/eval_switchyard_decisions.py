@@ -218,7 +218,7 @@ def _normalize_options(raw_options: Any) -> tuple[dict[str, str], ...]:
 def load_jsonl_dataset(path: Path, *, set_filter: str = "all") -> tuple[list[DecisionCase], int]:
     """Load non-confidential decision cases from a local JSONL benchmark file."""
     cases: list[DecisionCase] = []
-    filtered_confidential = 0
+    excluded_count = 0
     with open(path, encoding="utf-8") as handle:
         for idx, line in enumerate(handle, start=1):
             stripped = line.strip()
@@ -228,7 +228,7 @@ def load_jsonl_dataset(path: Path, *, set_filter: str = "all") -> tuple[list[Dec
             if not isinstance(record, Mapping):
                 continue
             if is_confidential_record(record):
-                filtered_confidential += 1
+                excluded_count += 1
                 continue
             messages = _extract_messages(record.get("messages") if "messages" in record else record.get("input"))
             expected = _normalize_expected(record.get("expected") if "expected" in record else record.get("label"))
@@ -251,7 +251,7 @@ def load_jsonl_dataset(path: Path, *, set_filter: str = "all") -> tuple[list[Dec
                     question_name=str(record.get("question_name") or "route"),
                 )
             )
-    return cases, filtered_confidential
+    return cases, excluded_count
 
 
 def fetch_langfuse_observations(
@@ -299,10 +299,10 @@ def cases_from_langfuse_observations(
 ) -> tuple[list[DecisionCase], int]:
     """Convert non-confidential Langfuse observations into Switchyard replay cases."""
     cases: list[DecisionCase] = []
-    filtered_confidential = 0
+    excluded_count = 0
     for idx, obs in enumerate(observations, start=1):
         if is_confidential_record(obs):
-            filtered_confidential += 1
+            excluded_count += 1
             continue
         messages = _extract_messages(obs.get("input"))
         if not messages:
@@ -325,7 +325,7 @@ def cases_from_langfuse_observations(
                 instructions=default_inst,
             )
         )
-    return cases, filtered_confidential
+    return cases, excluded_count
 
 
 def build_case_questions(case: DecisionCase) -> dict[str, Any]:
@@ -696,7 +696,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     env_path = resolve_env_path(args.env_file)
 
     if args.dataset is not None:
-        cases, filtered_confidential = load_jsonl_dataset(args.dataset, set_filter=args.dataset_set)
+        cases, excluded_count = load_jsonl_dataset(args.dataset, set_filter=args.dataset_set)
         source_desc = f"jsonl:{args.dataset.name}"
     else:
         auth_b64 = trace_reader_auth(env_path)
@@ -708,7 +708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             from_start_time=from_start_time,
             limit=args.limit,
         )
-        cases, filtered_confidential = cases_from_langfuse_observations(observations, set_filter=args.dataset_set)
+        cases, excluded_count = cases_from_langfuse_observations(observations, set_filter=args.dataset_set)
         parsed_netloc = urllib.parse.urlparse(base_url).netloc or "local"
         source_desc = f"langfuse:{parsed_netloc}"
 
@@ -725,7 +725,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "source": source_desc,
         "dataset_set": args.dataset_set,
         "cases_loaded": len(cases),
-        "filtered_confidential": filtered_confidential,
+        "excluded_count": excluded_count,
         "zdr": not args.no_zdr,
         "results": rows,
     }
