@@ -347,3 +347,204 @@ async def test_chat_completions_switchyard_route_and_lan_guard(monkeypatch):
     assert fake_obs.update.called
     update_meta = fake_obs.update.call_args.kwargs["metadata"]
     assert update_meta["switchyard_route"] == "route/plan-execute"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_decision_backend_fallback_lan_guard_and_shadow_compare(monkeypatch):
+    import asyncio
+
+    req_payload = {
+        "questions": {
+            "route": {
+                "instructions": "Choose tier",
+                "kind": {"type": "choice", "data": {"options": [{"id": "efficient"}, {"id": "capable"}]}},
+            }
+        },
+        "input": [{"role": "user", "content": "Refactor distributed cache"}],
+    }
+
+    # 1) _call_openrouter_decisions error paths (missing key, HTTP != 200, malformed JSON)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY"):
+        await main._call_openrouter_decisions({"state": "s", "questions": {}})
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-token")
+    monkeypatch.setenv("OPENROUTER_DECISION_MODEL", "google/gemini-decision-2")
+    monkeypatch.setenv("OPENROUTER_DECISION_ZDR", "true")
+    monkeypatch.setenv("OPENROUTER_DECISION_TIMEOUT_S", "1.5")
+
+    http_client = AsyncMock()
+    http_client.post.return_value = MagicMock(status_code=502)
+    with patch("router.main.get_http_client", return_value=http_client):
+        with pytest.raises(RuntimeError, match="HTTP 502"):
+            await main._call_openrouter_decisions({"state": "s", "questions": {}})
+
+    bad_json_resp = MagicMock(status_code=200)
+    bad_json_resp.json.return_value = {"answers": {}}
+    http_client.post.return_value = bad_json_resp
+    with patch("router.main.get_http_client", return_value=http_client):
+        with pytest.raises(ValueError, match="malformed"):
+            await main._call_openrouter_decisions({"state": "s", "questions": {}})
+
+    # 2) openrouter_decisions success path + ZDR provider flag
+    or_ok = MagicMock(status_code=200)
+    or_ok.json.return_value = {
+        "answers": {"route": {"choice": "capable", "probabilities": {"capable": 0.92, "efficient": 0.08}}}
+    }
+    http_client.post.return_value = or_ok
+    monkeypatch.delenv("CLASSIFIER_PROTOCOL", raising=False)
+    monkeypatch.setenv("DECISION_BACKEND", "openrouter_decisions")
+    with patch("router.main.get_http_client", return_value=http_client):
+        res = await main._evaluate_switchyard_decision(req_payload)
+        assert res["answers"]["route"]["value"]["data"]["selected"] == "capable"
+        sent_kwargs = http_client.post.call_args.kwargs
+        assert sent_kwargs["json"]["model"] == "google/gemini-decision-2"
+        assert sent_kwargs["json"]["provider"] == {"zdr": True}
+        assert sent_kwargs["timeout"] == 1.5
+
+    # 3) Graceful fallback to local :8086 on OpenRouter timeout/error
+    local_ok = MagicMock(status_code=200)
+    local_ok.json.return_value = {
+        "answers": {"route": {"choice": "efficient", "probabilities": {"efficient": 0.88, "capable": 0.12}}}
+    }
+    local_client = AsyncMock()
+    local_client.post.return_value = local_ok
+    http_client.post.side_effect = httpx.TimeoutException("timeout")
+    with (
+        patch("router.main.get_http_client", return_value=http_client),
+        patch("router.main.get_classifier_client", return_value=local_client),
+    ):
+        fb = await main._evaluate_switchyard_decision(req_payload)
+        assert fb["answers"]["route"]["value"]["data"]["selected"] == "efficient"
+        assert local_client.post.await_count == 1
+
+    # 4) Fail-closed LAN privacy on POST /v1/decisions (X-Lan-Only: true) AND metadata.lan_only
+    http_client.post.reset_mock(side_effect=True)
+    http_client.post.return_value = or_ok
+    local_client.post.reset_mock()
+    monkeypatch.setattr(main, "_authenticate_client_request", AsyncMock(return_value=None))
+    transport = httpx.ASGITransport(app=main.app)
+    with (
+        patch("router.main.get_http_client", return_value=http_client),
+        patch("router.main.get_classifier_client", return_value=local_client),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_lan = await client.post("/v1/decisions", headers={"X-Lan-Only": "true"}, json=req_payload)
+            assert r_lan.status_code == 200
+            assert r_lan.json()["answers"]["route"]["value"]["data"]["selected"] == "efficient"
+            assert http_client.post.await_count == 0
+            assert local_client.post.await_count == 1
+
+            # Non-dict body hits else branch in /v1/decisions model resolution and fails gracefully
+            r_list = await client.post("/v1/decisions", json=[])
+            assert r_list.status_code == 502
+
+        # metadata.lan_only inside payload also forces local
+        r_meta_lan = await main._evaluate_switchyard_decision({**req_payload, "metadata": {"lan_only": True}})
+        assert r_meta_lan["answers"]["route"]["value"]["data"]["selected"] == "efficient"
+        assert http_client.post.await_count == 0
+
+    # 5) shadow_compare mode: local is authoritative, background task logs shadow comparison to Langfuse
+    monkeypatch.setenv("DECISION_BACKEND", "shadow_compare")
+    mock_lf = MagicMock()
+    http_client.post.reset_mock()
+    http_client.post.return_value = or_ok
+    local_client.post.reset_mock()
+    with (
+        patch("router.main.get_http_client", return_value=http_client),
+        patch("router.main.get_classifier_client", return_value=local_client),
+        patch("router.main.get_langfuse", return_value=mock_lf),
+    ):
+        shadow_live = await main._evaluate_switchyard_decision(
+            req_payload, langfuse_trace_id="0123456789abcdef0123456789abcdef", session_id="sess-shadow"
+        )
+        assert shadow_live["answers"]["route"]["value"]["data"]["selected"] == "efficient"
+        if main._SHADOW_DECISION_TASKS:
+            await asyncio.gather(*list(main._SHADOW_DECISION_TASKS))
+        mock_lf.create_score.assert_called_once()
+        kw = mock_lf.create_score.call_args.kwargs
+        assert kw["name"] == "shadow_decider_agree"
+        assert kw["value"] == 0.0
+        assert kw["trace_id"] == "0123456789abcdef0123456789abcdef"
+        assert kw["metadata"]["shadow_decider_model"] == "google/gemini-decision-2"
+        assert kw["metadata"]["shadow_decider_selected"] == "capable"
+        assert kw["metadata"]["shadow_decider_prob"] == 0.92
+        assert kw["metadata"]["shadow_decider_agree"] is False
+        assert kw["metadata"]["shadow_decider_ms"] >= 0.0
+
+    # shadow_compare helper: agreement + session_id fallback + lf=None + non-fatal error
+    mock_lf.reset_mock()
+    agree_res = {"answers": {"route": {"value": {"type": "choice", "data": {"selected": "capable"}}}}}
+    with (
+        patch("router.main.get_http_client", return_value=http_client),
+        patch("router.main.get_langfuse", return_value=mock_lf),
+    ):
+        await main._run_shadow_decision_compare(req_payload, local_result=agree_res, session_id="sess-s2")
+        kw2 = mock_lf.create_score.call_args.kwargs
+        assert kw2["value"] == 1.0
+        assert kw2["session_id"] == "sess-s2"
+
+    with (
+        patch("router.main.get_http_client", return_value=http_client),
+        patch("router.main.get_langfuse", return_value=None),
+    ):
+        await main._run_shadow_decision_compare(req_payload, local_result=agree_res)
+
+    http_client.post.side_effect = RuntimeError("shadow boom")
+    with patch("router.main.get_http_client", return_value=http_client):
+        await main._run_shadow_decision_compare(req_payload, local_result=agree_res)
+
+
+def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
+    assert main._build_w3c_traceparent(None, "0123456789abcdef") is None
+    assert main._build_w3c_traceparent("trace-short", "obs-short") is None
+    assert main._build_w3c_traceparent("0" * 32, "0123456789abcdef") is None
+    assert main._build_w3c_traceparent("a" * 32, "0" * 16) is None
+    assert main._build_w3c_traceparent("A" * 32, "B" * 16) == f"00-{'a' * 32}-{'b' * 16}-01"
+
+    assert main._sanitize_openrouter_identifier(None) is None
+    assert main._sanitize_openrouter_identifier("   ") is None
+    assert main._sanitize_openrouter_identifier("a" * 129) is None
+    assert main._sanitize_openrouter_identifier("bad\nuser") is None
+    assert main._sanitize_openrouter_identifier("sk-or-v1-secret123") is None
+    assert main._sanitize_openrouter_identifier("Bearer tok123") is None
+    assert main._sanitize_openrouter_identifier("boy-hermes") == "boy-hermes"
+
+    # Applies user + session_id to all OpenRouter aliases, never forwards secrets
+    for alias in (
+        "openrouter-auto",
+        "openrouter-pareto-code",
+        "openrouter-auto-code",
+        "openrouter-muse-ember",
+        "openrouter-deepseek-v4-flash",
+    ):
+        body = {"model": alias}
+        main._apply_openrouter_extra_body(
+            body,
+            model_name=alias,
+            session_id="sess-or-1",
+            user_id="boy-hermes",
+        )
+        assert body["extra_body"] == {"session_id": "sess-or-1", "user": "boy-hermes"}
+
+    secret_body = {"model": "openrouter-auto"}
+    main._apply_openrouter_extra_body(
+        secret_body,
+        model_name="openrouter-auto",
+        session_id="pk-lf-secret",
+        user_id="sk-or-v1-secret",
+        pareto_min_coding_score=0.66,
+        proxy_headers=None,
+    )
+    assert "user" not in secret_body["extra_body"]
+    assert "session_id" not in secret_body["extra_body"]
+    assert secret_body["extra_body"]["plugins"] == [{"id": "pareto-router", "min_coding_score": 0.66}]
+
+    local_body = {"model": "local-llm"}
+    main._apply_openrouter_extra_body(
+        local_body,
+        model_name="local-llm",
+        session_id="sess-local",
+        user_id="boy-hermes",
+    )
+    assert "extra_body" not in local_body

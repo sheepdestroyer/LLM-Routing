@@ -307,6 +307,8 @@ def test_openrouter_registry_omits_derived_metadata_and_preserves_targets():
         "openrouter/openrouter/auto",
         "openrouter/openrouter/pareto-code",
         "openrouter/openrouter/auto-code",
+        "openrouter/meta/muse-ember-1.1",
+        "openrouter/deepseek/deepseek-v4-flash",
     ]
     assert all(m["model_info"] == {"is_public_model_group": True} for m in models)
 
@@ -394,13 +396,15 @@ async def test_fallback_registration_omits_derived_fields(monkeypatch):
     monkeypatch.setattr(rm, "get_http_client", lambda: client)
     with patch.object(rm.os.path, "exists", return_value=False):
         await rm._register_openrouter_models_in_db("test-master-key")
-    assert client.post.await_count == 3
+    assert client.post.await_count == 5
     payloads = [call.kwargs["json"] for call in client.post.await_args_list]
     assert all(payload["model_info"] == {"is_public_model_group": True} for payload in payloads)
     assert [p["model_name"] for p in payloads] == [
         "openrouter-auto",
         "openrouter-pareto-code",
         "openrouter-auto-code",
+        "openrouter-muse-ember",
+        "openrouter-deepseek-v4-flash",
     ]
 
 

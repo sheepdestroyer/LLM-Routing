@@ -23,12 +23,19 @@ SWITCHYARD_ROUTES: tuple[str, ...] = (
 )
 
 _TRUTHY_STRINGS = frozenset({"1", "true", "yes"})
+_FALSY_STRINGS = frozenset({"0", "false", "no", "off"})
 
 DEFAULT_LOCAL_LLM_CODING_SCORE = 0.271
 PARETO_HIGH_TIER_MIN = 0.66
 PARETO_MEDIUM_TIER_MIN = 0.40
 DEFAULT_SWITCHYARD_CAPABLE_TARGET = "openrouter-pareto-code"
 _PARETO_LOCAL_HEADROOM = 0.05
+
+DECISION_BACKENDS: frozenset[str] = frozenset({"local_system_one", "openrouter_decisions", "shadow_compare"})
+DEFAULT_DECISION_BACKEND = "local_system_one"
+DEFAULT_OPENROUTER_DECISION_MODEL = "google/gemini-decision-2"
+DEFAULT_OPENROUTER_DECISION_TIMEOUT_S = 1.5
+OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
 
 
 def _nfc_normalize(value: Any) -> Any:
@@ -90,6 +97,85 @@ def resolve_pareto_config_from_env() -> dict[str, float]:
         "local_coding_score": local_score,
         "min_coding_score": min_coding_score,
     }
+
+
+def get_decision_backend() -> str:
+    """Return active Switchyard decision backend ('local_system_one' | 'openrouter_decisions' | 'shadow_compare')."""
+    raw = (os.getenv("DECISION_BACKEND") or DEFAULT_DECISION_BACKEND).strip().lower()
+    if raw in DECISION_BACKENDS:
+        return raw
+    logger.warning("Unknown DECISION_BACKEND=%r; defaulting to %r", raw, DEFAULT_DECISION_BACKEND)
+    return DEFAULT_DECISION_BACKEND
+
+
+def get_openrouter_decision_config() -> dict[str, Any]:
+    """Read OpenRouter /api/v1/decisions backend settings from environment variables."""
+    model = (os.getenv("OPENROUTER_DECISION_MODEL") or DEFAULT_OPENROUTER_DECISION_MODEL).strip()
+    if not model:
+        model = DEFAULT_OPENROUTER_DECISION_MODEL
+    parsed_timeout = _parse_optional_float(os.getenv("OPENROUTER_DECISION_TIMEOUT_S"))
+    timeout_s = (
+        parsed_timeout if parsed_timeout is not None and parsed_timeout > 0.0 else DEFAULT_OPENROUTER_DECISION_TIMEOUT_S
+    )
+    raw_zdr = (os.getenv("OPENROUTER_DECISION_ZDR") or "true").strip().lower()
+    zdr = raw_zdr not in _FALSY_STRINGS
+    url = (os.getenv("OPENROUTER_DECISIONS_URL") or OPENROUTER_DECISIONS_URL).strip() or OPENROUTER_DECISIONS_URL
+    return {
+        "model": model,
+        "timeout_s": timeout_s,
+        "zdr": zdr,
+        "url": url,
+    }
+
+
+def attach_openrouter_decision_fields(
+    s1_payload: Mapping[str, Any],
+    *,
+    model: str = DEFAULT_OPENROUTER_DECISION_MODEL,
+    zdr: bool = True,
+) -> dict[str, Any]:
+    """Decorate a SystemOne request payload with OpenRouter /api/v1/decisions model and ZDR provider policy."""
+    payload = dict(s1_payload)
+    payload["model"] = model
+    if zdr:
+        payload["provider"] = {"zdr": True}
+    return payload
+
+
+def build_openrouter_decisions_request(
+    questions: Mapping[str, Any],
+    input_messages: Sequence[Any],
+    *,
+    model: str = DEFAULT_OPENROUTER_DECISION_MODEL,
+    zdr: bool = True,
+    max_chars: int = 2000,
+) -> dict[str, Any]:
+    """Build an OpenRouter /api/v1/decisions payload by extending build_system_one_request()."""
+    base_payload = build_system_one_request(questions, input_messages, max_chars=max_chars)
+    return attach_openrouter_decision_fields(base_payload, model=model, zdr=zdr)
+
+
+def extract_primary_choice(answers: Mapping[str, Any]) -> tuple[str | None, float | None]:
+    """Return (selected_id, selected_probability) for the first choice answer in Switchyard format."""
+    for ans in answers.values():
+        if not isinstance(ans, Mapping):
+            continue
+        val = ans.get("value")
+        if not isinstance(val, Mapping) or val.get("type") != "choice":
+            continue
+        data = val.get("data")
+        if not isinstance(data, Mapping):
+            continue
+        selected = data.get("selected")
+        if not selected:
+            continue
+        sel_str = str(selected)
+        probs = data.get("probabilities")
+        prob_val: float | None = None
+        if isinstance(probs, Mapping) and sel_str in probs:
+            prob_val = _parse_optional_float(str(probs[sel_str]))
+        return sel_str, prob_val
+    return None, None
 
 
 @dataclass(frozen=True)

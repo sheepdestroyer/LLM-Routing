@@ -49,8 +49,13 @@ try:
         SWITCHYARD_ROUTES,
         SwitchyardEngine,
         _nfc_normalize,
+        attach_openrouter_decision_fields,
         evaluate_decisions,
         evaluate_decisions_system_one,
+        extract_primary_choice,
+        get_decision_backend,
+        get_openrouter_decision_config,
+        is_lan_only_request,
         resolve_pareto_config_from_env,
     )
 except ImportError:  # pragma: no cover
@@ -68,8 +73,13 @@ except ImportError:  # pragma: no cover
         SWITCHYARD_ROUTES,
         SwitchyardEngine,
         _nfc_normalize,
+        attach_openrouter_decision_fields,
         evaluate_decisions,
         evaluate_decisions_system_one,
+        extract_primary_choice,
+        get_decision_backend,
+        get_openrouter_decision_config,
+        is_lan_only_request,
         resolve_pareto_config_from_env,
     )
 from typing import Any, Literal
@@ -265,11 +275,114 @@ async def _call_decision_classifier(messages: list[dict[str, str]]) -> dict[str,
     return data
 
 
-async def _evaluate_switchyard_decision(req_payload: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch Switchyard CallDecision evaluation to /v1/systemone or /chat/completions."""
-    if get_classifier_protocol() == "system_one":
-        return await evaluate_decisions_system_one(req_payload, call_system_one_fn=_call_system_one)
-    return await evaluate_decisions(req_payload, call_classifier_fn=_call_decision_classifier)
+_SHADOW_DECISION_TASKS: set[asyncio.Task[Any]] = set()
+
+
+async def _call_openrouter_decisions(payload: dict[str, Any]) -> dict[str, Any]:
+    """Query OpenRouter /api/v1/decisions using SystemOne payload format."""
+    api_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    if not api_key:
+        raise RuntimeError("OPENROUTER_API_KEY is not configured")
+    cfg = get_openrouter_decision_config()
+    or_payload = attach_openrouter_decision_fields(payload, model=cfg["model"], zdr=cfg["zdr"])
+    client = get_http_client()
+    resp = await client.post(
+        cfg["url"],
+        json=or_payload,
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=cfg["timeout_s"],
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"OpenRouter decisions returned HTTP {resp.status_code}")
+    data = resp.json()
+    if not isinstance(data, dict) or not isinstance(data.get("answers"), dict) or not data["answers"]:
+        raise ValueError("OpenRouter decisions returned malformed or empty answers")
+    return data
+
+
+async def _run_shadow_decision_compare(
+    req_payload: dict[str, Any],
+    *,
+    local_result: dict[str, Any],
+    langfuse_trace_id: str | None = None,
+    session_id: str | None = None,
+) -> None:
+    """Run OpenRouter decision backend asynchronously and record shadow comparison to Langfuse."""
+    cfg = get_openrouter_decision_config()
+    start = time.monotonic()
+    try:
+        shadow_result = await evaluate_decisions_system_one(req_payload, call_system_one_fn=_call_openrouter_decisions)
+        elapsed_ms = round((time.monotonic() - start) * 1000.0, 2)
+        local_selected, _ = extract_primary_choice(local_result.get("answers") or {})
+        shadow_selected, shadow_prob = extract_primary_choice(shadow_result.get("answers") or {})
+        agree = bool(local_selected and shadow_selected and local_selected == shadow_selected)
+        shadow_meta = {
+            "shadow_decider_model": cfg["model"],
+            "shadow_decider_selected": shadow_selected,
+            "shadow_decider_prob": shadow_prob,
+            "shadow_decider_ms": elapsed_ms,
+            "shadow_decider_agree": agree,
+            "local_decider_selected": local_selected,
+        }
+        logger.info(
+            "Switchyard shadow compare: model=%s local=%s shadow=%s prob=%s agree=%s ms=%.2f",
+            cfg["model"],
+            local_selected,
+            shadow_selected,
+            shadow_prob,
+            agree,
+            elapsed_ms,
+        )
+        lf = get_langfuse()
+        if lf:
+            score_kwargs: dict[str, Any] = {
+                "name": "shadow_decider_agree",
+                "value": 1.0 if agree else 0.0,
+                "data_type": "BOOLEAN",
+                "metadata": shadow_meta,
+            }
+            if langfuse_trace_id:
+                score_kwargs["trace_id"] = langfuse_trace_id
+            else:
+                score_kwargs["session_id"] = session_id or "switchyard-shadow-compare"
+            lf.create_score(**score_kwargs)
+    except Exception as exc:
+        logger.warning("Switchyard shadow compare failed (non-fatal): %s", exc)
+
+
+async def _evaluate_switchyard_decision(
+    req_payload: dict[str, Any],
+    *,
+    lan_only: bool = False,
+    langfuse_trace_id: str | None = None,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Dispatch Switchyard CallDecision evaluation with fail-closed LAN privacy and OpenRouter/shadow support."""
+    effective_lan_only = bool(lan_only) or (isinstance(req_payload, dict) and is_lan_only_request(None, req_payload))
+    if get_classifier_protocol() != "system_one":
+        return await evaluate_decisions(req_payload, call_classifier_fn=_call_decision_classifier)
+
+    backend = "local_system_one" if effective_lan_only else get_decision_backend()
+    if backend == "openrouter_decisions":
+        try:
+            return await evaluate_decisions_system_one(req_payload, call_system_one_fn=_call_openrouter_decisions)
+        except Exception as exc:
+            logger.warning("OpenRouter decision backend failed (%s); falling back to local system_one", exc)
+            return await evaluate_decisions_system_one(req_payload, call_system_one_fn=_call_system_one)
+
+    local_result = await evaluate_decisions_system_one(req_payload, call_system_one_fn=_call_system_one)
+    if backend == "shadow_compare":
+        task = asyncio.create_task(
+            _run_shadow_decision_compare(
+                req_payload,
+                local_result=local_result,
+                langfuse_trace_id=langfuse_trace_id,
+                session_id=session_id,
+            )
+        )
+        _SHADOW_DECISION_TASKS.add(task)
+        task.add_done_callback(_SHADOW_DECISION_TASKS.discard)
+    return local_result
 
 
 _llama_client: httpx.AsyncClient | None = None
@@ -551,6 +664,13 @@ logger.info(f"Log level set to {_log_level_str} (from LOG_LEVEL env var)")
 _langfuse_client = None
 
 
+def _resolve_langfuse_environment() -> str:
+    """Resolve Langfuse tracing environment from LANGFUSE_TRACING_ENVIRONMENT or ENVIRONMENT."""
+    return (
+        os.getenv("LANGFUSE_TRACING_ENVIRONMENT") or os.getenv("ENVIRONMENT") or "production"
+    ).strip() or "production"
+
+
 def get_langfuse():
     """Return the Langfuse client singleton, lazily initialized.
     Returns None if Langfuse is unreachable (non-fatal)."""
@@ -563,6 +683,7 @@ def get_langfuse():
                 public_key=os.getenv("LANGFUSE_PUBLIC_KEY", ""),
                 secret_key=os.getenv("LANGFUSE_SECRET_KEY", ""),
                 host=LANGFUSE_HOST,
+                environment=_resolve_langfuse_environment(),
                 release="llm-triage-router-v1",
             )
             logger.info("Langfuse client initialized")
@@ -643,7 +764,7 @@ def _make_prop_ctx(session_id, user_id):
     return propagate_attributes(
         session_id=session_id or None,
         user_id=user_id or None,
-        tags=[os.getenv("ENVIRONMENT", "production"), "llm-routing"],
+        tags=[_resolve_langfuse_environment(), "llm-routing"],
     )
 
 
@@ -679,7 +800,7 @@ def _start_request_trace(
             prop_ctx.__enter__()
         metadata: dict[str, Any] = {
             "client_model": client_model,
-            "environment": os.getenv("ENVIRONMENT", "production"),
+            "environment": _resolve_langfuse_environment(),
         }
         if session_id:
             metadata["session_id"] = session_id
@@ -703,6 +824,83 @@ def _start_request_trace(
     return langfuse_trace_id, parent_obs, prop_ctx
 
 
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+OPENROUTER_EXTRA_BODY_MODELS: frozenset[str] = frozenset(
+    {
+        "openrouter-auto",
+        "openrouter-pareto-code",
+        "openrouter-auto-code",
+        "openrouter-muse-ember",
+        "openrouter-deepseek-v4-flash",
+    }
+)
+_SECRET_IDENTIFIER_RE = re.compile(
+    r"(?i)(^|[\s:=])(sk-|pk-|bearer\s|ghp_|gho_|glpat-|xox[baprs]-|aik-|eyJ[A-Za-z0-9_-]{10,})"
+)
+
+
+def _build_w3c_traceparent(trace_id: str | None, span_id: str | None) -> str | None:
+    """Build a W3C traceparent header (`00-<trace_id>-<span_id>-01`) when IDs are valid non-zero OTel hex."""
+    if not trace_id or not span_id:
+        return None
+    tid = str(trace_id).strip().lower()
+    sid = str(span_id).strip().lower()
+    if not _HEX32_RE.match(tid) or not _HEX16_RE.match(sid):
+        return None
+    if tid == "0" * 32 or sid == "0" * 16:
+        return None
+    return f"00-{tid}-{sid}-01"
+
+
+def _sanitize_openrouter_identifier(value: Any) -> str | None:
+    """Return a clean non-secret user/session identifier safe to forward to OpenRouter, else None."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 128:
+        return None
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        return None
+    if _SECRET_IDENTIFIER_RE.search(cleaned):
+        return None
+    return cleaned
+
+
+def _apply_openrouter_extra_body(
+    body_to_send: dict[str, Any],
+    *,
+    model_name: str,
+    session_id: str | None,
+    user_id: str | None,
+    pareto_min_coding_score: float | None = None,
+    proxy_headers: dict[str, str] | None = None,
+) -> None:
+    """Forward secret-safe session_id/user (and Pareto plugin when applicable) via extra_body for OpenRouter models."""
+    if model_name not in OPENROUTER_EXTRA_BODY_MODELS:
+        return
+    extra_body_raw = body_to_send.get("extra_body")
+    extra_body = dict(extra_body_raw) if isinstance(extra_body_raw, dict) else {}
+    safe_session = _sanitize_openrouter_identifier(session_id)
+    if safe_session:
+        extra_body.setdefault("session_id", safe_session)
+    safe_user = _sanitize_openrouter_identifier(user_id)
+    if safe_user:
+        extra_body.setdefault("user", safe_user)
+    if pareto_min_coding_score is not None:
+        existing_plugins = extra_body.get("plugins")
+        plugins = (
+            [dict(p) for p in existing_plugins if isinstance(p, dict) and p.get("id") != "pareto-router"]
+            if isinstance(existing_plugins, list)
+            else []
+        )
+        plugins.append({"id": "pareto-router", "min_coding_score": pareto_min_coding_score})
+        extra_body["plugins"] = plugins
+        if proxy_headers is not None:
+            proxy_headers["X-Pareto-Min-Coding-Score"] = str(pareto_min_coding_score)
+    body_to_send["extra_body"] = extra_body
+
+
 def _inject_langfuse_forward(
     headers: dict[str, str],
     body_to_send: dict[str, Any],
@@ -712,20 +910,25 @@ def _inject_langfuse_forward(
     langfuse_trace_id: str | None,
     litellm_span_obj: Any,
 ) -> None:
-    """Attach trace/session propagation headers and metadata for LiteLLM."""
+    """Attach trace/session propagation headers (including W3C traceparent) and metadata for LiteLLM."""
+    span_id = str(litellm_span_obj.id) if litellm_span_obj and getattr(litellm_span_obj, "id", None) else None
     if trace_session_id:
         headers["x-session-id"] = trace_session_id
     if langfuse_trace_id:
         headers["X-Langfuse-Trace-Id"] = langfuse_trace_id
         headers["langfuse_existing_trace_id"] = langfuse_trace_id
-        if litellm_span_obj and hasattr(litellm_span_obj, "id") and litellm_span_obj.id:
-            headers["langfuse_parent_observation_id"] = str(litellm_span_obj.id)
+        if span_id:
+            headers["langfuse_parent_observation_id"] = span_id
+            traceparent = _build_w3c_traceparent(langfuse_trace_id, span_id)
+            if traceparent:
+                headers["traceparent"] = traceparent
 
     if "metadata" not in body_to_send or not isinstance(body_to_send["metadata"], dict):
         body_to_send["metadata"] = {}
     else:
         body_to_send["metadata"] = dict(body_to_send["metadata"])
     body_to_send["metadata"]["trace_name"] = "agent-completion"
+    body_to_send["metadata"]["environment"] = _resolve_langfuse_environment()
     if trace_session_id:
         body_to_send["metadata"]["session_id"] = trace_session_id
     if trace_user_id:
@@ -733,8 +936,8 @@ def _inject_langfuse_forward(
     if langfuse_trace_id:
         body_to_send["metadata"]["existing_trace_id"] = langfuse_trace_id
         body_to_send["metadata"]["trace_id"] = langfuse_trace_id
-        if litellm_span_obj and hasattr(litellm_span_obj, "id") and litellm_span_obj.id:
-            body_to_send["metadata"]["parent_observation_id"] = str(litellm_span_obj.id)
+        if span_id:
+            body_to_send["metadata"]["parent_observation_id"] = span_id
 
 
 async def _execute_with_sticky_qfn(
@@ -932,19 +1135,15 @@ async def push_aggregate_scores():
                     "value": stats["routing_paths"]["google_oauth_direct"] / total * 100,
                 },
             ]
-            trace_id = lf.create_trace_id(seed=f"aggregate_scores_{int(time.time())}")
-            obs = lf.start_observation(
-                trace_context={"trace_id": trace_id},
-                name="push-aggregate-scores",
-                level="DEFAULT",
-            )
-            try:
-                for s in scores:
-                    lf.create_score(name=s["name"], value=s["value"], trace_id=trace_id)
-            finally:
-                obs.end()
+            for s in scores:
+                lf.create_score(
+                    name=s["name"],
+                    value=s["value"],
+                    session_id="router-aggregate-kpis",
+                    data_type="NUMERIC",
+                )
             lf.flush()
-            logger.info(f"Pushed {len(scores)} aggregate scores to Langfuse (trace_id={trace_id})")
+            logger.info(f"Pushed {len(scores)} aggregate scores to Langfuse (session_id=router-aggregate-kpis)")
         except Exception as e:
             logger.warning(f"Langfuse score push failed (non-fatal): {e}")
 
@@ -1482,6 +1681,26 @@ async def _register_openrouter_models_in_db(master_key: str):
                 },
                 "model_info": {"is_public_model_group": True},
             },
+            {
+                "model_name": "openrouter-muse-ember",
+                "litellm_params": {
+                    "model": "openrouter/meta/muse-ember-1.1",
+                    "api_key": "os.environ/OPENROUTER_API_KEY",
+                    "drop_params": True,
+                    "request_timeout": 120,
+                },
+                "model_info": {"is_public_model_group": True},
+            },
+            {
+                "model_name": "openrouter-deepseek-v4-flash",
+                "litellm_params": {
+                    "model": "openrouter/deepseek/deepseek-v4-flash",
+                    "api_key": "os.environ/OPENROUTER_API_KEY",
+                    "drop_params": True,
+                    "request_timeout": 120,
+                },
+                "model_info": {"is_public_model_group": True},
+            },
         ]
 
     client = get_http_client()
@@ -1571,6 +1790,24 @@ LANGFUSE_MANAGED_MODELS = [
         "openrouter-auto-code-def",
         "openrouter-auto-code",
         "(?i)^(openrouter/)?(openrouter/auto-code|openrouter-auto-code)$",
+        "TOKENS",
+        0.0,
+        0.0,
+        0.0,
+    ),
+    (
+        "openrouter-muse-ember-def",
+        "openrouter-muse-ember",
+        "(?i)^(openrouter/)?(meta/muse-ember-1\\.1|openrouter-muse-ember)$",
+        "TOKENS",
+        0.0,
+        0.0,
+        0.0,
+    ),
+    (
+        "openrouter-deepseek-v4-flash-def",
+        "openrouter-deepseek-v4-flash",
+        "(?i)^(openrouter/)?(deepseek/deepseek-v4-flash|openrouter-deepseek-v4-flash)$",
         "TOKENS",
         0.0,
         0.0,
@@ -2898,6 +3135,8 @@ ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "openrouter-auto": 2000000,
     "openrouter-pareto-code": 2000000,
     "openrouter-auto-code": 2000000,
+    "openrouter-muse-ember": 2000000,
+    "openrouter-deepseek-v4-flash": 2000000,
     "free-cloud-auto": 131072,
 }
 DEFAULT_ROUTER_CONTEXT_LIMIT = 262144
@@ -3036,8 +3275,9 @@ async def switchyard_decisions(request: Request):
         decision_model = "local-classifier"
     _enforce_key_model_access(request, decision_model)
 
+    lan_only = is_lan_only_request(dict(request.headers), body if isinstance(body, dict) else None)
     try:
-        result = await _evaluate_switchyard_decision(body)
+        result = await _evaluate_switchyard_decision(body, lan_only=lan_only)
         return JSONResponse(content=result, status_code=200)
     except Exception as exc:
         logger.warning(f"/v1/decisions evaluation failed: {exc}")
@@ -3388,6 +3628,12 @@ async def responses_api(request: Request):
                     langfuse_trace_id=langfuse_trace_id,
                     litellm_span_obj=litellm_span_obj,
                 )
+                _apply_openrouter_extra_body(
+                    body_to_send,
+                    model_name=model_name,
+                    session_id=_trace_session_id,
+                    user_id=_trace_user_id,
+                )
                 proxy_start = time.time()
                 logger.info(f"Proxying Responses API request for model={model_name} to {url}")
 
@@ -3710,12 +3956,19 @@ async def chat_completions(request: Request):
             logger.info(f"Triage decision (auto/gated): Routing to -> '{target_model}'")
         elif client_model in SWITCHYARD_ROUTES:
             sw_start = time.monotonic()
+            sw_headers_dict = dict(request.headers)
+            sw_lan_only = is_lan_only_request(sw_headers_dict, body)
             sw_decision = await get_switchyard_engine().decide(
                 client_model,
                 body,
-                headers=dict(request.headers),
+                headers=sw_headers_dict,
                 session_id=_trace_session_id,
-                decision_fn=_evaluate_switchyard_decision,
+                decision_fn=partial(
+                    _evaluate_switchyard_decision,
+                    lan_only=sw_lan_only,
+                    langfuse_trace_id=langfuse_trace_id,
+                    session_id=_trace_session_id,
+                ),
             )
             target_model = sw_decision.selected_model
             triage_latency = (time.monotonic() - sw_start) * 1000.0
@@ -3886,26 +4139,14 @@ async def chat_completions(request: Request):
                 proxy_headers: dict[str, str] = {}
                 if extra_response_headers:
                     proxy_headers.update(extra_response_headers)
-                if model_name in ("openrouter-pareto-code", "openrouter-auto-code"):
-                    extra_body_raw = body_to_send.get("extra_body")
-                    extra_body = dict(extra_body_raw) if isinstance(extra_body_raw, dict) else {}
-                    if _trace_session_id:
-                        extra_body.setdefault("session_id", _trace_session_id)
-                    if pareto_min_coding_score is not None:
-                        existing_plugins = extra_body.get("plugins")
-                        plugins = (
-                            [
-                                dict(p)
-                                for p in existing_plugins
-                                if isinstance(p, dict) and p.get("id") != "pareto-router"
-                            ]
-                            if isinstance(existing_plugins, list)
-                            else []
-                        )
-                        plugins.append({"id": "pareto-router", "min_coding_score": pareto_min_coding_score})
-                        extra_body["plugins"] = plugins
-                        proxy_headers["X-Pareto-Min-Coding-Score"] = str(pareto_min_coding_score)
-                    body_to_send["extra_body"] = extra_body
+                _apply_openrouter_extra_body(
+                    body_to_send,
+                    model_name=model_name,
+                    session_id=_trace_session_id,
+                    user_id=_trace_user_id,
+                    pareto_min_coding_score=pareto_min_coding_score,
+                    proxy_headers=proxy_headers,
+                )
 
                 if body.get("stream", False):
                     logger.info(f"Proxying streaming to LiteLLM as model={model_name}")

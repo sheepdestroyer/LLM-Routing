@@ -13,7 +13,7 @@ spec:
     - 'VALKEY_CACHE_PORT_PLACEHOLDER'
     - --loglevel
     - warning
-    image: valkey/valkey:9.2.1
+    image: valkey/valkey:9.2.2
     livenessProbe:
       exec:
         command:
@@ -53,6 +53,10 @@ spec:
       value: http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER
     - name: LANGFUSE_OTEL_HOST
       value: http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER
+    - name: LITELLM_OTEL_LANGFUSE_SPAN_SCOPE
+      value: llm_only
+    - name: LANGFUSE_TRACING_ENVIRONMENT
+      value: LANGFUSE_TRACING_ENVIRONMENT_PLACEHOLDER
     - name: LANGFUSE_MEDIA_UPLOAD_ENABLED
       value: 'false'
     - name: LITELLM_MASTER_KEY
@@ -75,7 +79,7 @@ spec:
       value: 'LITELLM_PORT_PLACEHOLDER'
     - name: POSTGRES_PORT
       value: 'POSTGRES_PORT_PLACEHOLDER'
-    image: ghcr.io/berriai/litellm:1.112.0
+    image: ghcr.io/berriai/litellm:1.114.0
     livenessProbe:
       exec:
         command:
@@ -126,6 +130,8 @@ spec:
       value: LANGFUSE_SECRET_KEY_PLACEHOLDER
     - name: LANGFUSE_HOST
       value: http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER
+    - name: LANGFUSE_TRACING_ENVIRONMENT
+      value: LANGFUSE_TRACING_ENVIRONMENT_PLACEHOLDER
     - name: OLLAMA_API_KEY
       value: OLLAMA_API_KEY_PLACEHOLDER
     - name: PUBLIC_BASE_URL
@@ -196,7 +202,7 @@ spec:
       value: /var/lib/postgresql/data/pg18
     - name: PGPORT
       value: 'POSTGRES_PORT_PLACEHOLDER'
-    image: pgvector/pgvector:0.8.7-pg18
+    image: pgvector/pgvector:1.0.0-pg18
     livenessProbe:
       exec:
         command:
@@ -242,7 +248,7 @@ spec:
       value: clickhouse
     - name: CLICKHOUSE_PASSWORD
       value: CLICKHOUSE_PASSWORD_PLACEHOLDER
-    image: clickhouse/clickhouse-server:26.11.6.4-distroless
+    image: clickhouse/clickhouse-server:26.11.9.22-distroless
     livenessProbe:
       exec:
         command:
@@ -301,7 +307,7 @@ spec:
     - noeviction
     - --loglevel
     - warning
-    image: valkey/valkey:9.2.1
+    image: valkey/valkey:9.2.2
     livenessProbe:
       exec:
         command:
@@ -392,7 +398,7 @@ spec:
       value: warn
     - name: LANGFUSE_MIGRATION_V4_WRITE_MODE
       value: dual
-    image: langfuse/langfuse:4.90.0
+    image: langfuse/langfuse:4.100.0
     livenessProbe:
       exec:
         command:
@@ -456,7 +462,7 @@ spec:
       value: warn
     - name: LANGFUSE_MIGRATION_V4_WRITE_MODE
       value: dual
-    image: langfuse/langfuse-worker:4.90.0
+    image: langfuse/langfuse-worker:4.100.0
     livenessProbe:
       exec:
         command:
@@ -480,6 +486,8 @@ spec:
       value: MINIO_USER_PLACEHOLDER
     - name: MINIO_ROOT_PASSWORD
       value: MINIO_PASSWORD_PLACEHOLDER
+    # Kept on pinned upstream MinIO release: cgr.dev/chainguard/minio:latest lacks
+    # curl/wget for Quadlet HealthCmd, runs as nonroot UID 65532, and has no pinned tags.
     image: minio/minio:RELEASE.2025-09-07T16-13-09Z
     livenessProbe:
       httpGet:

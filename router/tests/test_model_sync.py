@@ -238,7 +238,13 @@ def test_build_model_suites(sync_engine):
 
     openrouter = sync_engine.build_openrouter_models()
     openrouter_names = {m["model_name"] for m in openrouter}
-    assert {"openrouter-auto", "openrouter-pareto-code", "openrouter-auto-code"} <= openrouter_names
+    assert {
+        "openrouter-auto",
+        "openrouter-pareto-code",
+        "openrouter-auto-code",
+        "openrouter-muse-ember",
+        "openrouter-deepseek-v4-flash",
+    } <= openrouter_names
 
     aliases = sync_engine.build_legacy_aliases()
     assert aliases == []

@@ -17,11 +17,16 @@ from router.switchyard_engine import (
     SwitchyardDecision,
     SwitchyardEngine,
     _nfc_normalize,
+    attach_openrouter_decision_fields,
     build_decision_prompt,
+    build_openrouter_decisions_request,
     build_switchyard_toml,
     build_system_one_request,
     evaluate_decisions,
     evaluate_decisions_system_one,
+    extract_primary_choice,
+    get_decision_backend,
+    get_openrouter_decision_config,
     is_lan_only_request,
     normalize_openai_messages,
     parse_decision_logprobs,
@@ -510,3 +515,81 @@ async def test_evaluate_decisions_system_one():
 
     empty = await evaluate_decisions_system_one({"questions": "bad", "input": "bad"}, call_system_one_fn=fake_s1)
     assert empty == {"answers": {}}
+
+
+def test_decision_backend_config_and_openrouter_helpers(monkeypatch):
+    monkeypatch.delenv("DECISION_BACKEND", raising=False)
+    assert get_decision_backend() == "local_system_one"
+    monkeypatch.setenv("DECISION_BACKEND", "openrouter_decisions")
+    assert get_decision_backend() == "openrouter_decisions"
+    monkeypatch.setenv("DECISION_BACKEND", "shadow_compare")
+    assert get_decision_backend() == "shadow_compare"
+    monkeypatch.setenv("DECISION_BACKEND", "unknown-backend")
+    assert get_decision_backend() == "local_system_one"
+
+    monkeypatch.delenv("OPENROUTER_DECISION_MODEL", raising=False)
+    monkeypatch.delenv("OPENROUTER_DECISION_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("OPENROUTER_DECISION_ZDR", raising=False)
+    monkeypatch.delenv("OPENROUTER_DECISIONS_URL", raising=False)
+    cfg = get_openrouter_decision_config()
+    assert cfg == {
+        "model": "google/gemini-decision-2",
+        "timeout_s": 1.5,
+        "zdr": True,
+        "url": "https://openrouter.ai/api/v1/decisions",
+    }
+
+    monkeypatch.setenv("OPENROUTER_DECISION_MODEL", "   ")
+    monkeypatch.setenv("OPENROUTER_DECISION_TIMEOUT_S", "-2.0")
+    monkeypatch.setenv("OPENROUTER_DECISION_ZDR", "false")
+    monkeypatch.setenv("OPENROUTER_DECISIONS_URL", "https://custom.or/api/v1/decisions")
+    cfg2 = get_openrouter_decision_config()
+    assert cfg2 == {
+        "model": "google/gemini-decision-2",
+        "timeout_s": 1.5,
+        "zdr": False,
+        "url": "https://custom.or/api/v1/decisions",
+    }
+
+    monkeypatch.setenv("OPENROUTER_DECISION_MODEL", "perplexity/pplx-decider-v1.3:free")
+    monkeypatch.setenv("OPENROUTER_DECISION_TIMEOUT_S", "2.5")
+    monkeypatch.setenv("OPENROUTER_DECISION_ZDR", "true")
+    cfg3 = get_openrouter_decision_config()
+    assert cfg3["model"] == "perplexity/pplx-decider-v1.3:free"
+    assert cfg3["timeout_s"] == 2.5
+    assert cfg3["zdr"] is True
+
+    questions = {
+        "route": {
+            "instructions": "Choose tier",
+            "kind": {"type": "choice", "data": {"options": [{"id": "efficient"}, {"id": "capable"}]}},
+        }
+    }
+    req_zdr = build_openrouter_decisions_request(
+        questions, [{"role": "user", "content": "hi"}], model="google/gemini-decision-2", zdr=True
+    )
+    assert req_zdr["model"] == "google/gemini-decision-2"
+    assert req_zdr["provider"] == {"zdr": True}
+    assert "state" in req_zdr and "questions" in req_zdr
+
+    req_nozdr = attach_openrouter_decision_fields({"state": "s", "questions": {}}, model="m", zdr=False)
+    assert req_nozdr == {"state": "s", "questions": {}, "model": "m"}
+
+    assert extract_primary_choice({}) == (None, None)
+    assert extract_primary_choice(
+        {
+            "bad": "skip",
+            "score": {"value": {"type": "score", "data": 0.5}},
+            "nodata": {"value": {"type": "choice", "data": "bad"}},
+            "empty_sel": {"value": {"type": "choice", "data": {"selected": ""}}},
+            "route": {
+                "value": {
+                    "type": "choice",
+                    "data": {"selected": "capable", "probabilities": {"capable": 0.87, "efficient": 0.13}},
+                }
+            },
+        }
+    ) == ("capable", 0.87)
+    assert extract_primary_choice(
+        {"route": {"value": {"type": "choice", "data": {"selected": "efficient", "probabilities": {}}}}}
+    ) == ("efficient", None)
