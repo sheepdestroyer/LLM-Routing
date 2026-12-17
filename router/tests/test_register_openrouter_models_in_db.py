@@ -41,7 +41,7 @@ async def test_register_openrouter_models_static_fallback(mock_open, mock_get_cl
         "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-v4-flash",
+        "openrouter-deepseek-flash-latest",
     }
     assert mock_client.post.call_count == len(expected_models)
     posted_models = {

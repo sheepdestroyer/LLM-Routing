@@ -516,7 +516,7 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
         "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-v4-flash",
+        "openrouter-deepseek-flash-latest",
     ):
         body = {"model": alias}
         main._apply_openrouter_extra_body(
