@@ -35,11 +35,13 @@ async def test_register_openrouter_models_static_fallback(mock_open, mock_get_cl
 
     await _register_openrouter_models_in_db("test_master_key")
 
-    # Should post for openrouter-auto, openrouter-pareto-code, and openrouter-auto-code static fallback
+    # Should post for all static OpenRouter aliases
     expected_models = {
         "openrouter-auto",
         "openrouter-pareto-code",
         "openrouter-auto-code",
+        "openrouter-muse-ember",
+        "openrouter-deepseek-v4-flash",
     }
     assert mock_client.post.call_count == len(expected_models)
     posted_models = {

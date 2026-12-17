@@ -40,6 +40,8 @@ litellm_settings:
     - openrouter-auto
     - openrouter-pareto-code
     - openrouter-auto-code
+    - openrouter-muse-ember
+    - openrouter-deepseek-v4-flash
     - free-cloud-auto
     - agent-advanced-core
     - agent-reasoning-core

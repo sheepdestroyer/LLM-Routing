@@ -43,12 +43,15 @@ async def test_push_aggregate_scores_success():
             pass
 
         assert mock_sleep.call_count == 2
-        mock_lf.create_trace_id.assert_called_once()
-        mock_lf.start_observation.assert_called_once()
-        mock_lf.start_observation.return_value.end.assert_called_once()
+        mock_lf.create_trace_id.assert_not_called()
+        mock_lf.start_observation.assert_not_called()
 
-        # Dynamically verify pushed score names and values derived from mock_stats
+        # Dynamically verify pushed score names, values, and session scoping (no empty noise traces)
         pushed_scores = {kwargs["name"]: kwargs["value"] for _, kwargs in mock_lf.create_score.call_args_list}
+        assert all(
+            kwargs["session_id"] == "router-aggregate-kpis" and kwargs["data_type"] == "NUMERIC"
+            for _, kwargs in mock_lf.create_score.call_args_list
+        )
         expected_scores = {
             "simple_ratio_pct": 20.0,
             "medium_ratio_pct": 30.0,
@@ -111,7 +114,7 @@ async def test_push_aggregate_scores_zero_requests():
 @pytest.mark.asyncio
 async def test_push_aggregate_scores_exception_handling():
     mock_lf = MagicMock()
-    mock_lf.create_trace_id.side_effect = Exception("Langfuse error")
+    mock_lf.create_score.side_effect = Exception("Langfuse error")
 
     mock_router = MagicMock()
 

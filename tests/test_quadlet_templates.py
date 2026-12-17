@@ -574,7 +574,16 @@ def test_langfuse_otel_and_retired_agy_mounts():
     pod_yaml = (ROOT / "pod.yaml").read_text()
 
     assert "Environment=LANGFUSE_OTEL_HOST=http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER" in litellm
+    assert "Environment=LITELLM_OTEL_LANGFUSE_SPAN_SCOPE=llm_only" in litellm
+    assert "Environment=LANGFUSE_TRACING_ENVIRONMENT=LANGFUSE_TRACING_ENVIRONMENT_PLACEHOLDER" in litellm
+    assert "Environment=LANGFUSE_TRACING_ENVIRONMENT=LANGFUSE_TRACING_ENVIRONMENT_PLACEHOLDER" in router
+    assert "LANGFUSE_TRACING_ENVIRONMENT=LANGFUSE_TRACING_ENVIRONMENT_PLACEHOLDER" in router.split("exec uvicorn")[0]
     assert "name: LANGFUSE_OTEL_HOST\n      value: http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER" in pod_yaml
+    assert "name: LITELLM_OTEL_LANGFUSE_SPAN_SCOPE\n      value: llm_only" in pod_yaml
+    assert (
+        pod_yaml.count("name: LANGFUSE_TRACING_ENVIRONMENT\n      value: LANGFUSE_TRACING_ENVIRONMENT_PLACEHOLDER") == 2
+    )
+    assert 'LANGFUSE_TRACING_ENVIRONMENT="development"' in (ROOT / ".env.dev").read_text()
 
     for forbidden in (".gemini", "/usr/local/bin/agy", "DBUS_SESSION_BUS_ADDRESS", "keyrings"):
         assert forbidden not in litellm, forbidden

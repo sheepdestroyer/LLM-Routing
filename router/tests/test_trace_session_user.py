@@ -195,11 +195,15 @@ async def test_responses_trace_carries_session_and_user(langfuse_spans, stream):
         assert attrs.get(SESSION_ATTR) == SESSION_ID, name
         assert attrs.get(USER_ATTR) == KEY_USER, name
 
-    # Verify forwarded trace/session headers and metadata to LiteLLM
+    # Verify forwarded trace/session headers (including W3C traceparent) and metadata to LiteLLM
     call_kwargs = http.build_request.call_args.kwargs if stream else http.post.call_args.kwargs
     assert call_kwargs["headers"]["x-session-id"] == SESSION_ID
     assert call_kwargs["headers"]["X-Langfuse-Trace-Id"]
     assert call_kwargs["headers"]["langfuse_existing_trace_id"] == call_kwargs["headers"]["X-Langfuse-Trace-Id"]
+    assert call_kwargs["headers"]["traceparent"] == (
+        f"00-{call_kwargs['headers']['X-Langfuse-Trace-Id']}-{call_kwargs['headers']['langfuse_parent_observation_id']}-01"
+    )
     assert call_kwargs["json"]["metadata"]["trace_name"] == "agent-completion"
+    assert call_kwargs["json"]["metadata"]["environment"]
     assert call_kwargs["json"]["metadata"]["session_id"] == SESSION_ID
     assert call_kwargs["json"]["metadata"]["trace_user_id"] == KEY_USER

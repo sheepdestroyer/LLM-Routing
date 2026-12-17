@@ -635,6 +635,26 @@ class ModelRegistrySync:
                 },
                 "model_info": {"is_public_model_group": True},
             },
+            {
+                "model_name": "openrouter-muse-ember",
+                "litellm_params": {
+                    "model": "openrouter/meta/muse-ember-1.1",
+                    "api_key": "os.environ/OPENROUTER_API_KEY",
+                    "drop_params": True,
+                    "request_timeout": 120,
+                },
+                "model_info": {"is_public_model_group": True},
+            },
+            {
+                "model_name": "openrouter-deepseek-v4-flash",
+                "litellm_params": {
+                    "model": "openrouter/deepseek/deepseek-v4-flash",
+                    "api_key": "os.environ/OPENROUTER_API_KEY",
+                    "drop_params": True,
+                    "request_timeout": 120,
+                },
+                "model_info": {"is_public_model_group": True},
+            },
         ]
 
     def build_legacy_aliases(self) -> list[dict[str, Any]]:

@@ -27,6 +27,9 @@ except ImportError:  # pragma: no cover - invoked as `python -m scripts.efficien
     from scripts.langfuse_read_auth import load_env_file, trace_reader_auth
 
 LOCAL_MODEL_PREFIXES = ("local-", "x570-", "gx10-")
+GATEWAY_OBSERVATION_NAMES = frozenset({"litellm_request", "litellm-acompletion"})
+LITELLM_INTERNAL_OBSERVATION_NAMES = frozenset({"raw_gen_ai_request"})
+VALID_SOURCES: tuple[str, ...] = ("gateway", "agent", "all")
 
 
 def resolve_env_path(explicit: Path | None = None) -> Path:
@@ -105,15 +108,46 @@ def extract_latency_ms(obs: Mapping[str, Any]) -> float | None:
     return None
 
 
+def classify_observation_source(obs: Mapping[str, Any]) -> str:
+    """Classify an observation as 'gateway', 'litellm_internal', or 'agent'."""
+    name = str(obs.get("name") or "").strip().lower()
+    if name in GATEWAY_OBSERVATION_NAMES:
+        return "gateway"
+    if name in LITELLM_INTERNAL_OBSERVATION_NAMES or name.startswith(("litellm_", "litellm-")):
+        return "litellm_internal"
+    return "agent"
+
+
+def split_observations_by_source(
+    observations: Sequence[Mapping[str, Any]],
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], int]:
+    """Partition observations into (gateway, agent, excluded_internal_count)."""
+    gateway_obs: list[Mapping[str, Any]] = []
+    agent_obs: list[Mapping[str, Any]] = []
+    excluded_internal = 0
+    for obs in observations:
+        src = classify_observation_source(obs)
+        if src == "gateway":
+            gateway_obs.append(obs)
+        elif src == "agent":
+            agent_obs.append(obs)
+        else:
+            excluded_internal += 1
+    return gateway_obs, agent_obs, excluded_internal
+
+
 def extract_token_counts(obs: Mapping[str, Any]) -> tuple[int, int, int]:
     """Return (prompt_tokens, cached_tokens, completion_tokens) for an observation."""
     usage = obs.get("usageDetails")
     usage_map: Mapping[str, Any] = usage if isinstance(usage, Mapping) else {}
 
     cached = _as_int(
-        usage_map.get("cache_read_input_tokens") or usage_map.get("input_cache_read") or usage_map.get("cached_tokens")
+        usage_map.get("cache_read_input_tokens")
+        or usage_map.get("input_cached_tokens")
+        or usage_map.get("input_cache_read")
+        or usage_map.get("cached_tokens")
     )
-    cache_create = _as_int(usage_map.get("cache_creation_input_tokens"))
+    cache_create = _as_int(usage_map.get("cache_creation_input_tokens") or usage_map.get("input_cache_creation"))
     raw_input = _as_int(usage_map.get("input") if "input" in usage_map else obs.get("inputUsage"))
     raw_output = _as_int(usage_map.get("output") if "output" in usage_map else obs.get("outputUsage"))
     reasoning_out = _as_int(usage_map.get("output_reasoning_tokens"))
@@ -212,13 +246,41 @@ def _group_kpis(observations: Sequence[Mapping[str, Any]], field: str) -> dict[s
     return {k: compute_kpis(v) for k, v in sorted(buckets.items(), key=lambda item: (-len(item[1]), item[0]))}
 
 
-def build_scorecard(observations: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Build the full efficiency scorecard grouped by session_id, user_id, and model."""
+def _build_single_scorecard(observations: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Build KPIs grouped by session_id, user_id, and model for one observation scope."""
     return {
         "summary": compute_kpis(observations),
         "by_session_id": _group_kpis(observations, "sessionId"),
         "by_user_id": _group_kpis(observations, "userId"),
         "by_model": _group_kpis(observations, "model"),
+    }
+
+
+def build_scorecard(observations: Sequence[Mapping[str, Any]], *, source: str = "gateway") -> dict[str, Any]:
+    """Build the efficiency scorecard scoped to gateway, agent, or separate all-source breakdown."""
+    if source not in VALID_SOURCES:
+        raise ValueError(f"Invalid source {source!r}; expected one of {VALID_SOURCES}")
+    gateway_obs, agent_obs, excluded_internal = split_observations_by_source(observations)
+    source_counts = {
+        "fetched": len(observations),
+        "gateway": len(gateway_obs),
+        "agent": len(agent_obs),
+        "excluded_internal": excluded_internal,
+    }
+    if source == "all":
+        return {
+            "source": "all",
+            "source_counts": source_counts,
+            "by_source": {
+                "gateway": _build_single_scorecard(gateway_obs),
+                "agent": _build_single_scorecard(agent_obs),
+            },
+        }
+    selected = gateway_obs if source == "gateway" else agent_obs
+    return {
+        "source": source,
+        "source_counts": {**source_counts, "included": len(selected)},
+        **_build_single_scorecard(selected),
     }
 
 
@@ -268,11 +330,10 @@ def fetch_observations(
     return collected
 
 
-def format_text_report(scorecard: Mapping[str, Any], *, hours: float) -> str:
-    """Render a compact human-readable scorecard summary."""
+def _format_scorecard_section(scorecard: Mapping[str, Any]) -> list[str]:
+    """Render KPI lines and grouped breakdowns for a single source scorecard."""
     s = scorecard["summary"]
     lines = [
-        f"LLM-Routing Efficiency Scorecard (last {hours:g}h)",
         f"  Calls: {s['total_calls']} (errors={s['error_calls']}, error_rate={s['error_rate_pct']}%)",
         f"  Tokens: prompt={s['prompt_tokens']} cached={s['cached_tokens']} "
         f"(cache_hit={s['cache_hit_ratio_pct']}%) completion={s['completion_tokens']}",
@@ -293,6 +354,29 @@ def format_text_report(scorecard: Mapping[str, Any], *, hours: float) -> str:
                     f"cache_hit={kpis['cache_hit_ratio_pct']}% local={kpis['local_token_share_pct']}% "
                     f"cost=${kpis['total_cost_usd']:.6f} p50={kpis['latency_p50_ms']}ms p95={kpis['latency_p95_ms']}ms"
                 )
+    return lines
+
+
+def format_text_report(scorecard: Mapping[str, Any], *, hours: float) -> str:
+    """Render a compact human-readable scorecard summary with explicit source scoping."""
+    source = str(scorecard.get("source") or "gateway")
+    counts = scorecard.get("source_counts") or {}
+    if source == "all":
+        lines = [
+            f"LLM-Routing Efficiency Scorecard (last {hours:g}h | source=all, "
+            f"gateway={counts.get('gateway', 0)} / agent={counts.get('agent', 0)}, separate breakdown)"
+        ]
+        by_source = scorecard.get("by_source") or {}
+        for src_key in ("gateway", "agent"):
+            if src_key in by_source:
+                lines.append(f"\n[Source: {src_key}]")
+                lines.extend(_format_scorecard_section(by_source[src_key]))
+        return "\n".join(lines)
+
+    included = counts.get("included", scorecard["summary"]["total_calls"])
+    fetched = counts.get("fetched", included)
+    lines = [f"LLM-Routing Efficiency Scorecard (last {hours:g}h | source={source}, included={included}/{fetched})"]
+    lines.extend(_format_scorecard_section(scorecard))
     return "\n".join(lines)
 
 
@@ -302,6 +386,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24)")
     parser.add_argument("--user-id", default=None, help="Filter observations by userId")
     parser.add_argument("--session-id", default=None, help="Filter observations by sessionId")
+    parser.add_argument(
+        "--source",
+        choices=VALID_SOURCES,
+        default="gateway",
+        help="Observation source scope: gateway (default, litellm_request/litellm-acompletion), agent, or all",
+    )
     parser.add_argument("--env-file", type=Path, default=None, help="Path to .env file with Langfuse credentials")
     parser.add_argument("--base-url", default=None, help="Langfuse base URL (default: from .env/LANGFUSE_WEB_PORT)")
     parser.add_argument("--limit", type=int, default=200, help="Page size for v2 observations API (1..1000)")
@@ -332,8 +422,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     scorecard = {
         "window_hours": args.hours,
         "from_start_time": from_start_time,
-        "filters": {"user_id": args.user_id, "session_id": args.session_id},
-        **build_scorecard(observations),
+        "filters": {"user_id": args.user_id, "session_id": args.session_id, "source": args.source},
+        **build_scorecard(observations, source=args.source),
     }
 
     if args.json:

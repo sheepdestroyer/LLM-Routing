@@ -95,6 +95,19 @@ def test_extract_latency_tokens_cost_and_percentiles():
         }
     ) == (13917, 13833, 108)
 
+    # LiteLLM 1.112+ LangfuseMapper format: input_cached_tokens + input_cache_creation
+    assert es.extract_token_counts(
+        {
+            "usageDetails": {
+                "input": 120,
+                "input_cached_tokens": 1800,
+                "input_cache_creation": 80,
+                "output": 200,
+                "total": 2200,
+            }
+        }
+    ) == (2000, 1800, 200)
+
     # Legacy format where input already includes cached tokens
     assert es.extract_token_counts(
         {
@@ -123,20 +136,29 @@ def test_extract_latency_tokens_cost_and_percentiles():
 
 
 def test_build_scorecard_and_format_text():
+    assert es.classify_observation_source({"name": "litellm_request"}) == "gateway"
+    assert es.classify_observation_source({"name": "litellm-acompletion"}) == "gateway"
+    assert es.classify_observation_source({"name": "raw_gen_ai_request"}) == "litellm_internal"
+    assert es.classify_observation_source({"name": "litellm-internal-span"}) == "litellm_internal"
+    assert es.classify_observation_source({"name": "hermes-agent-turn"}) == "agent"
+    assert es.classify_observation_source({}) == "agent"
+
     observations = [
         {
             "id": "1",
+            "name": "litellm_request",
             "sessionId": "sess-1",
             "userId": "boy-hermes",
             "model": "openai/x570-llm",
             "level": "DEFAULT",
             "startTime": "2026-12-03T01:00:00Z",
             "endTime": "2026-12-03T01:00:01Z",
-            "usageDetails": {"input": 100, "cache_read_input_tokens": 300, "output": 100, "total": 500},
+            "usageDetails": {"input": 100, "input_cached_tokens": 300, "output": 100, "total": 500},
             "totalCost": 0.0,
         },
         {
             "id": "2",
+            "name": "litellm-acompletion",
             "sessionId": "sess-2",
             "userId": "boy-pi",
             "model": "openrouter/openrouter/auto",
@@ -147,20 +169,51 @@ def test_build_scorecard_and_format_text():
         },
         {
             "id": "3",
+            "name": "litellm_request",
             "sessionId": None,
             "userId": None,
             "model": None,
             "level": "DEFAULT",
             "usageDetails": {},
         },
+        {
+            "id": "4",
+            "name": "raw_gen_ai_request",
+            "sessionId": "sess-1",
+            "userId": "boy-hermes",
+            "model": "openai/x570-llm",
+            "level": "DEFAULT",
+            "usageDetails": {"input": 100, "output": 100, "total": 200},
+        },
+        {
+            "id": "5",
+            "name": "hermes-chat",
+            "sessionId": "sess-1",
+            "userId": "boy-hermes",
+            "model": "local-llm",
+            "level": "DEFAULT",
+            "latency": 1.2,
+            "usageDetails": {"input": 250, "input_cached_tokens": 250, "output": 50, "total": 550},
+            "totalCost": 0.0,
+        },
     ]
     empty_card = es.build_scorecard([])
+    assert empty_card["source"] == "gateway"
     assert empty_card["summary"]["total_calls"] == 0
     assert empty_card["summary"]["error_rate"] == 0.0
     assert empty_card["summary"]["cache_hit_ratio_pct"] == 0.0
     assert empty_card["summary"]["local_token_share_pct"] == 0.0
 
+    # Default gateway scope excludes raw_gen_ai_request and agent spans (no double-counting)
     card = es.build_scorecard(observations)
+    assert card["source"] == "gateway"
+    assert card["source_counts"] == {
+        "fetched": 5,
+        "included": 3,
+        "gateway": 3,
+        "agent": 1,
+        "excluded_internal": 1,
+    }
     s = card["summary"]
     assert s["total_calls"] == 3
     assert s["error_calls"] == 1
@@ -181,11 +234,40 @@ def test_build_scorecard_and_format_text():
     assert "boy-hermes" in card["by_user_id"]
     assert "openai/x570-llm" in card["by_model"]
 
+    # Agent scope returns only non-litellm generation observations
+    agent_card = es.build_scorecard(observations, source="agent")
+    assert agent_card["source"] == "agent"
+    assert agent_card["summary"]["total_calls"] == 1
+    assert agent_card["summary"]["cached_tokens"] == 250
+    assert agent_card["summary"]["cache_hit_ratio_pct"] == 50.0
+
+    # All scope breaks down gateway vs agent separately without summing duplicate calls
+    all_card = es.build_scorecard(observations, source="all")
+    assert all_card["source"] == "all"
+    assert "summary" not in all_card
+    assert all_card["by_source"]["gateway"]["summary"]["total_calls"] == 3
+    assert all_card["by_source"]["agent"]["summary"]["total_calls"] == 1
+
+    with pytest.raises(ValueError, match="Invalid source"):
+        es.build_scorecard(observations, source="invalid")
+
     txt = es.format_text_report(card, hours=24.0)
-    assert "LLM-Routing Efficiency Scorecard (last 24h)" in txt
+    assert "LLM-Routing Efficiency Scorecard (last 24h | source=gateway, included=3/5)" in txt
     assert "By Model:" in txt
     assert "By User:" in txt
     assert "By Session:" in txt
+
+    all_txt = es.format_text_report(all_card, hours=24.0)
+    assert "source=all, gateway=3 / agent=1, separate breakdown" in all_txt
+    assert "[Source: gateway]" in all_txt
+    assert "[Source: agent]" in all_txt
+
+    partial_all_txt = es.format_text_report(
+        {"source": "all", "source_counts": {"gateway": 0, "agent": 0}, "by_source": {"gateway": empty_card}},
+        hours=1.0,
+    )
+    assert "[Source: gateway]" in partial_all_txt
+    assert "[Source: agent]" not in partial_all_txt
 
     empty_txt = es.format_text_report(empty_card, hours=1.0)
     assert "By Model:" not in empty_txt
@@ -199,12 +281,13 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
         "data": [
             {
                 "id": "obs-1",
+                "name": "litellm_request",
                 "sessionId": "s1",
                 "userId": "u1",
                 "model": "local-llm",
                 "level": "DEFAULT",
                 "latency": 0.5,
-                "usageDetails": {"input": 50, "cache_read_input_tokens": 50, "output": 20, "total": 120},
+                "usageDetails": {"input": 50, "input_cached_tokens": 50, "output": 20, "total": 120},
                 "totalCost": 0.0,
             },
             "not-a-dict",
@@ -215,6 +298,7 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
         "data": [
             {
                 "id": "obs-2",
+                "name": "litellm-acompletion",
                 "sessionId": "s1",
                 "userId": "u1",
                 "model": "local-llm",
@@ -222,7 +306,18 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
                 "latency": 1.5,
                 "usageDetails": {"input": 80, "output": 20, "total": 100},
                 "totalCost": 0.0,
-            }
+            },
+            {
+                "id": "obs-agent",
+                "name": "hermes-turn",
+                "sessionId": "s1",
+                "userId": "u1",
+                "model": "local-llm",
+                "level": "DEFAULT",
+                "latency": 1.6,
+                "usageDetails": {"input": 80, "output": 20, "total": 100},
+                "totalCost": 0.0,
+            },
         ],
         "meta": {"cursor": None},
     }
@@ -261,9 +356,29 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
     assert "sessionId=s1" in seen_urls[0]
     assert "cursor=cur-2" in seen_urls[1]
     out = json.loads(capsys.readouterr().out)
+    assert out["filters"]["source"] == "gateway"
+    assert out["source"] == "gateway"
     assert out["summary"]["total_calls"] == 2
     assert out["summary"]["cache_hit_ratio_pct"] == 27.78
     assert out["summary"]["local_token_share_pct"] == 100.0
+
+    with patch("efficiency_scorecard.urllib.request.urlopen", side_effect=fake_urlopen):
+        seen_urls.clear()
+        rc_all = es.main(
+            [
+                "--source",
+                "all",
+                "--env-file",
+                str(env_file),
+                "--base-url",
+                "http://127.0.0.1:3011",
+                "--json",
+            ]
+        )
+    assert rc_all == 0
+    out_all = json.loads(capsys.readouterr().out)
+    assert out_all["by_source"]["gateway"]["summary"]["total_calls"] == 2
+    assert out_all["by_source"]["agent"]["summary"]["total_calls"] == 1
 
     # max_pages=1 stops at page cap even when cursor is present
     with patch("efficiency_scorecard.urllib.request.urlopen", side_effect=fake_urlopen):
