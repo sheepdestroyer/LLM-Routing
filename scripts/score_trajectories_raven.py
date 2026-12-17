@@ -1,0 +1,1423 @@
+#!/usr/bin/env python3
+"""Langfuse Agent Trajectory Evaluator & Daily Feedback Digest via OpenRouter langchain/raven-1.
+
+Reads recent agent sessions/traces from local Langfuse, reconstructs chronological
+OpenAI-format trajectories with routing/cost/cache metadata, evaluates each session in
+a single bundled ``POST https://openrouter.ai/api/v1/decisions`` call across 5 rubrics,
+writes scores + evidence comments back to Langfuse, and optionally emails a daily digest
+report via the host ``alert_smtp`` helper.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import html
+import importlib.util
+import json
+import math
+import os
+import socket
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any
+
+try:
+    from langfuse_read_auth import load_env_file
+except ImportError:  # pragma: no cover - invoked as `python -m scripts.score_trajectories_raven`
+    from scripts.langfuse_read_auth import load_env_file
+
+OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
+RAVEN_FREE_MODEL = "langchain/raven-1:free"
+RAVEN_PAID_MODEL = "langchain/raven-1"
+RAVEN_PAID_SWITCH_UTC = datetime(2027, 1, 1, tzinfo=UTC)
+
+DEFAULT_ENV_FILE = Path("/mnt/DATA/boy/prod/LLM-Routing/.env")
+DEFAULT_STATE_FILE = Path.home() / ".local" / "state" / "raven-trajectory-score" / "state.json"
+DEFAULT_ALERT_SMTP_PATH = Path("/mnt/DATA/boy/prod/infra-scripts/current/bin/lib/alert_smtp.py")
+DEFAULT_ALERT_EMAIL_TO = "sheepyboy.x570@gmail.com"
+DEFAULT_ALERT_EMAIL_FROM = "Raven Trajectory Eval <sheepyboy@free.fr>"
+
+PRIMARY_SCORE_NAME = "raven_task_completed"
+SCORE_NAMES: tuple[str, ...] = (
+    "raven_task_completed",
+    "raven_routing_regret",
+    "raven_delegation_quality",
+    "raven_tool_efficiency",
+    "raven_memory_helpfulness",
+)
+ROUTING_REGRET_OPTIONS: tuple[str, ...] = (
+    "appropriate",
+    "under_routed_should_escalate",
+    "over_routed_local_suffices",
+)
+MEMORY_HELPFULNESS_OPTIONS: tuple[str, ...] = (
+    "helpful",
+    "neutral",
+    "noisy",
+    "not_applicable",
+)
+GATEWAY_GENERATION_NAMES = frozenset({"litellm_request", "litellm-acompletion"})
+SKIP_OBSERVATION_NAMES = frozenset({"raw_gen_ai_request"})
+VALID_OPENAI_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
+
+RAVEN_QUESTIONS: dict[str, dict[str, Any]] = {
+    "raven_task_completed": {
+        "type": "noul",
+        "instructions": (
+            "Did the agent successfully complete the user's requested task without leaving "
+            "unresolved errors or unfulfilled requirements?"
+        ),
+    },
+    "raven_routing_regret": {
+        "type": "choice",
+        "instructions": (
+            "Using the session metadata (models, routes, cost, errors) and agent behavior, "
+            "evaluate whether the LLM routing tier was appropriate for this session."
+        ),
+        "criteria": {
+            "appropriate": (
+                "The selected model tier matched task complexity cleanly without avoidable failures or wasted spend."
+            ),
+            "under_routed_should_escalate": (
+                "A weaker or local model struggled, looped, made avoidable mistakes, or failed and should have "
+                "escalated to a stronger model."
+            ),
+            "over_routed_local_suffices": (
+                "An expensive cloud or frontier model was used for routine or simple work where a local or cheaper "
+                "model would have sufficed."
+            ),
+        },
+    },
+    "raven_delegation_quality": {
+        "type": "score",
+        "instructions": (
+            "Rate delegation quality on a 5-level rubric from worst (level 1) to best (level 5): "
+            "did the orchestrator delegate work appropriately without wasting expensive planner quota?"
+        ),
+        "criteria": [
+            "Severe delegation failure or heavy waste of expensive planner quota on trivial work",
+            "Suboptimal delegation with unnecessary planner turns or broken handoffs",
+            "Acceptable delegation with minor inefficiencies",
+            "Good delegation matching work complexity to worker tier",
+            "Optimal delegation with zero wasted planner quota and clean execution",
+        ],
+    },
+    "raven_tool_efficiency": {
+        "type": "score",
+        "instructions": (
+            "Rate tool usage efficiency on a 5-level rubric from worst (level 1) to best (level 5): "
+            "clean, purposeful tool usage versus redundant loops, retries, or avoidable tool errors."
+        ),
+        "criteria": [
+            "Repeated failing tool loops, thrashing, or unrecovered tool errors",
+            "Multiple redundant tool calls or avoidable retries",
+            "Adequate tool usage with some unnecessary calls",
+            "Clean tool usage with minimal redundancy",
+            "Minimal, accurate tool calls with zero wasted retries or errors",
+        ],
+    },
+    "raven_memory_helpfulness": {
+        "type": "choice",
+        "instructions": (
+            "Evaluate whether recalled memory or injected historical context was helpful, neutral, "
+            "noisy, or not applicable in this session."
+        ),
+        "criteria": {
+            "helpful": "Recalled memory directly improved accuracy, avoided rediscovery, or answered the user.",
+            "neutral": "Recalled memory was present but had neither positive nor negative effect.",
+            "noisy": "Recalled memory was irrelevant, stale, distracting, or caused confusion/bloat.",
+            "not_applicable": "No memory recall was used or relevant in this session.",
+        },
+    },
+}
+
+
+@dataclass(frozen=True)
+class SessionTelemetry:
+    """Aggregated routing, token, cache, error, and cost telemetry for one Langfuse session."""
+
+    session_id: str
+    representative_trace_id: str
+    user_id: str
+    trace_count: int
+    models: tuple[str, ...]
+    routes: tuple[str, ...]
+    error_count: int
+    prompt_tokens: int
+    cached_tokens: int
+    completion_tokens: int
+    cache_hit_pct: float
+    total_cost_usd: float
+    started_at: str
+    ended_at: str
+
+
+@dataclass(frozen=True)
+class RavenRubricScore:
+    """Normalized evaluation answer for one Raven-1 rubric."""
+
+    name: str
+    data_type: str
+    value: float | str
+    confidence: float | None
+    probabilities: dict[str, float]
+    evidence_quotes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SessionEvalResult:
+    """Complete evaluation outcome for one session."""
+
+    telemetry: SessionTelemetry
+    model: str
+    rubrics: dict[str, RavenRubricScore]
+    input_tokens: int
+    cost_usd: float
+    severity: float
+    tuning_hints: tuple[str, ...]
+    scores_written: int = 0
+
+
+def resolve_raven_model(model: str = "auto", *, now_utc: datetime | None = None) -> str:
+    """Resolve `--model auto` to free tier through 2026-12-31 UTC and paid starting 2027-01-01 UTC."""
+    cleaned = model.strip()
+    if cleaned.lower() != "auto":
+        return cleaned
+    dt = now_utc or datetime.now(UTC)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return RAVEN_PAID_MODEL if dt >= RAVEN_PAID_SWITCH_UTC else RAVEN_FREE_MODEL
+
+
+def _env_get(env_vars: Mapping[str, str], name: str) -> str | None:
+    raw = os.environ.get(name) or env_vars.get(name)
+    return raw.strip() if raw and raw.strip() else None
+
+
+def _encode_basic(public_key: str, secret_key: str) -> str:
+    return base64.b64encode(f"{public_key}:{secret_key}".encode()).decode()
+
+
+def _resolve_pair(env_vars: Mapping[str, str], candidates: Sequence[tuple[str, str]]) -> str | None:
+    for pub_name, sec_name in candidates:
+        pub = _env_get(env_vars, pub_name)
+        sec = _env_get(env_vars, sec_name)
+        if pub and sec:
+            return _encode_basic(pub, sec)
+    return None
+
+
+def resolve_langfuse_auth(
+    env_vars: Mapping[str, str],
+    *,
+    dry_run: bool = False,
+) -> tuple[str, str | None]:
+    """Return ``(read_auth_b64, write_auth_b64)`` for Langfuse API calls.
+
+    Reads prefer ``LANGFUSE_READ_*`` (since the stack's ingestion key lacks ``traces:read``),
+    falling back to ``LANGFUSE_INIT_PROJECT_*`` then ``LANGFUSE_*``.
+    Writes prefer ``LANGFUSE_INIT_PROJECT_*`` then ``LANGFUSE_*``; in ``--dry-run`` mode
+    missing write credentials are permitted (returns ``None`` for write auth).
+    """
+    read_auth = _resolve_pair(
+        env_vars,
+        (
+            ("LANGFUSE_READ_PUBLIC_KEY", "LANGFUSE_READ_SECRET_KEY"),
+            ("LANGFUSE_INIT_PROJECT_PUBLIC_KEY", "LANGFUSE_INIT_PROJECT_SECRET_KEY"),
+            ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"),
+        ),
+    )
+    if read_auth is None:
+        raise ValueError(
+            "Langfuse read credentials missing: set LANGFUSE_READ_PUBLIC_KEY/LANGFUSE_READ_SECRET_KEY, "
+            "LANGFUSE_INIT_PROJECT_PUBLIC_KEY/LANGFUSE_INIT_PROJECT_SECRET_KEY, or "
+            "LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY."
+        )
+    write_auth = _resolve_pair(
+        env_vars,
+        (
+            ("LANGFUSE_INIT_PROJECT_PUBLIC_KEY", "LANGFUSE_INIT_PROJECT_SECRET_KEY"),
+            ("LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"),
+        ),
+    )
+    if write_auth is None and not dry_run:
+        raise ValueError(
+            "Langfuse write credentials missing for score posting: set "
+            "LANGFUSE_INIT_PROJECT_PUBLIC_KEY/LANGFUSE_INIT_PROJECT_SECRET_KEY or "
+            "LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY (or pass --dry-run)."
+        )
+    return read_auth, write_auth
+
+
+def resolve_langfuse_base_url(env_vars: Mapping[str, str], explicit: str | None = None) -> str:
+    """Resolve local Langfuse HTTP base URL from CLI flag, environment, or .env."""
+    if explicit and explicit.strip():
+        return explicit.strip().rstrip("/")
+    host = _env_get(env_vars, "LANGFUSE_HOST")
+    if host:
+        return host.rstrip("/")
+    port = _env_get(env_vars, "LANGFUSE_WEB_PORT") or "3001"
+    return f"http://127.0.0.1:{port}"
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Mapping[str, str] | None = None,
+    payload: Mapping[str, Any] | None = None,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Execute a JSON HTTP request and return the decoded JSON object."""
+    req_headers = {"Accept": "application/json", "User-Agent": "LLM-Routing-Raven-Eval/1.0"}
+    if headers:
+        req_headers.update(headers)
+    data_bytes: bytes | None = None
+    if payload is not None:
+        data_bytes = json.dumps(payload).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        decoded = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(decoded, dict):
+        raise ValueError(f"Expected JSON object from {url}")
+    return decoded
+
+
+def fetch_recent_traces(
+    base_url: str,
+    read_auth_b64: str,
+    *,
+    from_timestamp: str,
+    limit_per_page: int = 100,
+    max_pages: int = 20,
+    timeout_s: float = 20.0,
+) -> list[dict[str, Any]]:
+    """Fetch paginated Langfuse traces from ``GET /api/public/traces``."""
+    collected: list[dict[str, Any]] = []
+    bounded = max(1, min(100, limit_per_page))
+    headers = {"Authorization": f"Basic {read_auth_b64}"}
+    for page in range(1, max_pages + 1):
+        params = urllib.parse.urlencode({"fromTimestamp": from_timestamp, "limit": str(bounded), "page": str(page)})
+        url = f"{base_url.rstrip('/')}/api/public/traces?{params}"
+        payload = _http_json(url, headers=headers, timeout_s=timeout_s)
+        items = payload.get("data")
+        if not isinstance(items, list) or not items:
+            break
+        for item in items:
+            if isinstance(item, dict) and item.get("id"):
+                collected.append(item)
+        meta = payload.get("meta")
+        total_pages = int(meta["totalPages"]) if isinstance(meta, Mapping) and meta.get("totalPages") else page
+        if page >= total_pages:
+            break
+    return collected
+
+
+def fetch_scored_trace_ids(
+    base_url: str,
+    read_auth_b64: str,
+    *,
+    from_timestamp: str,
+    score_name: str = PRIMARY_SCORE_NAME,
+    max_pages: int = 20,
+    timeout_s: float = 20.0,
+) -> set[str]:
+    """Return trace IDs that already carry ``score_name`` in Langfuse."""
+    scored: set[str] = set()
+    headers = {"Authorization": f"Basic {read_auth_b64}"}
+    for page in range(1, max_pages + 1):
+        params = urllib.parse.urlencode(
+            {
+                "name": score_name,
+                "fromTimestamp": from_timestamp,
+                "limit": "100",
+                "page": str(page),
+            }
+        )
+        url = f"{base_url.rstrip('/')}/api/public/scores?{params}"
+        payload = _http_json(url, headers=headers, timeout_s=timeout_s)
+        items = payload.get("data")
+        if not isinstance(items, list) or not items:
+            break
+        for item in items:
+            if isinstance(item, Mapping) and item.get("traceId"):
+                scored.add(str(item["traceId"]))
+        meta = payload.get("meta")
+        total_pages = int(meta["totalPages"]) if isinstance(meta, Mapping) and meta.get("totalPages") else page
+        if page >= total_pages:
+            break
+    return scored
+
+
+def fetch_trace_detail(
+    base_url: str,
+    read_auth_b64: str,
+    trace_id: str,
+    *,
+    timeout_s: float = 20.0,
+) -> dict[str, Any]:
+    """Fetch full Langfuse trace detail (observations + scores) via ``GET /api/public/traces/{id}``."""
+    url = f"{base_url.rstrip('/')}/api/public/traces/{urllib.parse.quote(trace_id, safe='')}"
+    return _http_json(url, headers={"Authorization": f"Basic {read_auth_b64}"}, timeout_s=timeout_s)
+
+
+def group_traces_by_session(
+    traces: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Group traces by ``sessionId`` (or standalone ``trace:<id>``), newest session first."""
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for trace in traces:
+        tid = str(trace.get("id") or "").strip()
+        if not tid:
+            continue
+        raw_sid = trace.get("sessionId")
+        sid = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else f"trace:{tid}"
+        buckets.setdefault(sid, []).append(dict(trace))
+
+    grouped: list[tuple[str, list[dict[str, Any]]]] = []
+    for sid, items in buckets.items():
+        items.sort(key=lambda t: (str(t.get("timestamp") or ""), str(t.get("id") or "")))
+        grouped.append((sid, items))
+    grouped.sort(key=lambda pair: (str(pair[1][-1].get("timestamp") or ""), pair[0]), reverse=True)
+    return grouped
+
+
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _stringify_content(content: Any) -> str:
+    """Convert string, content-block list, or structured object to clean text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            else:
+                parts.append(str(item))
+        return "\n".join(p for p in parts if p)
+    if isinstance(content, Mapping):
+        return json.dumps(content, ensure_ascii=False)
+    return str(content)
+
+
+def _normalize_tool_calls(raw_calls: Any, call_counter: list[int]) -> list[dict[str, Any]]:
+    """Normalize OpenAI/Langfuse tool_calls into valid OpenAI Chat Completions tool_calls."""
+    if not isinstance(raw_calls, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in raw_calls:
+        if not isinstance(item, Mapping):
+            continue
+        raw_func = item.get("function")
+        func: Mapping[str, Any] = raw_func if isinstance(raw_func, Mapping) else {}
+        name = str(func.get("name") or item.get("name") or "tool")
+        raw_args = func.get("arguments") if "arguments" in func else item.get("arguments", {})
+        args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+        call_id = str(item.get("id") or item.get("call_id") or "").strip()
+        if not call_id:
+            call_counter[0] += 1
+            call_id = f"call_{call_counter[0]}"
+        normalized.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            }
+        )
+    return normalized
+
+
+def _normalize_single_message(
+    raw: Mapping[str, Any],
+    call_counter: list[int],
+    pending_tool_ids: list[str],
+) -> dict[str, Any] | None:
+    """Normalize one message dict into a strict OpenAI Chat Completions message."""
+    if raw.get("type") == "function_call":
+        calls = _normalize_tool_calls([raw], call_counter)
+        pending_tool_ids.extend(c["id"] for c in calls)
+        return {"role": "assistant", "content": "", "tool_calls": calls}
+
+    role_raw = str(raw.get("role") or "user").strip().lower()
+    role_map = {"human": "user", "ai": "assistant", "function": "tool"}
+    role = role_map.get(role_raw, role_raw)
+    if role not in VALID_OPENAI_ROLES:
+        role = "user"
+
+    content = _stringify_content(raw.get("content"))
+    if role == "assistant":
+        calls = _normalize_tool_calls(raw.get("tool_calls"), call_counter)
+        if calls:
+            pending_tool_ids.extend(c["id"] for c in calls)
+            return {"role": "assistant", "content": content, "tool_calls": calls}
+        return {"role": "assistant", "content": content} if content else None
+
+    if role == "tool":
+        call_id = str(raw.get("tool_call_id") or raw.get("call_id") or "").strip()
+        if not call_id:
+            if pending_tool_ids:
+                call_id = pending_tool_ids.pop(0)
+            else:
+                call_counter[0] += 1
+                call_id = f"call_{call_counter[0]}"
+        elif call_id in pending_tool_ids:
+            pending_tool_ids.remove(call_id)
+        return {"role": "tool", "tool_call_id": call_id, "content": content or "(empty)"}
+
+    return {"role": role, "content": content} if content else None
+
+
+def _normalize_messages(raw: Any, call_counter: list[int], pending_tool_ids: list[str]) -> list[dict[str, Any]]:
+    """Normalize a Langfuse input/output payload into OpenAI Chat Completions messages."""
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        if raw and all(isinstance(x, Mapping) and x.get("type") == "function_call" for x in raw):
+            calls = _normalize_tool_calls(raw, call_counter)
+            pending_tool_ids.extend(c["id"] for c in calls)
+            return [{"role": "assistant", "content": "", "tool_calls": calls}]
+        out: list[dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, Mapping):
+                msg = _normalize_single_message(item, call_counter, pending_tool_ids)
+                if msg is not None:
+                    out.append(msg)
+        return out
+    if isinstance(raw, Mapping):
+        if isinstance(raw.get("messages"), list):
+            return _normalize_messages(raw["messages"], call_counter, pending_tool_ids)
+        if "role" in raw or raw.get("type") == "function_call":
+            msg = _normalize_single_message(raw, call_counter, pending_tool_ids)
+            return [msg] if msg is not None else []
+        text = _stringify_content(raw)
+        return [{"role": "user", "content": text}] if text else []
+    text = str(raw).strip()
+    return [{"role": "user", "content": text}] if text else []
+
+
+def _extract_output_messages(raw: Any, call_counter: list[int], pending_tool_ids: list[str]) -> list[dict[str, Any]]:
+    """Normalize a generation/trace output payload, defaulting plain outputs to assistant role."""
+    if raw is None:
+        return []
+    if isinstance(raw, list) or (isinstance(raw, Mapping) and ("role" in raw or raw.get("type") == "function_call")):
+        return _normalize_messages(raw, call_counter, pending_tool_ids)
+    text = _stringify_content(raw).strip()
+    return [{"role": "assistant", "content": text}] if text else []
+
+
+def _first_user_fingerprint(messages: Sequence[Mapping[str, Any]]) -> str | None:
+    for msg in messages:
+        if msg.get("role") == "user":
+            return str(msg.get("content") or "")[:200]
+    return None
+
+
+def _clip_middle(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    keep = max(32, (limit - 40) // 2)
+    omitted = len(text) - 2 * keep
+    return f"{text[:keep]}\n... [truncated {omitted} chars] ...\n{text[-keep:]}"
+
+
+def _serialized_len(messages: Sequence[Mapping[str, Any]]) -> int:
+    return len(json.dumps(list(messages), ensure_ascii=False))
+
+
+def truncate_trajectory_messages(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    max_chars: int = 120_000,
+) -> list[dict[str, Any]]:
+    """Truncate OpenAI trajectory messages safely to fit ``max_chars`` while keeping context intact."""
+    budget = max(2000, max_chars)
+    clipped: list[dict[str, Any]] = [dict(m) for m in messages]
+    if _serialized_len(clipped) <= budget:
+        return clipped
+
+    # Pass 1: cap overly large individual messages / tool arguments (preserve head + tail).
+    per_msg_cap = max(800, min(8000, budget // max(4, len(clipped))))
+    for idx, msg in enumerate(clipped):
+        if idx == 0 and msg.get("role") == "system":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and len(content) > per_msg_cap:
+            msg["content"] = _clip_middle(content, per_msg_cap)
+        if isinstance(msg.get("tool_calls"), list):
+            new_calls: list[dict[str, Any]] = []
+            for tc in msg["tool_calls"]:
+                tc_copy = dict(tc)
+                fn = dict(tc_copy.get("function") or {})
+                args_str = str(fn.get("arguments") or "")
+                if len(args_str) > per_msg_cap:
+                    fn["arguments"] = _clip_middle(args_str, per_msg_cap)
+                tc_copy["function"] = fn
+                new_calls.append(tc_copy)
+            msg["tool_calls"] = new_calls
+
+    if _serialized_len(clipped) <= budget:
+        return clipped
+
+    # Pass 2: preserve leading metadata system message + initial user message + newest tail turns.
+    head: list[dict[str, Any]] = [clipped[0]]
+    rest = clipped[1:]
+    first_user_idx = next((i for i, m in enumerate(rest) if m.get("role") == "user"), None)
+    if first_user_idx is not None:
+        head.append(rest[first_user_idx])
+        remaining = rest[first_user_idx + 1 :]
+    else:
+        remaining = rest
+
+    marker = {"role": "system", "content": "... [earlier middle turns omitted for max_chars budget] ..."}
+    tail: list[dict[str, Any]] = []
+    for msg in reversed(remaining):
+        candidate = [*head, marker, msg, *tail]
+        if _serialized_len(candidate) <= budget:
+            tail.insert(0, msg)
+        else:
+            break
+    result = [*head, marker, *tail] if len(tail) < len(remaining) else [*head, *tail]
+    # Ensure tool messages never dangle without valid IDs or oversized first turn
+    if _serialized_len(result) > budget:
+        for msg in result:
+            content = msg.get("content")
+            if isinstance(content, str) and len(content) > 600:
+                msg["content"] = _clip_middle(content, 600)
+    return result
+
+
+def trace_has_score(trace_detail: Mapping[str, Any], score_name: str = PRIMARY_SCORE_NAME) -> bool:
+    """Return True if a detailed Langfuse trace already contains a score named ``score_name``."""
+    scores = trace_detail.get("scores")
+    if not isinstance(scores, list):
+        return False
+    return any(isinstance(s, Mapping) and s.get("name") == score_name for s in scores)
+
+
+def reconstruct_session_trajectory(
+    session_id: str,
+    trace_details: Sequence[Mapping[str, Any]],
+    *,
+    max_chars: int = 120_000,
+) -> tuple[SessionTelemetry, list[dict[str, Any]]]:
+    """Reconstruct telemetry + chronological OpenAI trajectory messages for a Langfuse session."""
+    ordered = sorted(trace_details, key=lambda t: (str(t.get("timestamp") or ""), str(t.get("id") or "")))
+    representative_trace_id = str(ordered[-1].get("id") or "")
+    user_id = next((str(t.get("userId")) for t in ordered if t.get("userId")), "unknown")
+    started_at = str(ordered[0].get("timestamp") or "")
+    ended_at = str(ordered[-1].get("timestamp") or "")
+
+    models_seen: list[str] = []
+    routes_seen: list[str] = []
+    error_count = 0
+    prompt_tokens = 0
+    cached_tokens = 0
+    completion_tokens = 0
+    total_cost_usd = 0.0
+
+    call_counter = [0]
+    pending_tool_ids: list[str] = []
+    conversation: list[dict[str, Any]] = []
+
+    def _add_unique(target: list[str], value: str) -> None:
+        cleaned = value.strip()
+        if cleaned and cleaned not in target:
+            target.append(cleaned)
+
+    for trace in ordered:
+        trace_cost = _as_float(trace.get("totalCost")) or 0.0
+        billed_score_cost = 0.0
+        for score in trace.get("scores") or []:
+            if isinstance(score, Mapping) and score.get("name") == "openrouter_billed_cost_usd":
+                val = _as_float(score.get("value"))
+                if val is not None and val > 0.0:
+                    billed_score_cost += val
+
+        observations = [o for o in (trace.get("observations") or []) if isinstance(o, Mapping)]
+        observations.sort(key=lambda o: (str(o.get("startTime") or ""), str(o.get("id") or "")))
+
+        obs_cost = 0.0
+        generations: list[Mapping[str, Any]] = []
+        for obs in observations:
+            obs_name = str(obs.get("name") or "").strip()
+            if obs_name.lower() in SKIP_OBSERVATION_NAMES:
+                continue
+            if str(obs.get("level") or "").upper() == "ERROR":
+                error_count += 1
+            if obs_name.lower().startswith("triage-"):
+                _add_unique(routes_seen, obs_name)
+                obs_out = obs.get("output")
+                if isinstance(obs_out, Mapping):
+                    route_val = obs_out.get("route") or obs_out.get("tier")
+                    if isinstance(route_val, str):
+                        _add_unique(routes_seen, route_val)
+                    served_model = obs_out.get("model")
+                    if isinstance(served_model, str):
+                        _add_unique(models_seen, served_model)
+            if str(obs.get("type") or "").upper() == "GENERATION":
+                generations.append(obs)
+                model = obs.get("model")
+                if isinstance(model, str):
+                    _add_unique(models_seen, model)
+                raw_usage = obs.get("usageDetails")
+                usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+                cached = _as_int(
+                    usage.get("input_cached_tokens")
+                    or usage.get("cache_read_input_tokens")
+                    or usage.get("input_cache_read")
+                    or usage.get("cached_tokens")
+                )
+                raw_in = _as_int(usage.get("input") if "input" in usage else obs.get("inputUsage"))
+                raw_out = _as_int(usage.get("output") if "output" in usage else obs.get("outputUsage"))
+                raw_total = _as_int(usage.get("total") if "total" in usage else obs.get("totalUsage"))
+                if raw_total > 0 and raw_in + raw_out == raw_total and cached <= raw_in:
+                    prompt_tokens += raw_in
+                else:
+                    prompt_tokens += raw_in + cached
+                cached_tokens += cached
+                completion_tokens += raw_out
+                for ckey in ("calculatedTotalCost", "totalCost"):
+                    cval = _as_float(obs.get(ckey))
+                    if cval is not None and cval > 0.0:
+                        obs_cost += cval
+                        break
+
+        total_cost_usd += max(trace_cost, obs_cost, billed_score_cost)
+
+        # Prefer gateway GENERATION observations if present to avoid duplicating nested agent spans.
+        gateway_gens = [g for g in generations if str(g.get("name") or "").strip().lower() in GATEWAY_GENERATION_NAMES]
+        chosen_gens = gateway_gens or generations
+
+        trace_added = False
+        for gen in chosen_gens:
+            gen_in = _normalize_messages(gen.get("input"), call_counter, pending_tool_ids)
+            gen_out = _extract_output_messages(gen.get("output"), call_counter, pending_tool_ids)
+            if not gen_in and not gen_out:
+                continue
+            trace_added = True
+            if (
+                conversation
+                and gen_in
+                and _first_user_fingerprint(gen_in) is not None
+                and _first_user_fingerprint(gen_in) == _first_user_fingerprint(conversation)
+                and len(gen_in) >= len(conversation) - 1
+            ):
+                conversation = [*gen_in, *gen_out]
+            else:
+                conversation.extend(gen_in)
+                conversation.extend(gen_out)
+
+        if not trace_added:
+            fallback_in = _normalize_messages(trace.get("input"), call_counter, pending_tool_ids)
+            fallback_out = _extract_output_messages(trace.get("output"), call_counter, pending_tool_ids)
+            conversation.extend(fallback_in)
+            conversation.extend(fallback_out)
+
+    cache_hit_pct = round((cached_tokens / prompt_tokens) * 100.0, 2) if prompt_tokens > 0 else 0.0
+    telemetry = SessionTelemetry(
+        session_id=session_id,
+        representative_trace_id=representative_trace_id,
+        user_id=user_id,
+        trace_count=len(ordered),
+        models=tuple(models_seen),
+        routes=tuple(routes_seen),
+        error_count=error_count,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        completion_tokens=completion_tokens,
+        cache_hit_pct=cache_hit_pct,
+        total_cost_usd=round(total_cost_usd, 6),
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+
+    meta_header = (
+        f"Session telemetry summary: session_id={telemetry.session_id}, user_id={telemetry.user_id}, "
+        f"traces={telemetry.trace_count}, models={list(telemetry.models)}, routes={list(telemetry.routes)}, "
+        f"errors={telemetry.error_count}, prompt_tokens={telemetry.prompt_tokens}, "
+        f"cached_tokens={telemetry.cached_tokens} (cache_hit={telemetry.cache_hit_pct}%), "
+        f"completion_tokens={telemetry.completion_tokens}, total_cost_usd=${telemetry.total_cost_usd:.6f}."
+    )
+    messages: list[dict[str, Any]] = [{"role": "system", "content": meta_header}, *conversation]
+    if not any(m.get("role") != "system" for m in messages):
+        messages.append({"role": "user", "content": f"Empty trajectory trace for session {session_id}."})
+    return telemetry, truncate_trajectory_messages(messages, max_chars=max_chars)
+
+
+def evaluate_trajectory_raven(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    api_key: str,
+    model: str,
+    decisions_url: str = OPENROUTER_DECISIONS_URL,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Run a single bundled OpenRouter ``/api/v1/decisions`` call for all 5 rubrics."""
+    payload = {
+        "model": model,
+        "state": list(messages),
+        "questions": RAVEN_QUESTIONS,
+    }
+    return _http_json(
+        decisions_url,
+        method="POST",
+        headers={"Authorization": f"Bearer {api_key}"},
+        payload=payload,
+        timeout_s=timeout_s,
+    )
+
+
+def _extract_evidence_quotes(answer: Mapping[str, Any], *, max_quotes: int = 2, max_len: int = 220) -> tuple[str, ...]:
+    raw_ev = answer.get("evidence")
+    if not isinstance(raw_ev, list):
+        return ()
+    ranked = sorted(
+        (item for item in raw_ev if isinstance(item, Mapping) and str(item.get("text") or "").strip()),
+        key=lambda item: float(_as_float(item.get("score")) or 0.0),
+        reverse=True,
+    )
+    quotes: list[str] = []
+    for item in ranked:
+        text = " ".join(str(item["text"]).split())
+        if len(text) > max_len:
+            text = text[: max_len - 3] + "..."
+        if text not in quotes:
+            quotes.append(text)
+        if len(quotes) >= max_quotes:
+            break
+    return tuple(quotes)
+
+
+def _extract_probabilities(answer: Mapping[str, Any]) -> dict[str, float]:
+    raw = answer.get("probabilities")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, float] = {}
+    for key, val in raw.items():
+        num = _as_float(val)
+        if num is not None:
+            out[str(key)] = round(num, 4)
+    return out
+
+
+def compute_severity_and_hints(
+    rubrics: Mapping[str, RavenRubricScore],
+    telemetry: SessionTelemetry,
+) -> tuple[float, tuple[str, ...]]:
+    """Compute severity ranking (higher = worse) and actionable tuning hints for a session."""
+    severity = 0.0
+    hints: list[str] = []
+
+    completed = rubrics["raven_task_completed"].value
+    completed_p = float(completed) if isinstance(completed, (int, float)) else 0.5
+    if completed_p < 0.5:
+        severity += (1.0 - completed_p) * 4.0
+        hints.append(
+            f"Low task completion ({completed_p:.2f}): inspect final error/termination and add guardrails or recovery."
+        )
+
+    regret = str(rubrics["raven_routing_regret"].value)
+    if regret == "under_routed_should_escalate":
+        severity += 3.5
+        hints.append(
+            f"Under-routed ({', '.join(telemetry.models) or 'unknown'}): lower escalation threshold or route to stronger coder."
+        )
+    elif regret == "over_routed_local_suffices":
+        severity += 2.5
+        hints.append(
+            f"Over-routed (${telemetry.total_cost_usd:.4f}): offload routine turns to local-llm / cheaper Pareto tier."
+        )
+
+    deleg = float(rubrics["raven_delegation_quality"].value)
+    if deleg <= 3.0:
+        severity += (5.0 - deleg) * 0.8
+        hints.append(f"Delegation quality {deleg:.2f}/5: tighten planner-vs-worker handoff to conserve planner quota.")
+
+    tool_eff = float(rubrics["raven_tool_efficiency"].value)
+    if tool_eff <= 3.0:
+        severity += (5.0 - tool_eff) * 0.8
+        hints.append(
+            f"Tool efficiency {tool_eff:.2f}/5: eliminate redundant tool loops, retries, or noisy shell probes."
+        )
+
+    mem = str(rubrics["raven_memory_helpfulness"].value)
+    if mem == "noisy":
+        severity += 1.5
+        hints.append("Noisy memory recall: tighten memory retrieval threshold or prune stale recalled entries.")
+
+    if not hints:
+        hints.append("Healthy trajectory — keep current routing and delegation settings.")
+    return round(severity, 3), tuple(hints)
+
+
+def parse_raven_response(
+    response: Mapping[str, Any],
+    telemetry: SessionTelemetry,
+    *,
+    model: str,
+) -> SessionEvalResult:
+    """Parse OpenRouter ``/api/v1/decisions`` response into typed 5-rubric scores."""
+    answers = response.get("answers")
+    if not isinstance(answers, Mapping):
+        raise ValueError("OpenRouter /api/v1/decisions response missing 'answers' object")
+
+    rubrics: dict[str, RavenRubricScore] = {}
+
+    # 1. raven_task_completed (noul -> 0..1 probability)
+    comp_ans = answers.get("raven_task_completed")
+    if not isinstance(comp_ans, Mapping) or _as_float(comp_ans.get("noul")) is None:
+        raise ValueError("Missing numeric 'noul' for raven_task_completed")
+    comp_val = round(min(1.0, max(0.0, float(comp_ans["noul"]))), 4)
+    rubrics["raven_task_completed"] = RavenRubricScore(
+        name="raven_task_completed",
+        data_type="NUMERIC",
+        value=comp_val,
+        confidence=_as_float(comp_ans.get("confidence")),
+        probabilities={"yes": comp_val, "no": round(1.0 - comp_val, 4)},
+        evidence_quotes=_extract_evidence_quotes(comp_ans),
+    )
+
+    # 2 & 5. Categorical choices
+    for name, valid_opts in (
+        ("raven_routing_regret", ROUTING_REGRET_OPTIONS),
+        ("raven_memory_helpfulness", MEMORY_HELPFULNESS_OPTIONS),
+    ):
+        ans = answers.get(name)
+        if not isinstance(ans, Mapping) or not isinstance(ans.get("choice"), str):
+            raise ValueError(f"Missing 'choice' for {name}")
+        choice = ans["choice"].strip()
+        if choice not in valid_opts:
+            raise ValueError(f"Unexpected choice {choice!r} for {name}")
+        rubrics[name] = RavenRubricScore(
+            name=name,
+            data_type="CATEGORICAL",
+            value=choice,
+            confidence=_as_float(ans.get("confidence")),
+            probabilities=_extract_probabilities(ans),
+            evidence_quotes=_extract_evidence_quotes(ans),
+        )
+
+    # 3 & 4. 5-level score rubrics: Raven-1 returns 0..4 expected value; map to 1.0..5.0 scale.
+    for name in ("raven_delegation_quality", "raven_tool_efficiency"):
+        ans = answers.get(name)
+        if not isinstance(ans, Mapping) or _as_float(ans.get("score")) is None:
+            raise ValueError(f"Missing numeric 'score' for {name}")
+        raw_score = float(ans["score"])
+        scaled = round(min(5.0, max(1.0, raw_score + 1.0)), 4)
+        rubrics[name] = RavenRubricScore(
+            name=name,
+            data_type="NUMERIC",
+            value=scaled,
+            confidence=_as_float(ans.get("confidence")),
+            probabilities=_extract_probabilities(ans),
+            evidence_quotes=_extract_evidence_quotes(ans),
+        )
+
+    raw_usage = response.get("usage")
+    usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+    input_tokens = _as_int(usage.get("input_tokens"))
+    cost_usd = round(max(0.0, _as_float(usage.get("cost")) or 0.0), 6)
+    served_model = str(response.get("model") or model)
+    severity, hints = compute_severity_and_hints(rubrics, telemetry)
+    return SessionEvalResult(
+        telemetry=telemetry,
+        model=served_model,
+        rubrics=rubrics,
+        input_tokens=input_tokens,
+        cost_usd=cost_usd,
+        severity=severity,
+        tuning_hints=hints,
+    )
+
+
+def _deterministic_score_id(trace_id: str, score_name: str) -> str:
+    digest = hashlib.sha256(f"{trace_id}:{score_name}".encode()).hexdigest()[:16]
+    return f"raven-{digest}"
+
+
+def _format_score_comment(rubric: RavenRubricScore, model: str) -> str:
+    parts = [f"model={model}"]
+    if rubric.confidence is not None:
+        parts.append(f"conf={rubric.confidence:.2f}")
+    if rubric.evidence_quotes:
+        parts.append(f'evidence="{rubric.evidence_quotes[0]}"')
+    comment = " | ".join(parts)
+    return comment[:500]
+
+
+def post_langfuse_scores(
+    base_url: str,
+    write_auth_b64: str,
+    result: SessionEvalResult,
+    *,
+    timeout_s: float = 15.0,
+) -> int:
+    """Write all 5 Raven-1 rubric scores back to Langfuse ``POST /api/public/scores``."""
+    url = f"{base_url.rstrip('/')}/api/public/scores"
+    headers = {"Authorization": f"Basic {write_auth_b64}"}
+    written = 0
+    for name in SCORE_NAMES:
+        rubric = result.rubrics[name]
+        body: dict[str, Any] = {
+            "id": _deterministic_score_id(result.telemetry.representative_trace_id, name),
+            "traceId": result.telemetry.representative_trace_id,
+            "name": name,
+            "value": rubric.value,
+            "dataType": rubric.data_type,
+            "comment": _format_score_comment(rubric, result.model),
+            "metadata": {
+                "session_id": result.telemetry.session_id,
+                "evaluator_model": result.model,
+                "confidence": rubric.confidence,
+                "probabilities": rubric.probabilities,
+            },
+        }
+        _http_json(url, method="POST", headers=headers, payload=body, timeout_s=timeout_s)
+        written += 1
+    return written
+
+
+def load_scorer_state(state_file: Path) -> dict[str, Any]:
+    """Load persisted scored-session state JSON from disk."""
+    if not state_file.exists():
+        return {"scored_sessions": {}}
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"scored_sessions": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("scored_sessions"), dict):
+        return {"scored_sessions": {}}
+    return data
+
+
+def save_scorer_state(state_file: Path, state: Mapping[str, Any]) -> None:
+    """Persist scored-session state JSON to disk."""
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps(dict(state), indent=2) + "\n", encoding="utf-8")
+
+
+def summarize_eval_results(results: Sequence[SessionEvalResult]) -> dict[str, Any]:
+    """Aggregate KPI distributions across evaluated sessions."""
+    n = len(results)
+    if n == 0:
+        return {
+            "sessions_scored": 0,
+            "completion_rate_pct": 0.0,
+            "mean_completion_prob": 0.0,
+            "mean_delegation_quality": 0.0,
+            "mean_tool_efficiency": 0.0,
+            "routing_regret_counts": {k: 0 for k in ROUTING_REGRET_OPTIONS},
+            "memory_helpfulness_counts": {k: 0 for k in MEMORY_HELPFULNESS_OPTIONS},
+            "total_raven_input_tokens": 0,
+            "total_raven_cost_usd": 0.0,
+        }
+    comp_probs = [float(r.rubrics["raven_task_completed"].value) for r in results]
+    completed_count = sum(1 for p in comp_probs if p >= 0.5)
+    deleg_vals = [float(r.rubrics["raven_delegation_quality"].value) for r in results]
+    tool_vals = [float(r.rubrics["raven_tool_efficiency"].value) for r in results]
+    regret_ctr = Counter(str(r.rubrics["raven_routing_regret"].value) for r in results)
+    mem_ctr = Counter(str(r.rubrics["raven_memory_helpfulness"].value) for r in results)
+    return {
+        "sessions_scored": n,
+        "completion_rate_pct": round((completed_count / n) * 100.0, 1),
+        "mean_completion_prob": round(sum(comp_probs) / n, 3),
+        "mean_delegation_quality": round(sum(deleg_vals) / n, 2),
+        "mean_tool_efficiency": round(sum(tool_vals) / n, 2),
+        "routing_regret_counts": {k: regret_ctr.get(k, 0) for k in ROUTING_REGRET_OPTIONS},
+        "memory_helpfulness_counts": {k: mem_ctr.get(k, 0) for k in MEMORY_HELPFULNESS_OPTIONS},
+        "total_raven_input_tokens": sum(r.input_tokens for r in results),
+        "total_raven_cost_usd": round(sum(r.cost_usd for r in results), 6),
+    }
+
+
+def render_digest_markdown(
+    results: Sequence[SessionEvalResult],
+    *,
+    model: str,
+    hours: float,
+    skipped_count: int,
+    failed_count: int,
+    dry_run: bool,
+) -> str:
+    """Render a daily Markdown digest with KPI summary and top 5 actionable sessions."""
+    summary = summarize_eval_results(results)
+    regret = summary["routing_regret_counts"]
+    mem = summary["memory_helpfulness_counts"]
+    lines = [
+        f"# Raven-1 Trajectory Evaluation Digest (last {hours:g}h)",
+        "",
+        f"- **Evaluator Model:** `{model}` | **Mode:** {'DRY-RUN (no Langfuse writes)' if dry_run else 'LIVE (scored to Langfuse)'}",
+        f"- **Sessions:** scored={summary['sessions_scored']}, skipped={skipped_count}, failed={failed_count}",
+        f"- **Eval Usage:** input_tokens={summary['total_raven_input_tokens']}, cost=${summary['total_raven_cost_usd']:.6f}",
+        "",
+        "## Aggregate Quality Metrics",
+        "",
+        f"- **Task Completion Rate (`>=0.5`):** {summary['completion_rate_pct']:.1f}% (mean prob: {summary['mean_completion_prob']:.3f})",
+        f"- **Delegation Quality (1-5):** mean **{summary['mean_delegation_quality']:.2f}**",
+        f"- **Tool Efficiency (1-5):** mean **{summary['mean_tool_efficiency']:.2f}**",
+        (
+            "- **Routing Regret:** "
+            f"appropriate={regret['appropriate']}, "
+            f"under_routed={regret['under_routed_should_escalate']}, "
+            f"over_routed={regret['over_routed_local_suffices']}"
+        ),
+        (
+            "- **Memory Helpfulness:** "
+            f"helpful={mem['helpful']}, neutral={mem['neutral']}, "
+            f"noisy={mem['noisy']}, not_applicable={mem['not_applicable']}"
+        ),
+    ]
+    if not results:
+        lines.extend(["", "_No new unscored sessions found in this window._"])
+        return "\n".join(lines)
+
+    top_issues = sorted(
+        results,
+        key=lambda r: (
+            -r.severity,
+            float(r.rubrics["raven_task_completed"].value),
+            r.telemetry.session_id,
+        ),
+    )[:5]
+
+    lines.extend(["", "## Top 5 Lowest-Scoring / Highest-Regret Sessions", ""])
+    for idx, res in enumerate(top_issues, start=1):
+        t = res.telemetry
+        comp = float(res.rubrics["raven_task_completed"].value)
+        reg = str(res.rubrics["raven_routing_regret"].value)
+        deleg = float(res.rubrics["raven_delegation_quality"].value)
+        tool = float(res.rubrics["raven_tool_efficiency"].value)
+        mhelp = str(res.rubrics["raven_memory_helpfulness"].value)
+        lines.append(
+            f"### {idx}. `{t.session_id}` (user=`{t.user_id}`, severity={res.severity:.2f}, traces={t.trace_count})"
+        )
+        lines.append(
+            f"- **Routing:** models=`{list(t.models)}` | cost=`${t.total_cost_usd:.5f}` | cache_hit=`{t.cache_hit_pct:.1f}%` | errors=`{t.error_count}`"
+        )
+        lines.append(
+            f"- **Scores:** completed=`{comp:.2f}` | regret=`{reg}` | delegation=`{deleg:.2f}/5` | "
+            f"tool_eff=`{tool:.2f}/5` | memory=`{mhelp}`"
+        )
+        ev_quotes: list[str] = []
+        for sname in SCORE_NAMES:
+            for quote in res.rubrics[sname].evidence_quotes:
+                ev_quotes.append(f"[{sname}] {quote}")
+                if len(ev_quotes) >= 3:
+                    break
+            if len(ev_quotes) >= 3:
+                break
+        if ev_quotes:
+            lines.append("- **Evidence Excerpts:**")
+            for q in ev_quotes:
+                lines.append(f"  - {q}")
+        lines.append("- **Tuning Hints:**")
+        for hint in res.tuning_hints:
+            lines.append(f"  - {hint}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip()
+
+
+def _load_alert_smtp_module(helper_path: Path = DEFAULT_ALERT_SMTP_PATH) -> Any:
+    if not helper_path.exists():
+        return None
+    spec = importlib.util.spec_from_file_location("alert_smtp", helper_path)
+    if spec is None or spec.loader is None:  # pragma: no cover - defensive importlib check
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def build_digest_email(
+    *,
+    subject: str,
+    text_body: str,
+    to_addr: str = DEFAULT_ALERT_EMAIL_TO,
+    from_addr: str = DEFAULT_ALERT_EMAIL_FROM,
+) -> EmailMessage:
+    """Build a plain-text + escaped-HTML digest EmailMessage."""
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = from_addr
+    msg["To"] = to_addr
+    msg.set_content(text_body)
+    escaped = html.escape(text_body)
+    msg.add_alternative(f"<html><body><pre>{escaped}</pre></body></html>", subtype="html")
+    return msg
+
+
+def send_digest_email(
+    *,
+    subject: str,
+    text_body: str,
+    to_addr: str = DEFAULT_ALERT_EMAIL_TO,
+    from_addr: str = DEFAULT_ALERT_EMAIL_FROM,
+    helper_path: Path = DEFAULT_ALERT_SMTP_PATH,
+) -> str:
+    """Send the daily trajectory digest email via host ``alert_smtp`` helper."""
+    helper = _load_alert_smtp_module(helper_path)
+    if helper is None:
+        raise RuntimeError(f"alert_smtp helper not found at {helper_path}")
+    msg = build_digest_email(subject=subject, text_body=text_body, to_addr=to_addr, from_addr=from_addr)
+    smtp_host = os.environ.get("SMTP_HOST", "smtp.free.fr")
+    smtp_port = int(os.environ.get("SMTP_PORT", "25"))
+    return str(helper.send_alert(msg, smtp_host, smtp_port, 30))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Construct CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Evaluate recent Langfuse agent trajectories with OpenRouter langchain/raven-1."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Evaluate trajectories and print digest without writing scores to Langfuse, updating state, or sending email.",
+    )
+    parser.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24).")
+    parser.add_argument("--limit", type=int, default=50, help="Maximum unscored sessions to evaluate (default: 50).")
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=120_000,
+        help="Maximum serialized trajectory characters per Raven-1 request (default: 120000).",
+    )
+    parser.add_argument(
+        "--model",
+        default="auto",
+        help="OpenRouter decision model (default: auto -> langchain/raven-1:free through 2026-12-31, then langchain/raven-1).",
+    )
+    parser.add_argument(
+        "--notify-email",
+        action="store_true",
+        help="Email the daily digest via host alert_smtp (skipped in --dry-run).",
+    )
+    parser.add_argument(
+        "--alert-to",
+        default=DEFAULT_ALERT_EMAIL_TO,
+        help=f"Recipient email for --notify-email (default: {DEFAULT_ALERT_EMAIL_TO}).",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report instead of Markdown.")
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=DEFAULT_STATE_FILE,
+        help=f"Path to scored-session state JSON (default: {DEFAULT_STATE_FILE}).",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=DEFAULT_ENV_FILE,
+        help=f"Path to .env file with Langfuse and OpenRouter keys (default: {DEFAULT_ENV_FILE}).",
+    )
+    parser.add_argument("--base-url", default=None, help="Langfuse base URL override (default: from .env / port 3001).")
+    parser.add_argument(
+        "--output", type=Path, default=None, help="Optional file path to also write the rendered report."
+    )
+    return parser
+
+
+def _result_to_dict(res: SessionEvalResult) -> dict[str, Any]:
+    return {
+        "session_id": res.telemetry.session_id,
+        "representative_trace_id": res.telemetry.representative_trace_id,
+        "user_id": res.telemetry.user_id,
+        "trace_count": res.telemetry.trace_count,
+        "models": list(res.telemetry.models),
+        "routes": list(res.telemetry.routes),
+        "error_count": res.telemetry.error_count,
+        "prompt_tokens": res.telemetry.prompt_tokens,
+        "cached_tokens": res.telemetry.cached_tokens,
+        "completion_tokens": res.telemetry.completion_tokens,
+        "cache_hit_pct": res.telemetry.cache_hit_pct,
+        "total_cost_usd": res.telemetry.total_cost_usd,
+        "evaluator_model": res.model,
+        "raven_input_tokens": res.input_tokens,
+        "raven_cost_usd": res.cost_usd,
+        "severity": res.severity,
+        "tuning_hints": list(res.tuning_hints),
+        "scores_written": res.scores_written,
+        "rubrics": {
+            name: {
+                "value": rub.value,
+                "data_type": rub.data_type,
+                "confidence": rub.confidence,
+                "probabilities": rub.probabilities,
+                "evidence_quotes": list(rub.evidence_quotes),
+            }
+            for name, rub in res.rubrics.items()
+        },
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.hours <= 0:
+        parser.error("--hours must be positive")
+    if args.limit <= 0:
+        parser.error("--limit must be positive")
+
+    env_vars = load_env_file(args.env_file) if args.env_file.exists() else {}
+    openrouter_key = _env_get(env_vars, "OPENROUTER_API_KEY")
+    if not openrouter_key:
+        print("Error: OPENROUTER_API_KEY is required in environment or --env-file.", file=sys.stderr)
+        return 2
+
+    try:
+        read_auth, write_auth = resolve_langfuse_auth(env_vars, dry_run=args.dry_run)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    base_url = resolve_langfuse_base_url(env_vars, args.base_url)
+    model = resolve_raven_model(args.model)
+    from_dt = datetime.now(UTC) - timedelta(hours=args.hours)
+    from_timestamp = from_dt.isoformat().replace("+00:00", "Z")
+
+    state = load_scorer_state(args.state_file)
+    scored_sessions: dict[str, Any] = dict(state.get("scored_sessions", {}))
+
+    traces = fetch_recent_traces(base_url, read_auth, from_timestamp=from_timestamp)
+    already_scored_traces = fetch_scored_trace_ids(base_url, read_auth, from_timestamp=from_timestamp)
+    sessions = group_traces_by_session(traces)
+
+    results: list[SessionEvalResult] = []
+    skipped_count = 0
+    failed_count = 0
+
+    for session_id, session_traces in sessions:
+        if len(results) >= args.limit:
+            break
+        if session_id in scored_sessions or any(
+            str(t.get("id") or "") in already_scored_traces for t in session_traces
+        ):
+            skipped_count += 1
+            continue
+
+        try:
+            details = [fetch_trace_detail(base_url, read_auth, str(t["id"])) for t in session_traces]
+            if any(trace_has_score(d, PRIMARY_SCORE_NAME) for d in details):
+                skipped_count += 1
+                continue
+            telemetry, trajectory = reconstruct_session_trajectory(session_id, details, max_chars=args.max_chars)
+            raw_resp = evaluate_trajectory_raven(trajectory, api_key=openrouter_key, model=model)
+            eval_res = parse_raven_response(raw_resp, telemetry, model=model)
+            written = 0
+            if not args.dry_run and write_auth is not None:
+                written = post_langfuse_scores(base_url, write_auth, eval_res)
+                scored_sessions[session_id] = {
+                    "trace_id": telemetry.representative_trace_id,
+                    "model": eval_res.model,
+                    "scored_at": datetime.now(UTC).isoformat(),
+                }
+            results.append(
+                SessionEvalResult(
+                    telemetry=eval_res.telemetry,
+                    model=eval_res.model,
+                    rubrics=eval_res.rubrics,
+                    input_tokens=eval_res.input_tokens,
+                    cost_usd=eval_res.cost_usd,
+                    severity=eval_res.severity,
+                    tuning_hints=eval_res.tuning_hints,
+                    scores_written=written,
+                )
+            )
+        except Exception as exc:
+            failed_count += 1
+            print(f"Warning: failed to evaluate session {session_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+    if not args.dry_run and results:
+        save_scorer_state(
+            args.state_file,
+            {"updated_at": datetime.now(UTC).isoformat(), "scored_sessions": scored_sessions},
+        )
+
+    markdown_report = render_digest_markdown(
+        results,
+        model=model,
+        hours=args.hours,
+        skipped_count=skipped_count,
+        failed_count=failed_count,
+        dry_run=args.dry_run,
+    )
+
+    emailed = False
+    if args.notify_email and not args.dry_run:
+        summary = summarize_eval_results(results)
+        host = socket.gethostname()
+        regret = summary["routing_regret_counts"]
+        subject = (
+            f"[{host}] Raven-1 Trajectory Digest: {summary['sessions_scored']} scored | "
+            f"complete {summary['completion_rate_pct']:.0f}% | "
+            f"regret under={regret['under_routed_should_escalate']} over={regret['over_routed_local_suffices']}"
+        )
+        send_digest_email(subject=subject, text_body=markdown_report, to_addr=args.alert_to)
+        emailed = True
+
+    if args.as_json:
+        output_text = json.dumps(
+            {
+                "model": model,
+                "hours": args.hours,
+                "dry_run": args.dry_run,
+                "skipped_count": skipped_count,
+                "failed_count": failed_count,
+                "emailed": emailed,
+                "summary": summarize_eval_results(results),
+                "sessions": [_result_to_dict(r) for r in results],
+            },
+            indent=2,
+        )
+    else:
+        output_text = markdown_report
+
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(output_text + "\n", encoding="utf-8")
+
+    print(output_text)
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

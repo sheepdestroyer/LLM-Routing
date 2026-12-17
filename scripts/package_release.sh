@@ -29,6 +29,7 @@ tar -czf "$OUTPUT_TAR" \
     scripts/langfuse_read_auth.py \
     scripts/efficiency_scorecard.py \
     scripts/sync_openrouter_pareto_allowlist.py \
+    scripts/score_trajectories_raven.py \
     .release_version \
     README.md
 

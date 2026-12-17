@@ -254,7 +254,17 @@ def test_pareto_frontier_guardrail_budget_and_email_helpers(tmp_path: Path, monk
     assert mod.guardrail_needs_update(cur_g, gm, desired_limit_usd=20.0, desired_reset_interval="monthly") is True
     assert mod.guardrail_needs_update(cur_g, gm, desired_limit_usd=10.0, desired_reset_interval="daily") is True
 
-    # Guardrail GET + PATCH
+    # Guardrail GET + PATCH + unavailable-model 400 retry
+    assert "langchain/raven-1:free" in mod.DEFAULT_GUARDRAIL_EXTRA_MODELS
+    assert "langchain/raven-1" in mod.DEFAULT_GUARDRAIL_EXTRA_MODELS
+    assert mod._parse_invalid_allowed_models('{"error":{"message":"Invalid allowed_models: langchain/raven-1"}}') == {
+        "langchain/raven-1"
+    }
+    assert mod._parse_invalid_allowed_models('{"error":"not-a-dict"}') == set()
+    assert mod._parse_invalid_allowed_models("[]") == set()
+    assert mod._parse_invalid_allowed_models("not-json-at-all") == set()
+    assert mod._parse_invalid_allowed_models("Invalid allowed_models: a/b, c/d") == {"a/b", "c/d"}
+
     with patch("urllib.request.urlopen", return_value=_FakeResponse({"data": {"id": "g1", "allowed_models": None}})):
         assert mod.get_guardrail("g1", "mgmt-key") == {"id": "g1", "allowed_models": None}
     with patch("urllib.request.urlopen", return_value=_FakeResponse({"id": "g2", "allowed_models": ["a"]})):
@@ -264,6 +274,41 @@ def test_pareto_frontier_guardrail_budget_and_email_helpers(tmp_path: Path, monk
             "id": "g3",
             "limit_usd": 10,
         }
+
+    import io
+    import urllib.error
+
+    def _http_err(code: int, body: str) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("https://or.test/g", code, "err", {}, io.BytesIO(body.encode("utf-8")))  # type: ignore[arg-type]
+
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[
+            _http_err(400, '{"error":{"message":"Invalid allowed_models: langchain/raven-1","code":400}}'),
+            _FakeResponse({"data": {"id": "g4", "allowed_models": ["langchain/raven-1:free"]}}),
+        ],
+    ):
+        assert mod.patch_guardrail_allowed_models(
+            "g4", ["langchain/raven-1:free", "langchain/raven-1"], "mgmt-key"
+        ) == {"id": "g4", "allowed_models": ["langchain/raven-1:free"]}
+
+    with patch("urllib.request.urlopen", side_effect=_http_err(500, "boom")):
+        with pytest.raises(urllib.error.HTTPError):
+            mod.patch_guardrail_allowed_models("g5", ["a"], "mgmt-key")
+
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_http_err(400, '{"error":{"message":"Invalid allowed_models: a","code":400}}'),
+    ):
+        with pytest.raises(urllib.error.HTTPError):
+            mod.patch_guardrail_allowed_models("g6", ["a"], "mgmt-key")
+
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=_http_err(400, '{"error":{"message":"Some other bad request","code":400}}'),
+    ):
+        with pytest.raises(urllib.error.HTTPError):
+            mod.patch_guardrail_allowed_models("g7", ["a", "b"], "mgmt-key")
 
     # Budget fetch & threshold crossing
     keys_payload = {

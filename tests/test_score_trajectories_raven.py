@@ -1,0 +1,712 @@
+"""Unit tests for scripts/score_trajectories_raven.py (100% statement + branch coverage)."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import score_trajectories_raven as mod
+
+
+class _FakeResponse:
+    def __init__(self, payload: object) -> None:
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+def _sample_raven_response(
+    *,
+    noul: float = 0.94,
+    regret: str = "appropriate",
+    deleg: float = 3.8,
+    tool: float = 3.9,
+    memory: str = "not_applicable",
+) -> dict:
+    return {
+        "model": "langchain/raven-1-20261208",
+        "answers": {
+            "raven_task_completed": {
+                "type": "noul",
+                "noul": noul,
+                "confidence": 0.91,
+                "evidence": [
+                    {"text": "All 40 tests passed cleanly.", "score": 0.92},
+                    {"text": "All 40 tests passed cleanly.", "score": 0.85},
+                    {"text": "X" * 260, "score": 0.70},
+                    {"text": "Third lower-priority quote", "score": 0.40},
+                ],
+            },
+            "raven_routing_regret": {
+                "type": "choice",
+                "choice": regret,
+                "confidence": 0.88,
+                "probabilities": {
+                    "appropriate": 0.88,
+                    "under_routed_should_escalate": 0.05,
+                    "over_routed_local_suffices": 0.07,
+                    "bad_prob": "nan-ish",
+                },
+                "evidence": [{"text": "models=[local-llm] completed cleanly", "score": 0.81}],
+            },
+            "raven_delegation_quality": {
+                "type": "score",
+                "score": deleg,
+                "confidence": 0.87,
+                "probabilities": {"0": 0.01, "4": 0.9},
+                "evidence": [{"text": "Worker handled implementation directly", "score": 0.75}],
+            },
+            "raven_tool_efficiency": {
+                "type": "score",
+                "score": tool,
+                "confidence": 0.9,
+                "probabilities": {"4": 0.92},
+                "evidence": [{"text": "Single pytest invocation succeeded", "score": 0.89}],
+            },
+            "raven_memory_helpfulness": {
+                "type": "choice",
+                "choice": memory,
+                "confidence": 0.95,
+                "probabilities": {"not_applicable": 0.95},
+                "evidence": [],
+            },
+        },
+        "usage": {"input_tokens": 512, "output_tokens": 0, "cost": 0.0},
+    }
+
+
+def _sample_trace_detail(
+    trace_id: str = "tr-1",
+    *,
+    session_id: str = "sess-1",
+    ts: str = "2026-12-17T20:00:00Z",
+    user_id: str = "boy-hermes",
+    messages: list | None = None,
+    output: object = None,
+    scores: list | None = None,
+) -> dict:
+    return {
+        "id": trace_id,
+        "sessionId": session_id,
+        "timestamp": ts,
+        "userId": user_id,
+        "totalCost": 0.0,
+        "scores": scores or [],
+        "observations": [
+            {
+                "id": f"obs-raw-{trace_id}",
+                "type": "SPAN",
+                "name": "raw_gen_ai_request",
+                "startTime": ts,
+            },
+            {
+                "id": f"obs-triage-{trace_id}",
+                "type": "SPAN",
+                "name": "triage-route/stage-coding",
+                "startTime": ts,
+                "output": {"route": "coding", "model": "openrouter-auto-code"},
+            },
+            {
+                "id": f"obs-gen-{trace_id}",
+                "type": "GENERATION",
+                "name": "litellm_request",
+                "model": "openrouter-auto-code",
+                "level": "DEFAULT",
+                "startTime": ts,
+                "usageDetails": {"input": 100, "output": 50, "total": 250, "input_cached_tokens": 100},
+                "calculatedTotalCost": 0.0012,
+                "input": messages
+                if messages is not None
+                else [
+                    {"role": "system", "content": "You are a helpful coding agent."},
+                    {"role": "user", "content": "Fix the bug in router.py"},
+                ],
+                "output": output
+                if output is not None
+                else {"role": "assistant", "content": "Fixed router.py and verified tests pass."},
+            },
+        ],
+    }
+
+
+def test_model_auth_base_url_and_http_helpers(monkeypatch):
+    # Model auto-switching around 2027-01-01 UTC
+    assert mod.resolve_raven_model("auto", now_utc=datetime(2026, 12, 31, 23, 59, tzinfo=UTC)) == (
+        "langchain/raven-1:free"
+    )
+    assert mod.resolve_raven_model("auto", now_utc=datetime(2026, 12, 17, 12, 0)) == "langchain/raven-1:free"
+    assert mod.resolve_raven_model("auto", now_utc=datetime(2027, 1, 1, 0, 0, tzinfo=UTC)) == "langchain/raven-1"
+    assert mod.resolve_raven_model("custom/raven-test") == "custom/raven-test"
+
+    for key in (
+        "LANGFUSE_READ_PUBLIC_KEY",
+        "LANGFUSE_READ_SECRET_KEY",
+        "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
+        "LANGFUSE_INIT_PROJECT_SECRET_KEY",
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "LANGFUSE_HOST",
+        "LANGFUSE_WEB_PORT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Auth resolution combinations
+    with pytest.raises(ValueError, match="read credentials missing"):
+        mod.resolve_langfuse_auth({})
+
+    r_only = {"LANGFUSE_READ_PUBLIC_KEY": "pk-r", "LANGFUSE_READ_SECRET_KEY": "sk-r"}
+    with pytest.raises(ValueError, match="write credentials missing"):
+        mod.resolve_langfuse_auth(r_only, dry_run=False)
+    ra, wa = mod.resolve_langfuse_auth(r_only, dry_run=True)
+    assert ra and wa is None
+
+    both = {
+        **r_only,
+        "LANGFUSE_PUBLIC_KEY": "pk-w",
+        "LANGFUSE_SECRET_KEY": "sk-w",
+    }
+    ra2, wa2 = mod.resolve_langfuse_auth(both, dry_run=False)
+    assert ra2 != wa2 and wa2 is not None
+
+    init_only = {
+        "LANGFUSE_INIT_PROJECT_PUBLIC_KEY": "pk-i",
+        "LANGFUSE_INIT_PROJECT_SECRET_KEY": "sk-i",
+    }
+    ra3, wa3 = mod.resolve_langfuse_auth(init_only, dry_run=False)
+    assert ra3 == wa3
+
+    # Base URL resolution
+    assert mod.resolve_langfuse_base_url({}, explicit="http://custom:4000/") == "http://custom:4000"
+    assert mod.resolve_langfuse_base_url({"LANGFUSE_HOST": "https://lf.local/"}) == "https://lf.local"
+    assert mod.resolve_langfuse_base_url({"LANGFUSE_WEB_PORT": "3002"}) == "http://127.0.0.1:3002"
+    assert mod.resolve_langfuse_base_url({}) == "http://127.0.0.1:3001"
+
+    # HTTP & paginated Langfuse fetches
+    with patch("urllib.request.urlopen", return_value=_FakeResponse(["bad"])):
+        with pytest.raises(ValueError, match="JSON object"):
+            mod._http_json("http://lf.test/x")
+
+    page1 = {"data": [{"id": "t1"}, "skip", {"no_id": True}], "meta": {"totalPages": 2}}
+    page2 = {"data": [{"id": "t2"}], "meta": {"totalPages": 2}}
+    with patch("urllib.request.urlopen", side_effect=[_FakeResponse(page1), _FakeResponse(page2)]):
+        got = mod.fetch_recent_traces("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z")
+        assert [t["id"] for t in got] == ["t1", "t2"]
+
+    with patch("urllib.request.urlopen", return_value=_FakeResponse({"data": []})):
+        assert mod.fetch_recent_traces("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z") == []
+    with patch("urllib.request.urlopen", return_value=_FakeResponse(page1)):
+        got_cap = mod.fetch_recent_traces("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z", max_pages=1)
+        assert [t["id"] for t in got_cap] == ["t1"]
+
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=[
+            _FakeResponse({"data": [{"traceId": "t1"}, "bad", {}], "meta": {"totalPages": 2}}),
+            _FakeResponse({"data": [{"traceId": "t2"}], "meta": {"totalPages": 2}}),
+        ],
+    ):
+        assert mod.fetch_scored_trace_ids("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z") == {
+            "t1",
+            "t2",
+        }
+
+    with patch("urllib.request.urlopen", return_value=_FakeResponse({"data": []})):
+        assert mod.fetch_scored_trace_ids("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z") == set()
+    with patch(
+        "urllib.request.urlopen",
+        return_value=_FakeResponse({"data": [{"traceId": "t1"}], "meta": {"totalPages": 2}}),
+    ):
+        assert mod.fetch_scored_trace_ids(
+            "http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z", max_pages=1
+        ) == {"t1"}
+
+    with patch("urllib.request.urlopen", return_value=_FakeResponse({"id": "t1", "observations": []})):
+        assert mod.fetch_trace_detail("http://lf.test", "auth", "t1")["id"] == "t1"
+
+
+def test_grouping_normalization_truncation_and_reconstruction():
+    # Group traces by session (newest first, traces oldest first inside session)
+    grouped = mod.group_traces_by_session(
+        [
+            {"id": "", "sessionId": "ignored"},
+            {"id": "t2", "sessionId": "s1", "timestamp": "2026-12-17T12:00:00Z"},
+            {"id": "t1", "sessionId": "s1", "timestamp": "2026-12-17T11:00:00Z"},
+            {"id": "t3", "sessionId": None, "timestamp": "2026-12-17T13:00:00Z"},
+        ]
+    )
+    assert grouped[0][0] == "trace:t3"
+    assert grouped[1][0] == "s1"
+    assert [t["id"] for t in grouped[1][1]] == ["t1", "t2"]
+
+    # Primitive helpers
+    assert mod._as_int(True) == 0
+    assert mod._as_int("bad") == 0
+    assert mod._as_int(-5) == 0
+    assert mod._as_int("42") == 42
+    assert mod._as_float(True) is None
+    assert mod._as_float("bad") is None
+    assert mod._as_float(float("inf")) is None
+    assert mod._as_float("1.5") == 1.5
+
+    assert mod._stringify_content(None) == ""
+    assert mod._stringify_content(["a", {"text": "b"}, {"k": 1}, 99]) == 'a\nb\n{"k": 1}\n99'
+    assert mod._stringify_content({"x": 2}) == '{"x": 2}'
+    assert mod._stringify_content(123) == "123"
+
+    # Message & tool call normalization
+    ctr = [0]
+    pending: list[str] = []
+    assert mod._normalize_tool_calls("not-a-list", ctr) == []
+    assert mod._normalize_tool_calls(["skip", {"name": "bash", "arguments": {"cmd": "ls"}}], ctr) == [
+        {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd": "ls"}'}}
+    ]
+
+    msgs = mod._normalize_messages(
+        [
+            "skip-non-dict",
+            {"role": "human", "content": "hi"},
+            {"role": "ai", "content": ""},  # dropped empty assistant
+            {"role": "weird", "content": "mapped-to-user"},
+            {"type": "function_call", "name": "read", "arguments": {"path": "a.py"}},
+            {"role": "tool", "content": ""},  # pops pending call_2
+            {"role": "tool", "content": "orphan"},  # synthesizes call_3
+            {
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [{"id": "explicit_1", "function": {"name": "ls", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "explicit_1", "content": "ok"},
+            {"role": "tool", "tool_call_id": "untracked_99", "content": "ok2"},
+            {"role": "user", "content": ""},  # dropped empty user
+        ],
+        ctr,
+        pending,
+    )
+    assert msgs[0] == {"role": "user", "content": "hi"}
+    assert msgs[1] == {"role": "user", "content": "mapped-to-user"}
+    assert msgs[2]["tool_calls"][0]["id"] == "call_2"
+    assert msgs[3] == {"role": "tool", "tool_call_id": "call_2", "content": "(empty)"}
+    assert msgs[4] == {"role": "tool", "tool_call_id": "call_3", "content": "orphan"}
+    assert msgs[6] == {"role": "tool", "tool_call_id": "explicit_1", "content": "ok"}
+
+    # List of function_calls + dict wrappers + plain outputs
+    assert mod._normalize_messages(None, ctr, pending) == []
+    fc_msgs = mod._normalize_messages([{"type": "function_call", "name": "f", "arguments": {}}], ctr, pending)
+    assert fc_msgs[0]["role"] == "assistant" and len(fc_msgs[0]["tool_calls"]) == 1
+    assert mod._normalize_messages({"messages": [{"role": "user", "content": "nested"}]}, ctr, pending) == [
+        {"role": "user", "content": "nested"}
+    ]
+    assert mod._normalize_messages({"role": "assistant", "content": "single"}, ctr, pending) == [
+        {"role": "assistant", "content": "single"}
+    ]
+    assert mod._normalize_messages({"role": "assistant", "content": ""}, ctr, pending) == []
+    assert mod._normalize_messages({"plain": "dict"}, ctr, pending) == [
+        {"role": "user", "content": '{"plain": "dict"}'}
+    ]
+    assert mod._normalize_messages("plain text", ctr, pending) == [{"role": "user", "content": "plain text"}]
+    assert mod._normalize_messages("   ", ctr, pending) == []
+
+    assert mod._extract_output_messages(None, ctr, pending) == []
+    assert mod._extract_output_messages("done", ctr, pending) == [{"role": "assistant", "content": "done"}]
+    assert mod._extract_output_messages({"role": "assistant", "content": "ok"}, ctr, pending) == [
+        {"role": "assistant", "content": "ok"}
+    ]
+    assert mod._first_user_fingerprint([{"role": "system", "content": "s"}]) is None
+
+    # Truncation: under budget, pass 1 (per-msg + tool_calls), pass 2 (with/without user & ultra-tight head)
+    short = [{"role": "system", "content": "meta"}, {"role": "user", "content": "hello"}]
+    assert mod.truncate_trajectory_messages(short, max_chars=5000) == short
+    assert mod._clip_middle("short", 100) == "short"
+
+    pass1 = [
+        {"role": "system", "content": "meta"},
+        {"role": "user", "content": "A" * 2500},
+        {
+            "role": "assistant",
+            "content": "ok",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "B" * 2500}},
+                {"id": "c2", "type": "function", "function": {"name": "ls", "arguments": "{}"}},
+            ],
+        },
+    ]
+    t1 = mod.truncate_trajectory_messages(pass1, max_chars=2500)
+    assert "[truncated" in t1[1]["content"]
+    assert "[truncated" in t1[2]["tool_calls"][0]["function"]["arguments"]
+
+    pass2 = [
+        {"role": "system", "content": "S" * 300},
+        {"role": "user", "content": "U" * 300},
+        *[{"role": "assistant", "content": f"turn {i} " + ("Z" * 300)} for i in range(15)],
+    ]
+    t2 = mod.truncate_trajectory_messages(pass2, max_chars=2000)
+    assert any("omitted for max_chars budget" in str(m.get("content")) for m in t2)
+    assert len(t2) >= 4
+
+    pass2_no_user = [
+        {"role": "system", "content": "S" * 2100},
+        *[{"role": "assistant", "content": f"a {i} " + ("Y" * 200)} for i in range(3)],
+    ]
+    t2_nu = mod.truncate_trajectory_messages(pass2_no_user, max_chars=2000)
+    assert len(t2_nu[0]["content"]) < 2100
+
+    # Pass 2 where remaining is empty (single oversized system message) -> hits len(tail) == len(remaining)
+    t2_single = mod.truncate_trajectory_messages([{"role": "system", "content": "S" * 2200}], max_chars=2000)
+    assert len(t2_single) == 1 and len(t2_single[0]["content"]) < 2200
+
+    # trace_has_score
+    assert mod.trace_has_score({"scores": None}) is False
+    assert mod.trace_has_score({"scores": [{"name": "other"}]}) is False
+    assert mod.trace_has_score({"scores": [{"name": "raven_task_completed"}]}) is True
+
+    # Full multi-trace reconstruction: cumulative history replacement, billed score cost, ERROR level, fallback & empty
+    tr1 = _sample_trace_detail("t1", ts="2026-12-17T20:00:00Z")
+    tr1["scores"] = [{"name": "openrouter_billed_cost_usd", "value": 0.005}]
+    tr2 = _sample_trace_detail(
+        "t2",
+        ts="2026-12-17T20:01:00Z",
+        messages=[
+            {"role": "system", "content": "You are a helpful coding agent."},
+            {"role": "user", "content": "Fix the bug in router.py"},
+            {"role": "assistant", "content": "Inspecting"},
+            {"role": "tool", "tool_call_id": "c1", "content": "diff"},
+        ],
+        output={"role": "assistant", "content": "All done!"},
+    )
+    # Add an error span + non-triage span + total==in+out generation + empty generation
+    tr2["observations"].extend(
+        [
+            {"id": "err1", "type": "SPAN", "name": "tool-err", "level": "ERROR", "startTime": "2026-12-17T20:01:01Z"},
+            {
+                "id": "triage-empty",
+                "type": "SPAN",
+                "name": "triage-plain",
+                "output": "plain-str",
+                "startTime": "2026-12-17T20:01:02Z",
+            },
+            {
+                "id": "triage-dict-empty",
+                "type": "SPAN",
+                "name": "triage-nodata",
+                "output": {"other": 1},
+                "startTime": "2026-12-17T20:01:02.5Z",
+            },
+            {
+                "id": "gen-empty",
+                "type": "GENERATION",
+                "name": "litellm_request",
+                "model": None,
+                "startTime": "2026-12-17T20:01:03Z",
+                "usageDetails": {"input": 100, "output": 50, "total": 150, "cached_tokens": 40},
+                "input": None,
+                "output": None,
+            },
+            {
+                "id": "gen-local",
+                "type": "GENERATION",
+                "name": "litellm_request",
+                "model": "local-llm",
+                "startTime": "2026-12-17T20:01:04Z",
+                "usageDetails": {},
+                "input": None,
+                "output": None,
+            },
+        ]
+    )
+    # Third trace with no generation observations -> falls back to trace.input / trace.output
+    tr3 = {
+        "id": "t3",
+        "sessionId": "sess-1",
+        "timestamp": "2026-12-17T20:02:00Z",
+        "userId": "boy-hermes",
+        "input": "Final check",
+        "output": "Verified",
+        "observations": [],
+        "scores": [{"name": "other_score", "value": 1.0}, {"name": "openrouter_billed_cost_usd", "value": 0.0}],
+    }
+    telem, traj = mod.reconstruct_session_trajectory("sess-1", [tr2, tr1, tr3])
+    assert telem.representative_trace_id == "t3"
+    assert telem.error_count == 1
+    assert telem.total_cost_usd == round(0.005 + 0.0012, 6)
+    assert "openrouter-auto-code" in telem.models and "local-llm" in telem.models
+    assert "coding" in telem.routes
+    assert traj[0]["role"] == "system" and "Session telemetry summary" in traj[0]["content"]
+    assert any(m.get("content") == "All done!" for m in traj)
+    assert any(m.get("content") == "Verified" for m in traj)
+
+    # Completely empty trace produces synthetic user message
+    empty_telem, empty_traj = mod.reconstruct_session_trajectory(
+        "sess-empty",
+        [{"id": "te", "timestamp": "2026-12-17T20:00:00Z", "observations": []}],
+    )
+    assert empty_telem.prompt_tokens == 0 and empty_telem.cache_hit_pct == 0.0
+    assert empty_traj[-1]["role"] == "user" and "Empty trajectory" in empty_traj[-1]["content"]
+
+
+def test_raven_eval_parsing_severity_scoring_state_report_and_email(tmp_path: Path, monkeypatch):
+    telem, traj = mod.reconstruct_session_trajectory("sess-ok", [_sample_trace_detail("t-ok")])
+
+    with patch("urllib.request.urlopen", return_value=_FakeResponse(_sample_raven_response())) as mock_open:
+        raw = mod.evaluate_trajectory_raven(traj, api_key="or-key", model="langchain/raven-1:free")
+        assert raw["model"] == "langchain/raven-1-20261208"
+        assert mock_open.called
+
+    # Healthy parsed result
+    res_ok = mod.parse_raven_response(raw, telem, model="langchain/raven-1:free")
+    assert res_ok.rubrics["raven_task_completed"].value == 0.94
+    assert res_ok.rubrics["raven_delegation_quality"].value == 4.8
+    assert res_ok.rubrics["raven_tool_efficiency"].value == 4.9
+    assert res_ok.severity == 0.0
+    assert "Healthy trajectory" in res_ok.tuning_hints[0]
+    assert len(res_ok.rubrics["raven_task_completed"].evidence_quotes) == 2
+    assert res_ok.rubrics["raven_task_completed"].evidence_quotes[1].endswith("...")
+
+    # Under-routed, low completion, low delegation, low tool efficiency, noisy memory
+    bad_raw = _sample_raven_response(
+        noul=0.15,
+        regret="under_routed_should_escalate",
+        deleg=1.0,
+        tool=1.5,
+        memory="noisy",
+    )
+    res_bad = mod.parse_raven_response(bad_raw, telem, model="langchain/raven-1:free")
+    assert res_bad.severity > 8.0
+    assert len(res_bad.tuning_hints) == 5
+
+    # Over-routed regret branch
+    over_raw = _sample_raven_response(regret="over_routed_local_suffices", deleg=4.0, tool=4.0)
+    res_over = mod.parse_raven_response(over_raw, telem, model="langchain/raven-1:free")
+    assert any("Over-routed" in h for h in res_over.tuning_hints)
+
+    # Error parsing branches
+    with pytest.raises(ValueError, match="missing 'answers'"):
+        mod.parse_raven_response({}, telem, model="m")
+    with pytest.raises(ValueError, match="raven_task_completed"):
+        mod.parse_raven_response({"answers": {"raven_task_completed": {}}}, telem, model="m")
+    with pytest.raises(ValueError, match="Missing 'choice'"):
+        mod.parse_raven_response({"answers": {"raven_task_completed": {"noul": 0.5}}}, telem, model="m")
+    with pytest.raises(ValueError, match="Unexpected choice"):
+        mod.parse_raven_response(
+            {
+                "answers": {
+                    "raven_task_completed": {"noul": 0.5},
+                    "raven_routing_regret": {"choice": "bogus"},
+                }
+            },
+            telem,
+            model="m",
+        )
+    with pytest.raises(ValueError, match="Missing numeric 'score'"):
+        mod.parse_raven_response(
+            {
+                "answers": {
+                    "raven_task_completed": {"noul": 0.5},
+                    "raven_routing_regret": {"choice": "appropriate"},
+                    "raven_memory_helpfulness": {"choice": "neutral"},
+                    "raven_delegation_quality": {},
+                }
+            },
+            telem,
+            model="m",
+        )
+
+    assert mod._extract_evidence_quotes({"evidence": "bad"}) == ()
+    assert mod._extract_probabilities({"probabilities": "bad"}) == {}
+
+    # Posting scores back to Langfuse
+    posted: list[dict] = []
+
+    def _capture_post(url: str, *, method: str = "GET", headers=None, payload=None, timeout_s: float = 15.0):
+        posted.append({"url": url, "method": method, "payload": payload})
+        return {"id": payload["id"]}
+
+    with patch.object(mod, "_http_json", side_effect=_capture_post):
+        written = mod.post_langfuse_scores("http://lf.test", "write-auth", res_ok)
+    assert written == 5
+    assert [p["payload"]["name"] for p in posted] == list(mod.SCORE_NAMES)
+    assert mod._format_score_comment(mod.RavenRubricScore("x", "NUMERIC", 1.0, None, {}, ()), "m") == "model=m"
+
+    # State load/save edge cases
+    sf = tmp_path / "sub" / "state.json"
+    assert mod.load_scorer_state(sf) == {"scored_sessions": {}}
+    mod.save_scorer_state(sf, {"scored_sessions": {"s1": {"trace_id": "t1"}}})
+    assert mod.load_scorer_state(sf)["scored_sessions"]["s1"]["trace_id"] == "t1"
+    sf.write_text("not-json", encoding="utf-8")
+    assert mod.load_scorer_state(sf) == {"scored_sessions": {}}
+    sf.write_text('{"scored_sessions": []}', encoding="utf-8")
+    assert mod.load_scorer_state(sf) == {"scored_sessions": {}}
+
+    # Digest summary & Markdown rendering (empty + populated with >3 quotes + zero quotes)
+    empty_md = mod.render_digest_markdown(
+        [], model="langchain/raven-1:free", hours=24, skipped_count=2, failed_count=0, dry_run=True
+    )
+    assert "No new unscored sessions" in empty_md
+
+    no_ev_raw = _sample_raven_response()
+    for ans in no_ev_raw["answers"].values():
+        ans["evidence"] = []
+    res_no_ev = mod.parse_raven_response(no_ev_raw, telem, model="langchain/raven-1:free")
+    full_md = mod.render_digest_markdown(
+        [res_ok, res_bad, res_over, res_no_ev],
+        model="langchain/raven-1:free",
+        hours=48,
+        skipped_count=1,
+        failed_count=1,
+        dry_run=False,
+    )
+    assert "Top 5 Lowest-Scoring / Highest-Regret Sessions" in full_md
+    assert "Evidence Excerpts" in full_md
+    assert "Tuning Hints" in full_md
+
+    # Email helper loading & sending
+    assert mod._load_alert_smtp_module(tmp_path / "missing.py") is None
+    with pytest.raises(RuntimeError, match="alert_smtp helper not found"):
+        mod.send_digest_email(subject="s", text_body="b", helper_path=tmp_path / "missing.py")
+
+    fake_helper = tmp_path / "fake_alert_smtp.py"
+    fake_helper.write_text(
+        "def send_alert(msg, host, port, timeout):\n    return f'{host}:{port}:{msg[\"Subject\"]}'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SMTP_HOST", "smtp.test")
+    monkeypatch.setenv("SMTP_PORT", "2525")
+    assert mod.send_digest_email(subject="Digest", text_body="Body <ok>", helper_path=fake_helper) == (
+        "smtp.test:2525:Digest"
+    )
+
+
+def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, capsys, monkeypatch):
+    for key in (
+        "OPENROUTER_API_KEY",
+        "LANGFUSE_READ_PUBLIC_KEY",
+        "LANGFUSE_READ_SECRET_KEY",
+        "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
+        "LANGFUSE_INIT_PROJECT_SECRET_KEY",
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # CLI validation errors
+    with pytest.raises(SystemExit):
+        mod.main(["--hours", "0"])
+    with pytest.raises(SystemExit):
+        mod.main(["--limit", "0"])
+
+    missing_env = tmp_path / "missing.env"
+    assert mod.main(["--env-file", str(missing_env)]) == 2
+    assert "OPENROUTER_API_KEY is required" in capsys.readouterr().err
+
+    env_no_lf = tmp_path / "no_lf.env"
+    env_no_lf.write_text("OPENROUTER_API_KEY=or-123\n", encoding="utf-8")
+    assert mod.main(["--env-file", str(env_no_lf)]) == 2
+    assert "Langfuse read credentials missing" in capsys.readouterr().err
+
+    env_full = tmp_path / "full.env"
+    env_full.write_text(
+        "OPENROUTER_API_KEY=or-123\n"
+        "LANGFUSE_READ_PUBLIC_KEY=pk-r\nLANGFUSE_READ_SECRET_KEY=sk-r\n"
+        "LANGFUSE_PUBLIC_KEY=pk-w\nLANGFUSE_SECRET_KEY=sk-w\n",
+        encoding="utf-8",
+    )
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"scored_sessions": {"sess-state": {"trace_id": "t0"}}}), encoding="utf-8")
+
+    traces_list = [
+        {"id": "t0", "sessionId": "sess-state", "timestamp": "2026-12-17T22:00:00Z"},
+        {"id": "t1", "sessionId": "sess-lf-pre", "timestamp": "2026-12-17T21:00:00Z"},
+        {"id": "t2", "sessionId": "sess-detail-scored", "timestamp": "2026-12-17T20:00:00Z"},
+        {"id": "t3", "sessionId": "sess-fail", "timestamp": "2026-12-17T19:00:00Z"},
+        {"id": "t4", "sessionId": "sess-good", "timestamp": "2026-12-17T18:00:00Z"},
+        {"id": "t5", "sessionId": "sess-limit-cut", "timestamp": "2026-12-17T17:00:00Z"},
+    ]
+
+    def _fake_detail(_base: str, _auth: str, tid: str):
+        if tid == "t2":
+            return _sample_trace_detail(
+                "t2", session_id="sess-detail-scored", scores=[{"name": "raven_task_completed"}]
+            )
+        if tid == "t3":
+            raise RuntimeError("transient network error")
+        return _sample_trace_detail(tid, session_id="sess-good")
+
+    emailed: list[dict] = []
+    out_file = tmp_path / "report.json"
+
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=traces_list),
+        patch.object(mod, "fetch_scored_trace_ids", return_value={"t1"}),
+        patch.object(mod, "fetch_trace_detail", side_effect=_fake_detail),
+        patch.object(mod, "evaluate_trajectory_raven", return_value=_sample_raven_response()),
+        patch.object(mod, "post_langfuse_scores", return_value=5) as mock_post,
+        patch.object(mod, "send_digest_email", side_effect=lambda **kw: emailed.append(kw) or "ok"),
+    ):
+        rc = mod.main(
+            [
+                "--env-file",
+                str(env_full),
+                "--state-file",
+                str(state_file),
+                "--limit",
+                "1",
+                "--notify-email",
+                "--json",
+                "--output",
+                str(out_file),
+            ]
+        )
+    assert rc == 0
+    assert mock_post.call_count == 1
+    assert len(emailed) == 1
+    captured = capsys.readouterr()
+    assert "failed to evaluate session sess-fail" in captured.err
+    payload = json.loads(captured.out)
+    assert payload["skipped_count"] == 3
+    assert payload["failed_count"] == 1
+    assert payload["emailed"] is True
+    assert payload["summary"]["sessions_scored"] == 1
+    assert payload["sessions"][0]["scores_written"] == 5
+    assert out_file.exists()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "sess-good" in saved["scored_sessions"]
+
+    # Dry-run with Markdown output, no writes, no state change, no email
+    state_before = state_file.read_text(encoding="utf-8")
+    with (
+        patch.object(
+            mod,
+            "fetch_recent_traces",
+            return_value=[{"id": "t9", "sessionId": "sess-dry", "timestamp": "2026-12-17T22:00:00Z"}],
+        ),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+        patch.object(mod, "fetch_trace_detail", return_value=_sample_trace_detail("t9", session_id="sess-dry")),
+        patch.object(mod, "evaluate_trajectory_raven", return_value=_sample_raven_response()),
+        patch.object(mod, "post_langfuse_scores") as mock_post_dry,
+        patch.object(mod, "send_digest_email") as mock_mail_dry,
+    ):
+        rc2 = mod.main(
+            [
+                "--dry-run",
+                "--notify-email",
+                "--env-file",
+                str(env_full),
+                "--state-file",
+                str(state_file),
+            ]
+        )
+    assert rc2 == 0
+    assert mock_post_dry.call_count == 0
+    assert mock_mail_dry.call_count == 0
+    assert state_file.read_text(encoding="utf-8") == state_before
+    assert "DRY-RUN" in capsys.readouterr().out
