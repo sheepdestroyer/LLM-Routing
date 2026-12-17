@@ -1,24 +1,21 @@
 {
-  "_source": "Artificial Analysis Intelligence Index (AAII) — https://artificialanalysis.ai/models",
-  "_updated": "2026-12-17T21:00:00Z",
-  "_note": "Curated paid-model AAII scores (0-100 scale) keyed by canonical OpenRouter model ID. Optionally refreshed dynamically from Artificial Analysis API when ARTIFICIAL_ANALYSIS_API_KEY is configured.",
+  "_source": "Artificial Analysis Intelligence Index v5 — https://artificialanalysis.ai/api/v2/language/models/free",
+  "_updated": "2026-12-17T22:35:00Z",
+  "_note": "Fallback paid-model AAII v5 scores keyed by canonical OpenRouter model ID. Automatically refreshed and expanded with newly released models from Artificial Analysis V2 API when ARTIFICIAL_ANALYSIS_API_KEY is configured.",
   "scores": {
     "meta/muse-ember-1.1": 41.0,
+    "deepseek/deepseek-v4.1-flash": 41.0,
     "deepseek/deepseek-v4.1-flash-1214": 41.0,
-    "openai/gpt-6-luna": 42.0,
-    "anthropic/claude-haiku-5.5": 43.0,
-    "google/gemini-3.5-flash-lite": 45.0,
-    "minimax/minimax-m4": 48.0,
-    "qwen/qwen4-max": 49.0,
-    "z-ai/glm-5.4": 50.0,
+    "stepfun/step-5": 40.0,
+    "z-ai/glm-5.4": 42.0,
+    "qwen/qwen4-max": 43.0,
+    "minimax/minimax-m4": 47.0,
+    "moonshotai/kimi-k3.1-pro": 47.0,
     "openai/gpt-6.1-terra": 51.0,
-    "google/gemini-4-hydrogen": 55.0,
-    "anthropic/claude-sonnet-5.5": 58.0,
-    "google/gemini-3.8-flash": 59.0,
-    "openai/gpt-6.2-sol": 61.0,
-    "google/gemini-4-neon": 63.0,
-    "google/gemini-4-carbon": 64.0,
-    "anthropic/claude-opus-5.5": 65.0,
-    "openai/gpt-6.3-astra": 68.0
+    "google/gemini-4-hydrogen": 54.0,
+    "anthropic/claude-sonnet-5.5": 55.0,
+    "openai/gpt-6.1-sol": 55.0,
+    "openai/gpt-6.2-sol": 57.0,
+    "google/gemini-4-neon": 62.0
   }
 }
