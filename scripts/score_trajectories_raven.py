@@ -32,8 +32,10 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from efficiency_scorecard import DEFAULT_QUOTA_LOG, load_quota_summary
     from langfuse_read_auth import load_env_file
 except ImportError:  # pragma: no cover - invoked as `python -m scripts.score_trajectories_raven`
+    from scripts.efficiency_scorecard import DEFAULT_QUOTA_LOG, load_quota_summary
     from scripts.langfuse_read_auth import load_env_file
 
 OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
@@ -1067,6 +1069,21 @@ def summarize_eval_results(results: Sequence[SessionEvalResult]) -> dict[str, An
     }
 
 
+def _format_quota_header_line(quota_summary: Mapping[str, Any]) -> str:
+    """Format a compact 1-line Google AI Ultra Quota status bullet for the daily digest header."""
+    used = float(quota_summary["current_used_pct"])
+    delta = quota_summary.get("delta_pct")
+    window_h = float(quota_summary.get("window_hours") or 24.0)
+    delta_str = "n/a" if delta is None else f"{float(delta):+.2f}%"
+    reset_raw = str(quota_summary.get("reset_at") or "").strip()
+    reset_date = reset_raw[:10] if reset_raw else "unknown"
+    samples = int(quota_summary.get("samples") or 0)
+    return (
+        f"- **Google AI Ultra Quota:** `{used:.2f}%` used "
+        f"(`{delta_str}` over {window_h:g}h, samples={samples}) | resets `{reset_date}`"
+    )
+
+
 def render_digest_markdown(
     results: Sequence[SessionEvalResult],
     *,
@@ -1075,6 +1092,7 @@ def render_digest_markdown(
     skipped_count: int,
     failed_count: int,
     dry_run: bool,
+    quota_summary: Mapping[str, Any] | None = None,
 ) -> str:
     """Render a daily Markdown digest with KPI summary and top 5 actionable sessions."""
     summary = summarize_eval_results(results)
@@ -1086,24 +1104,30 @@ def render_digest_markdown(
         f"- **Evaluator Model:** `{model}` | **Mode:** {'DRY-RUN (no Langfuse writes)' if dry_run else 'LIVE (scored to Langfuse)'}",
         f"- **Sessions:** scored={summary['sessions_scored']}, skipped={skipped_count}, failed={failed_count}",
         f"- **Eval Usage:** input_tokens={summary['total_raven_input_tokens']}, cost=${summary['total_raven_cost_usd']:.6f}",
-        "",
-        "## Aggregate Quality Metrics",
-        "",
-        f"- **Task Completion Rate (`>=0.5`):** {summary['completion_rate_pct']:.1f}% (mean prob: {summary['mean_completion_prob']:.3f})",
-        f"- **Delegation Quality (1-5):** mean **{summary['mean_delegation_quality']:.2f}**",
-        f"- **Tool Efficiency (1-5):** mean **{summary['mean_tool_efficiency']:.2f}**",
-        (
-            "- **Routing Regret:** "
-            f"appropriate={regret['appropriate']}, "
-            f"under_routed={regret['under_routed_should_escalate']}, "
-            f"over_routed={regret['over_routed_local_suffices']}"
-        ),
-        (
-            "- **Memory Helpfulness:** "
-            f"helpful={mem['helpful']}, neutral={mem['neutral']}, "
-            f"noisy={mem['noisy']}, not_applicable={mem['not_applicable']}"
-        ),
     ]
+    if quota_summary is not None:
+        lines.append(_format_quota_header_line(quota_summary))
+    lines.extend(
+        [
+            "",
+            "## Aggregate Quality Metrics",
+            "",
+            f"- **Task Completion Rate (`>=0.5`):** {summary['completion_rate_pct']:.1f}% (mean prob: {summary['mean_completion_prob']:.3f})",
+            f"- **Delegation Quality (1-5):** mean **{summary['mean_delegation_quality']:.2f}**",
+            f"- **Tool Efficiency (1-5):** mean **{summary['mean_tool_efficiency']:.2f}**",
+            (
+                "- **Routing Regret:** "
+                f"appropriate={regret['appropriate']}, "
+                f"under_routed={regret['under_routed_should_escalate']}, "
+                f"over_routed={regret['over_routed_local_suffices']}"
+            ),
+            (
+                "- **Memory Helpfulness:** "
+                f"helpful={mem['helpful']}, neutral={mem['neutral']}, "
+                f"noisy={mem['noisy']}, not_applicable={mem['not_applicable']}"
+            ),
+        ]
+    )
     if not results:
         lines.extend(["", "_No new unscored sessions found in this window._"])
         return "\n".join(lines)
@@ -1250,6 +1274,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base-url", default=None, help="Langfuse base URL override (default: from .env / port 3001).")
     parser.add_argument(
+        "--quota-log",
+        type=Path,
+        default=DEFAULT_QUOTA_LOG,
+        help=f"Optional Google AI Ultra quota JSONL log (default: {DEFAULT_QUOTA_LOG}).",
+    )
+    parser.add_argument(
         "--output", type=Path, default=None, help="Optional file path to also write the rendered report."
     )
     return parser
@@ -1372,6 +1402,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             {"updated_at": datetime.now(UTC).isoformat(), "scored_sessions": scored_sessions},
         )
 
+    quota_summary = load_quota_summary(args.quota_log, hours=args.hours)
     markdown_report = render_digest_markdown(
         results,
         model=model,
@@ -1379,6 +1410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skipped_count=skipped_count,
         failed_count=failed_count,
         dry_run=args.dry_run,
+        quota_summary=quota_summary,
     )
 
     emailed = False
@@ -1395,19 +1427,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         emailed = True
 
     if args.as_json:
-        output_text = json.dumps(
-            {
-                "model": model,
-                "hours": args.hours,
-                "dry_run": args.dry_run,
-                "skipped_count": skipped_count,
-                "failed_count": failed_count,
-                "emailed": emailed,
-                "summary": summarize_eval_results(results),
-                "sessions": [_result_to_dict(r) for r in results],
-            },
-            indent=2,
-        )
+        json_payload: dict[str, Any] = {
+            "model": model,
+            "hours": args.hours,
+            "dry_run": args.dry_run,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
+            "emailed": emailed,
+            "summary": summarize_eval_results(results),
+            "sessions": [_result_to_dict(r) for r in results],
+        }
+        if quota_summary is not None:
+            json_payload["google_ultra_quota"] = quota_summary
+        output_text = json.dumps(json_payload, indent=2)
     else:
         output_text = markdown_report
 
