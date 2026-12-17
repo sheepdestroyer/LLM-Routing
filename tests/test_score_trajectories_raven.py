@@ -686,6 +686,30 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
         patch.object(mod, "evaluate_trajectory_raven", return_value=_sample_raven_response()),
         patch.object(mod, "post_langfuse_scores", return_value=5) as mock_post,
         patch.object(mod, "send_digest_email", side_effect=lambda **kw: emailed.append(kw) or "ok"),
+        patch.object(
+            mod,
+            "fetch_hindsight_summary",
+            return_value={
+                "available": True,
+                "bank_id": "hermes",
+                "total_documents": 2,
+                "total_nodes": 64,
+                "total_observations": 48,
+                "total_links": 492,
+                "pending_operations": 0,
+                "failed_operations": 0,
+                "pending_consolidation": 0,
+                "failed_consolidation": 0,
+                "last_consolidated_at": "2026-12-17T23:16:46+00:00",
+                "llm_calls_total": 4,
+                "llm_input_tokens": 1200,
+                "llm_cached_tokens": 900,
+                "llm_output_tokens": 150,
+                "llm_thoughts_tokens": 80,
+                "retain_documents_total": 2,
+                "recall_calls_total": 5,
+            },
+        ),
     ):
         rc = mod.main(
             [
@@ -707,6 +731,7 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
     assert mock_post.call_count == 1
     assert len(emailed) == 1
     assert "Google AI Ultra Quota:" in emailed[0]["text_body"]
+    assert "Hindsight Memory (`hermes`):" in emailed[0]["text_body"]
     captured = capsys.readouterr()
     assert "failed to evaluate session sess-fail" in captured.err
     payload = json.loads(captured.out)
@@ -714,6 +739,7 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
     assert payload["failed_count"] == 1
     assert payload["emailed"] is True
     assert payload["google_ultra_quota"]["current_used_pct"] == 1.8
+    assert payload["hindsight_memory"]["total_nodes"] == 64
     assert payload["summary"]["sessions_scored"] == 1
     assert payload["sessions"][0]["scores_written"] == 5
     assert out_file.exists()
@@ -744,6 +770,8 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
                 str(state_file),
                 "--quota-log",
                 str(tmp_path / "missing-quota.jsonl"),
+                "--hindsight-url",
+                "",
             ]
         )
     assert rc2 == 0
@@ -753,8 +781,9 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
     dry_out = capsys.readouterr().out
     assert "DRY-RUN" in dry_out
     assert "Google AI Ultra Quota:" not in dry_out
+    assert "Hindsight Memory" not in dry_out
 
-    # JSON output when quota log is missing omits google_ultra_quota key
+    # JSON output when quota log is missing and hindsight disabled omits both keys
     with (
         patch.object(mod, "fetch_recent_traces", return_value=[]),
         patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
@@ -769,7 +798,116 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
                 str(state_file),
                 "--quota-log",
                 str(tmp_path / "missing-quota.jsonl"),
+                "--hindsight-url",
+                "",
             ]
         )
     assert rc3 == 0
-    assert "google_ultra_quota" not in json.loads(capsys.readouterr().out)
+    payload3 = json.loads(capsys.readouterr().out)
+    assert "google_ultra_quota" not in payload3
+    assert "hindsight_memory" not in payload3
+
+
+def test_hindsight_prometheus_parser_and_summary():
+    sample_metrics = (
+        "# HELP hindsight_llm_calls_total Total calls\n"
+        "# TYPE hindsight_llm_calls_total counter\n"
+        "\n"
+        "malformed_single_token\n"
+        'hindsight_llm_calls_total{model="gx10-llm",scope="retain"} 3.0\n'
+        'hindsight_llm_calls_total{model="gx10-llm",scope="recall"} 2.0\n'
+        'hindsight_llm_calls_total{model="gx10-llm",scope="bad"} not_a_float\n'
+        'other_metric{foo="bar"} 99.0\n'
+        "hindsight_retain_documents_total 7\n"
+    )
+    totals = mod.parse_prometheus_counter_totals(
+        sample_metrics,
+        ("hindsight_llm_calls_total", "hindsight_retain_documents_total"),
+    )
+    assert totals == {"hindsight_llm_calls_total": 5.0, "hindsight_retain_documents_total": 7.0}
+
+    # Empty URL disables Hindsight query
+    assert mod.fetch_hindsight_summary("   ") is None
+
+    # Happy path with stats + metrics
+    stats_body = json.dumps(
+        {
+            "bank_id": "hermes",
+            "total_documents": 3,
+            "total_nodes": 70,
+            "total_observations": 50,
+            "total_links": 510,
+            "pending_operations": 1,
+            "failed_operations": 0,
+            "pending_consolidation": 2,
+            "failed_consolidation": 0,
+            "last_consolidated_at": "2026-12-18T00:00:00Z",
+        }
+    ).encode()
+    metrics_body = (
+        b'hindsight_llm_calls_total{model="gx10-llm"} 4.0\n'
+        b'hindsight_llm_tokens_input_tokens_total{model="gx10-llm"} 100.0\n'
+        b'hindsight_llm_tokens_cached_input_tokens_total{model="gx10-llm"} 80.0\n'
+        b'hindsight_llm_tokens_output_tokens_total{model="gx10-llm"} 20.0\n'
+        b'hindsight_llm_tokens_thoughts_tokens_total{model="gx10-llm"} 10.0\n'
+        b'hindsight_retain_documents_total{bank="hermes"} 3.0\n'
+        b'hindsight_recall_phase_duration_seconds_count{bank="hermes"} 6.0\n'
+    )
+
+    class _FakeResp:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_open(url: str, timeout: float = 5.0):
+        if url.endswith("/stats"):
+            return _FakeResp(stats_body)
+        return _FakeResp(metrics_body)
+
+    with patch.object(mod.urllib.request, "urlopen", side_effect=_fake_open):
+        summary = mod.fetch_hindsight_summary("http://127.0.0.1:8888/", bank="hermes")
+    assert summary is not None
+    assert summary["available"] is True
+    assert summary["total_nodes"] == 70
+    assert summary["llm_calls_total"] == 4
+    assert summary["llm_cached_tokens"] == 80
+    assert summary["recall_calls_total"] == 6
+    line = mod._format_hindsight_header_line(summary)
+    assert "docs=3, nodes=70 (obs=50), links=510" in line
+    assert "pending=1/2, failed=0/0" in line
+    assert "LLM calls=4 (in=100, cached=80, out=20, thoughts=10)" in line
+
+    # Metrics endpoint fails softly while stats still succeed
+    def _metrics_fail(url: str, timeout: float = 5.0):
+        if url.endswith("/stats"):
+            return _FakeResp(stats_body)
+        raise OSError("metrics refused")
+
+    with patch.object(mod.urllib.request, "urlopen", side_effect=_metrics_fail):
+        summary_no_metrics = mod.fetch_hindsight_summary("http://127.0.0.1:8888", bank="hermes")
+    assert summary_no_metrics is not None
+    assert summary_no_metrics["available"] is True
+    assert summary_no_metrics["llm_calls_total"] == 0
+
+    # Non-dict stats payload -> fail-open unavailable
+    with patch.object(mod.urllib.request, "urlopen", return_value=_FakeResp(b"[]")):
+        bad_summary = mod.fetch_hindsight_summary("http://127.0.0.1:8888", bank="hermes")
+    assert bad_summary is not None
+    assert bad_summary["available"] is False
+    assert "not a JSON object" in bad_summary["error"]
+    assert "unavailable" in mod._format_hindsight_header_line(bad_summary)
+
+    # Stats endpoint unreachable -> fail-open unavailable
+    with patch.object(mod.urllib.request, "urlopen", side_effect=OSError("conn refused")):
+        down_summary = mod.fetch_hindsight_summary("http://127.0.0.1:8888", bank="hermes")
+    assert down_summary is not None
+    assert down_summary["available"] is False
+    assert "conn refused" in mod._format_hindsight_header_line(down_summary)
