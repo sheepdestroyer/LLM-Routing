@@ -28,7 +28,11 @@ _FALSY_STRINGS = frozenset({"0", "false", "no", "off"})
 DEFAULT_LOCAL_LLM_CODING_SCORE = 0.271
 PARETO_HIGH_TIER_MIN = 0.66
 PARETO_MEDIUM_TIER_MIN = 0.40
-DEFAULT_SWITCHYARD_CAPABLE_TARGET = "openrouter-pareto-code"
+DEFAULT_SWITCHYARD_CAPABLE_TARGET = "openrouter-auto-code"
+DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS: tuple[str, ...] = (
+    "meta/muse-ember-1.1",
+    "openai/gpt-6.2-sol",
+)
 _PARETO_LOCAL_HEADROOM = 0.05
 
 DECISION_BACKENDS: frozenset[str] = frozenset({"local_system_one", "openrouter_decisions", "shadow_compare"})
@@ -97,6 +101,21 @@ def resolve_pareto_config_from_env() -> dict[str, float]:
         "local_coding_score": local_score,
         "min_coding_score": min_coding_score,
     }
+
+
+def resolve_openrouter_auto_allowed_models(raw: str | None = None) -> list[str]:
+    """Return ordered, deduplicated OpenRouter auto-router allowed_models from env or default."""
+    source = os.getenv("OPENROUTER_AUTO_ALLOWED_MODELS") if raw is None else raw
+    if not source or not source.strip():
+        return list(DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS)
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for part in source.split(","):
+        cleaned = part.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            parsed.append(cleaned)
+    return parsed if parsed else list(DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS)
 
 
 def get_decision_backend() -> str:

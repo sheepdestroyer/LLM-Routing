@@ -656,6 +656,16 @@ class ModelRegistrySync:
                 },
                 "model_info": {"is_public_model_group": True},
             },
+            {
+                "model_name": "openrouter-gpt-6.2-sol",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-6.2-sol",
+                    "api_key": "os.environ/OPENROUTER_API_KEY",
+                    "drop_params": True,
+                    "request_timeout": 120,
+                },
+                "model_info": {"is_public_model_group": True},
+            },
         ]
 
     def build_legacy_aliases(self) -> list[dict[str, Any]]:

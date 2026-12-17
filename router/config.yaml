@@ -32,10 +32,11 @@ classification_rules:
 #    agent-advanced-core  — system architecture, deep reasoning
 #  Premium / OpenRouter backends (proxied through LiteLLM):
 #    openrouter-auto                  — catch-all OpenRouter fallback
-#    openrouter-pareto-code           — paid coding router (Switchyard capable target)
-#    openrouter-auto-code             — paid OpenRouter auto coding router
+#    openrouter-pareto-code           — paid coding router (legacy Pareto target)
+#    openrouter-auto-code             — paid OpenRouter auto coding router (Switchyard capable target, allowlist-enforced)
 #    openrouter-muse-ember            — low-cost OpenRouter Meta Muse Ember 1.1 executor
 #    openrouter-deepseek-flash-latest — low-cost OpenRouter DeepSeek Flash latest floating alias
+#    openrouter-gpt-6.2-sol           — OpenRouter OpenAI GPT-6.2 Sol ($2/$10, $0.10 cache, 1.05M ctx)
 #  The api_key placeholder is resolved at runtime by main.py.
 backends:
   - name: "agent-simple-core"
@@ -108,6 +109,9 @@ backends:
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
   - name: "openrouter-deepseek-flash-latest"
+    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
+    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
+  - name: "openrouter-gpt-6.2-sol"
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
   - name: "free-cloud-auto"
