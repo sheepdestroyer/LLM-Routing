@@ -547,11 +547,24 @@ def test_raven_eval_parsing_severity_scoring_state_report_and_email(tmp_path: Pa
     sf.write_text('{"scored_sessions": []}', encoding="utf-8")
     assert mod.load_scorer_state(sf) == {"scored_sessions": {}}
 
-    # Digest summary & Markdown rendering (empty + populated with >3 quotes + zero quotes)
+    # Digest summary & Markdown rendering (empty + populated with >3 quotes + zero quotes + quota header)
     empty_md = mod.render_digest_markdown(
-        [], model="langchain/raven-1:free", hours=24, skipped_count=2, failed_count=0, dry_run=True
+        [],
+        model="langchain/raven-1:free",
+        hours=24,
+        skipped_count=2,
+        failed_count=0,
+        dry_run=True,
+        quota_summary={
+            "current_used_pct": 1.8,
+            "delta_pct": None,
+            "reset_at": None,
+            "samples": 0,
+            "window_hours": 24.0,
+        },
     )
     assert "No new unscored sessions" in empty_md
+    assert "Google AI Ultra Quota:** `1.80%` used (`n/a` over 24h, samples=0) | resets `unknown`" in empty_md
 
     no_ev_raw = _sample_raven_response()
     for ans in no_ev_raw["answers"].values():
@@ -564,7 +577,15 @@ def test_raven_eval_parsing_severity_scoring_state_report_and_email(tmp_path: Pa
         skipped_count=1,
         failed_count=1,
         dry_run=False,
+        quota_summary={
+            "current_used_pct": 2.1,
+            "delta_pct": 0.4,
+            "reset_at": "2027-01-01T08:00:00+00:00",
+            "samples": 12,
+            "window_hours": 48.0,
+        },
     )
+    assert "Google AI Ultra Quota:** `2.10%` used (`+0.40%` over 48h, samples=12) | resets `2027-01-01`" in full_md
     assert "Top 5 Lowest-Scoring / Highest-Regret Sessions" in full_md
     assert "Evidence Excerpts" in full_md
     assert "Tuning Hints" in full_md
@@ -643,6 +664,20 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
 
     emailed: list[dict] = []
     out_file = tmp_path / "report.json"
+    quota_log = tmp_path / "quota.jsonl"
+    quota_log.write_text(
+        json.dumps(
+            {
+                "ts": datetime.now(UTC).isoformat(),
+                "used_pct": 1.8,
+                "reset_at": "2027-01-01T08:00:00+00:00",
+                "plan": None,
+                "ok": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     with (
         patch.object(mod, "fetch_recent_traces", return_value=traces_list),
@@ -658,6 +693,8 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
                 str(env_full),
                 "--state-file",
                 str(state_file),
+                "--quota-log",
+                str(quota_log),
                 "--limit",
                 "1",
                 "--notify-email",
@@ -669,19 +706,21 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
     assert rc == 0
     assert mock_post.call_count == 1
     assert len(emailed) == 1
+    assert "Google AI Ultra Quota:" in emailed[0]["text_body"]
     captured = capsys.readouterr()
     assert "failed to evaluate session sess-fail" in captured.err
     payload = json.loads(captured.out)
     assert payload["skipped_count"] == 3
     assert payload["failed_count"] == 1
     assert payload["emailed"] is True
+    assert payload["google_ultra_quota"]["current_used_pct"] == 1.8
     assert payload["summary"]["sessions_scored"] == 1
     assert payload["sessions"][0]["scores_written"] == 5
     assert out_file.exists()
     saved = json.loads(state_file.read_text(encoding="utf-8"))
     assert "sess-good" in saved["scored_sessions"]
 
-    # Dry-run with Markdown output, no writes, no state change, no email
+    # Dry-run with Markdown output, missing quota log -> no quota header, no writes, no state change, no email
     state_before = state_file.read_text(encoding="utf-8")
     with (
         patch.object(
@@ -703,10 +742,34 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
                 str(env_full),
                 "--state-file",
                 str(state_file),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
             ]
         )
     assert rc2 == 0
     assert mock_post_dry.call_count == 0
     assert mock_mail_dry.call_count == 0
     assert state_file.read_text(encoding="utf-8") == state_before
-    assert "DRY-RUN" in capsys.readouterr().out
+    dry_out = capsys.readouterr().out
+    assert "DRY-RUN" in dry_out
+    assert "Google AI Ultra Quota:" not in dry_out
+
+    # JSON output when quota log is missing omits google_ultra_quota key
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=[]),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+    ):
+        rc3 = mod.main(
+            [
+                "--dry-run",
+                "--json",
+                "--env-file",
+                str(env_full),
+                "--state-file",
+                str(state_file),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
+            ]
+        )
+    assert rc3 == 0
+    assert "google_ultra_quota" not in json.loads(capsys.readouterr().out)

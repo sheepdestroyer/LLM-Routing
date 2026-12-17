@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -122,12 +124,120 @@ def test_extract_latency_tokens_cost_and_percentiles():
 
     # Fallback without usageDetails dict
     assert es.extract_token_counts({"usageDetails": None, "inputUsage": 10, "outputUsage": 5}) == (10, 0, 5)
+    assert es.extract_reasoning_tokens({"usageDetails": None}) == 0
+    assert es.extract_reasoning_tokens({"usageDetails": {"output_reasoning_tokens": 79}}) == 79
+    assert es.extract_reasoning_tokens({"usageDetails": {"reasoning_tokens": 42}}) == 42
+    assert es.extract_token_counts(
+        {"usageDetails": {"input": 100, "output": 50, "reasoning_tokens": 25, "total": 175}}
+    ) == (100, 0, 75)
 
     assert es.extract_cost_usd({"totalCost": 0.012}) == 0.012
     assert es.extract_cost_usd({"totalCost": None, "calculatedTotalCost": 0.03}) == 0.03
     assert es.extract_cost_usd({"costDetails": {"total": 0.04}}) == 0.04
     assert es.extract_cost_usd({"costDetails": {"total": "bad"}}) == 0.0
     assert es.extract_cost_usd({"costDetails": "invalid"}) == 0.0
+
+    # Subscription-included vs paid OpenRouter cost classification
+    assert (
+        es.is_subscription_included(
+            {
+                "name": "LLM call 7",
+                "model": "gemini-4-neon",
+                "environment": "production",
+                "metadata": {"provider": "google-ai-ultra"},
+                "modelParameters": {"provider": "google-ai-ultra"},
+                "totalCost": 0.0266469,
+            }
+        )
+        is True
+    )
+    assert (
+        es.is_subscription_included(
+            {
+                "name": "LLM call 1",
+                "model": "gemini-4-neon",
+                "modelParameters": {"provider": "antigravity"},
+                "totalCost": 0.01,
+            }
+        )
+        is True
+    )
+    # Fallback heuristic: agent scope + production + bare gemini-4-* without openrouter_billed_cost_usd
+    assert (
+        es.is_subscription_included(
+            {
+                "name": "LLM call 2",
+                "providedModelName": "gemini-4-neon",
+                "environment": "production",
+                "totalCost": 0.02,
+            }
+        )
+        is True
+    )
+    # Never misclassify paid OpenRouter google/gemini-4-* or explicit non-subscription provider
+    assert (
+        es.is_subscription_included(
+            {
+                "name": "LLM call 1",
+                "providedModelName": "google/gemini-4-neon",
+                "environment": "production",
+                "totalCost": 0.02,
+            }
+        )
+        is False
+    )
+    assert (
+        es.is_subscription_included(
+            {
+                "name": "LLM call 1",
+                "model": "gemini-4-neon",
+                "environment": "production",
+                "metadata": {"provider": "openrouter"},
+                "totalCost": 0.02,
+            }
+        )
+        is False
+    )
+    assert (
+        es.is_subscription_included(
+            {
+                "name": "LLM call 1",
+                "providedModelName": "gemini-4-neon",
+                "environment": "production",
+                "metadata": {"openrouter_billed_cost_usd": 0.02},
+                "totalCost": 0.02,
+            }
+        )
+        is False
+    )
+    assert (
+        es.is_subscription_included(
+            {
+                "name": "litellm_request",
+                "model": "gemini-4-neon",
+                "environment": "production",
+                "totalCost": 0.02,
+            }
+        )
+        is False
+    )
+    assert (
+        es.is_subscription_included(
+            {
+                "name": "LLM call 1",
+                "providedModelName": "gemini-4-neon",
+                "environment": "dev",
+                "totalCost": 0.02,
+            }
+        )
+        is False
+    )
+    assert es.extract_cost_breakdown(
+        {"name": "LLM call 1", "model": "gemini-4-neon", "metadata": {"provider": "google-ai-ultra"}, "totalCost": 0.05}
+    ) == (0.0, 0.05)
+    assert es.extract_cost_breakdown(
+        {"name": "litellm_request", "model": "google/gemini-4-neon", "totalCost": 0.05}
+    ) == (0.05, 0.0)
 
     assert es.percentile_ms([], 50.0) == 0.0
     assert es.percentile_ms([123.456], 95.0) == 123.46
@@ -223,8 +333,12 @@ def test_build_scorecard_and_format_text():
     assert s["cached_tokens"] == 300
     assert s["cache_hit_ratio_pct"] == 37.5
     assert s["completion_tokens"] == 200
+    assert s["reasoning_tokens"] == 0
+    assert s["reasoning_share_pct"] == 0.0
     assert s["local_tokens"] == 500
     assert s["local_token_share_pct"] == 50.0
+    assert s["billed_cost_usd"] == 0.0025
+    assert s["synthetic_cost_usd"] == 0.0
     assert s["total_cost_usd"] == 0.0025
     assert s["latency_p50_ms"] == 1500.0
     assert s["latency_p95_ms"] == 1950.0
@@ -254,8 +368,44 @@ def test_build_scorecard_and_format_text():
     txt = es.format_text_report(card, hours=24.0)
     assert "LLM-Routing Efficiency Scorecard (last 24h | source=gateway, included=3/5)" in txt
     assert "By Model:" in txt
+    assert "| Model | Calls | Err% | Cache% | Reasoning | Local% | Billed USD | Est. API Val | p50 | p95 |" in txt
     assert "By User:" in txt
     assert "By Session:" in txt
+
+    # Subscription-included agent observation reports $0.00 billed + synthetic Est. API Val + reasoning_share_pct
+    ultra_obs = [
+        {
+            "id": "u1",
+            "name": "LLM call 6",
+            "sessionId": "s-ultra",
+            "userId": "boy-hermes",
+            "model": "gemini-4-neon",
+            "environment": "production",
+            "metadata": {"provider": "google-ai-ultra"},
+            "modelParameters": {"provider": "google-ai-ultra"},
+            "level": "DEFAULT",
+            "latency": 5.8,
+            "usageDetails": {
+                "input": 2127,
+                "output": 95,
+                "cache_read_input_tokens": 42561,
+                "output_reasoning_tokens": 440,
+                "total": 45223,
+            },
+            "totalCost": 0.02079015,
+        }
+    ]
+    ultra_card = es.build_scorecard(ultra_obs, source="agent")
+    us = ultra_card["summary"]
+    assert us["completion_tokens"] == 535
+    assert us["reasoning_tokens"] == 440
+    assert us["reasoning_share_pct"] == 82.24
+    assert us["billed_cost_usd"] == 0.0
+    assert us["synthetic_cost_usd"] == 0.02079
+    assert us["total_cost_usd"] == 0.0
+    ultra_txt = es.format_text_report(ultra_card, hours=48.0)
+    assert "Billed USD: $0.00 | Est. API Val: $0.0208" in ultra_txt
+    assert "440 (82.24%)" in ultra_txt
 
     all_txt = es.format_text_report(all_card, hours=24.0)
     assert "source=all, gateway=3 / agent=1, separate breakdown" in all_txt
@@ -347,20 +497,54 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
                 str(env_file),
                 "--base-url",
                 "http://127.0.0.1:3011",
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
                 "--json",
             ]
         )
     assert rc == 0
     assert len(seen_urls) == 2
+    assert "metadata" in seen_urls[0]
     assert "userId=u1" in seen_urls[0]
     assert "sessionId=s1" in seen_urls[0]
     assert "cursor=cur-2" in seen_urls[1]
     out = json.loads(capsys.readouterr().out)
+    assert "google_ultra_quota" not in out
     assert out["filters"]["source"] == "gateway"
     assert out["source"] == "gateway"
     assert out["summary"]["total_calls"] == 2
     assert out["summary"]["cache_hit_ratio_pct"] == 27.78
     assert out["summary"]["local_token_share_pct"] == 100.0
+
+    # Quota log present: appears in both JSON and text output
+    quota_file = tmp_path / "quota.jsonl"
+    now = datetime.now(UTC)
+    quota_file.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "ts": (now - timedelta(hours=1)).isoformat(),
+                        "used_pct": 1.5,
+                        "reset_at": "2027-01-01T08:00:00+00:00",
+                        "plan": "ultra",
+                        "ok": True,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ts": now.isoformat(),
+                        "used_pct": 1.8,
+                        "reset_at": "2027-01-01T08:00:00+00:00",
+                        "plan": "ultra",
+                        "ok": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     with patch("efficiency_scorecard.urllib.request.urlopen", side_effect=fake_urlopen):
         seen_urls.clear()
@@ -372,6 +556,8 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
                 str(env_file),
                 "--base-url",
                 "http://127.0.0.1:3011",
+                "--quota-log",
+                str(quota_file),
                 "--json",
             ]
         )
@@ -379,6 +565,9 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
     out_all = json.loads(capsys.readouterr().out)
     assert out_all["by_source"]["gateway"]["summary"]["total_calls"] == 2
     assert out_all["by_source"]["agent"]["summary"]["total_calls"] == 1
+    assert out_all["google_ultra_quota"]["current_used_pct"] == 1.8
+    assert out_all["google_ultra_quota"]["delta_pct"] == 0.3
+    assert out_all["google_ultra_quota"]["samples"] == 2
 
     # max_pages=1 stops at page cap even when cursor is present
     with patch("efficiency_scorecard.urllib.request.urlopen", side_effect=fake_urlopen):
@@ -393,9 +582,88 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
 
     with patch("efficiency_scorecard.urllib.request.urlopen", side_effect=fake_urlopen):
         seen_urls.clear()
-        rc_txt = es.main(["--env-file", str(env_file), "--base-url", "http://127.0.0.1:3011"])
+        rc_txt = es.main(
+            [
+                "--env-file",
+                str(env_file),
+                "--base-url",
+                "http://127.0.0.1:3011",
+                "--quota-log",
+                str(quota_file),
+            ]
+        )
     assert rc_txt == 0
-    assert "LLM-Routing Efficiency Scorecard" in capsys.readouterr().out
+    txt_out = capsys.readouterr().out
+    assert "LLM-Routing Efficiency Scorecard" in txt_out
+    assert "Google AI Ultra Quota:" in txt_out
+    assert "Used: 1.80% (delta=+0.30% over 24h, samples=2)" in txt_out
 
     with pytest.raises(SystemExit):
         es.parse_args(["--hours", "0"])
+
+
+def test_load_quota_summary_edge_cases(tmp_path: Path):
+    now = datetime(2026, 12, 17, 23, 30, 0, tzinfo=UTC)
+    missing = tmp_path / "nope.jsonl"
+    assert es.load_quota_summary(missing, hours=24.0, now_utc=now) is None
+
+    # Only corrupt / ok=False / missing ts / bad used_pct lines -> None
+    bad_file = tmp_path / "bad.jsonl"
+    bad_file.write_text(
+        "\n".join(
+            [
+                "",
+                "{corrupt",
+                "[1, 2]",
+                json.dumps({"ts": now.isoformat(), "used_pct": 1.0, "ok": False}),
+                json.dumps({"ts": "bad-ts", "used_pct": 1.0, "ok": True}),
+                json.dumps({"ts": now.isoformat(), "used_pct": None, "ok": True}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert es.load_quota_summary(bad_file, hours=24.0, now_utc=now) is None
+
+    # Baseline before window + sample in window -> delta uses pre-window baseline
+    qfile = tmp_path / "window.jsonl"
+    qfile.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "ts": (now - timedelta(hours=30)).isoformat(),
+                        "used_pct": 1.0,
+                        "reset_at": "2027-01-01T08:00:00+00:00",
+                        "plan": None,
+                        "ok": True,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ts": (now - timedelta(hours=2)).isoformat(),
+                        "used_pct": 1.6,
+                        "reset_at": "2027-01-01T08:00:00+00:00",
+                        "plan": None,
+                        "ok": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    summary = es.load_quota_summary(qfile, hours=24.0, now_utc=now)
+    assert summary is not None
+    assert summary["current_used_pct"] == 1.6
+    assert summary["delta_pct"] == 0.6
+    assert summary["samples"] == 1
+
+    # Stale samples (all older than window) -> delta_pct is None, samples == 0
+    stale = es.load_quota_summary(qfile, hours=1.0, now_utc=now)
+    assert stale is not None
+    assert stale["current_used_pct"] == 1.6
+    assert stale["delta_pct"] is None
+    assert stale["samples"] == 0
+    stale_lines = es.format_quota_summary_lines(stale)
+    assert "delta=n/a" in "\n".join(stale_lines)
