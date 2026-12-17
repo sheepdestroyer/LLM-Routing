@@ -143,3 +143,15 @@ def test_local_llm_vl_retry_timeout_and_cooldown_policy():
     assert dep["model_info"]["cooldown_time"] < config["router_settings"]["cooldown_time"]
     sampling = {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"}
     assert not sampling & set(dep["litellm_params"])
+
+
+def test_free_cloud_auto_never_falls_back_to_paid_openrouter():
+    """free-cloud-auto must fail over locally, never silently spending paid OpenRouter credits."""
+    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "litellm/config.yaml").read_text())
+    public = set(config["litellm_settings"]["public_model_groups"])
+    assert "openrouter-gpt-6.2-sol" in public
+    fallbacks = {name: targets for entry in config["litellm_settings"]["fallbacks"] for name, targets in entry.items()}
+    assert fallbacks["free-cloud-auto"] == ["local-llm"]
+    closure = _fallback_closure(config, "free-cloud-auto")
+    assert closure == {"free-cloud-auto", "local-llm", "gx10-llm"}
+    assert not any(m.startswith("openrouter-") for m in closure)

@@ -265,7 +265,7 @@ async def test_switchyard_engine_decide_all_routes_and_guards():
     assert stage.algorithm == "stage_router"
 
     plan = await engine.decide("route/plan-execute", {"messages": [{"role": "user", "content": "architect"}]})
-    assert plan.selected_model == "openrouter-pareto-code"
+    assert plan.selected_model == "openrouter-auto-code"
 
     free = await engine.decide("route/free-overflow", {"messages": [{"role": "user", "content": "overflow"}]})
     assert free.selected_model == "local-llm"
@@ -290,7 +290,7 @@ async def test_switchyard_engine_decide_all_routes_and_guards():
         session_id="sess-auto-1",
         decision_fn=capable_dec,
     )
-    assert comp.selected_model == "openrouter-pareto-code"
+    assert comp.selected_model == "openrouter-auto-code"
     assert comp.algorithm == "composite"
 
     comp_no_fn = await engine.decide(
@@ -593,3 +593,22 @@ def test_decision_backend_config_and_openrouter_helpers(monkeypatch):
     assert extract_primary_choice(
         {"route": {"value": {"type": "choice", "data": {"selected": "efficient", "probabilities": {}}}}}
     ) == ("efficient", None)
+
+
+def test_resolve_openrouter_auto_allowed_models(monkeypatch):
+    from router.switchyard_engine import (
+        DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS,
+        resolve_openrouter_auto_allowed_models,
+    )
+
+    monkeypatch.delenv("OPENROUTER_AUTO_ALLOWED_MODELS", raising=False)
+    assert resolve_openrouter_auto_allowed_models() == list(DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS)
+    assert resolve_openrouter_auto_allowed_models("   ") == list(DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS)
+    assert resolve_openrouter_auto_allowed_models(" , , ") == list(DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS)
+
+    monkeypatch.setenv(
+        "OPENROUTER_AUTO_ALLOWED_MODELS",
+        " meta/muse-ember-1.1 , openai/gpt-6.2-sol , meta/muse-ember-1.1 , ",
+    )
+    assert resolve_openrouter_auto_allowed_models() == ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"]
+    assert resolve_openrouter_auto_allowed_models("google/gemini-3.8-flash") == ["google/gemini-3.8-flash"]

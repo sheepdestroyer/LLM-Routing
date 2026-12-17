@@ -300,6 +300,7 @@ async def test_classify_request_system_one_default():
         "openrouter-auto",
         "openrouter-muse-ember",
         "openrouter-deepseek-flash-latest",
+        "openrouter-gpt-6.2-sol",
     ],
 )
 def test_direct_routing_openrouter_code_variants(model_name):
