@@ -366,6 +366,47 @@ def _extract_response_cost(resp_json: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _resolve_backend_bearer(backend_kind: str, env_path: Path | None) -> str | None:
+    """Resolve the HTTP bearer token for a decision backend from env or .env without propagating it."""
+    var_name = "OPENROUTER_API_KEY" if backend_kind == "openrouter" else "ROUTER_API_KEY"
+    env_val = os.environ.get(var_name)
+    if env_val:
+        return env_val
+    if env_path is not None and env_path.exists():
+        return load_env_file(env_path).get(var_name)
+    return None
+
+
+def _post_decision_request(
+    url: str,
+    payload: Mapping[str, Any],
+    *,
+    backend_kind: str,
+    env_path: Path | None,
+    timeout_s: float,
+) -> Mapping[str, Any]:
+    """POST a Switchyard decision payload with backend auth resolved locally inside the transport layer."""
+    headers = {"Content-Type": "application/json"}
+    bearer = _resolve_backend_bearer(backend_kind, env_path)
+    if backend_kind == "openrouter":
+        if not bearer:
+            raise PermissionError("OPENROUTER_API_KEY not configured")
+        headers["Authorization"] = f"Bearer {bearer}"
+    elif bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, Mapping) or not isinstance(data.get("answers"), Mapping):
+        raise ValueError("Missing answers map in decision response")
+    return data
+
+
 def replay_case(
     case: DecisionCase,
     *,
@@ -373,54 +414,35 @@ def replay_case(
     max_chars: int,
     timeout_s: float = 5.0,
     zdr: bool = True,
-    openrouter_api_key: str | None = None,
+    env_path: Path | None = None,
     local_url: str | None = None,
-    local_api_key: str | None = None,
 ) -> ReplayOutcome:
     """Execute one Switchyard decision case against a single backend and return telemetry."""
     spec = BACKEND_SPECS[backend]
     url = local_url if spec["kind"] == "local" and local_url else str(spec["url"])
-    headers = {"Content-Type": "application/json"}
-    if spec["kind"] == "openrouter":
-        if not openrouter_api_key:
-            return ReplayOutcome(
-                case_id=case.case_id,
-                dataset_set=case.dataset_set,
-                expected=case.expected,
-                predicted=None,
-                capable_prob=None,
-                latency_ms=None,
-                error="OPENROUTER_API_KEY not configured",
-            )
-        headers["Authorization"] = f"Bearer {openrouter_api_key}"
-    elif local_api_key:
-        headers["Authorization"] = f"Bearer {local_api_key}"
-
     payload = build_case_payload(case, backend=backend, max_chars=max_chars, zdr=zdr)
     questions = build_case_questions(case)
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
     start = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            resp_json = json.loads(resp.read().decode("utf-8"))
+        resp_json = _post_decision_request(
+            url,
+            payload,
+            backend_kind=str(spec["kind"]),
+            env_path=env_path,
+            timeout_s=timeout_s,
+        )
         latency_ms = round((time.monotonic() - start) * 1000.0, 2)
-        if not isinstance(resp_json, Mapping) or not isinstance(resp_json.get("answers"), Mapping):
-            raise ValueError("Missing answers map in decision response")
         parsed = parse_system_one_response(resp_json, questions)
-        selected, _ = extract_primary_choice(parsed)
+        raw_selected, _ = extract_primary_choice(parsed)
+        predicted = "capable" if raw_selected == "capable" else ("efficient" if raw_selected == "efficient" else None)
         q_data = parsed[case.question_name]["value"]["data"]
         probs = q_data.get("probabilities") or {}
-        capable_prob = float(probs.get("capable", 1.0 if selected == "capable" else 0.0))
+        capable_prob = float(probs.get("capable", 1.0 if predicted == "capable" else 0.0))
         return ReplayOutcome(
             case_id=case.case_id,
             dataset_set=case.dataset_set,
             expected=case.expected,
-            predicted=selected,
+            predicted=predicted,
             capable_prob=capable_prob,
             latency_ms=latency_ms,
             cost_usd=_extract_response_cost(resp_json),
@@ -433,7 +455,7 @@ def replay_case(
             predicted=None,
             capable_prob=None,
             latency_ms=round((time.monotonic() - start) * 1000.0, 2),
-            error=str(exc),
+            error=type(exc).__name__,
         )
 
 
@@ -539,9 +561,8 @@ def evaluate_matrix(
     max_chars_list: Sequence[int],
     timeout_s: float = 5.0,
     zdr: bool = True,
-    openrouter_api_key: str | None = None,
+    env_path: Path | None = None,
     local_url: str | None = None,
-    local_api_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run all cases across every (backend, max_chars) combination and summarize per set."""
     rows: list[dict[str, Any]] = []
@@ -555,9 +576,8 @@ def evaluate_matrix(
                     max_chars=max_chars,
                     timeout_s=timeout_s,
                     zdr=zdr,
-                    openrouter_api_key=openrouter_api_key,
+                    env_path=env_path,
                     local_url=local_url,
-                    local_api_key=local_api_key,
                 )
                 for case in cases
             ]
@@ -674,13 +694,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     args = parse_args(argv)
     env_path = resolve_env_path(args.env_file)
-    env_vars = load_env_file(env_path) if env_path.exists() else {}
-    openrouter_key = os.environ.get("OPENROUTER_API_KEY") or env_vars.get("OPENROUTER_API_KEY")
-    local_key = os.environ.get("ROUTER_API_KEY") or env_vars.get("ROUTER_API_KEY")
 
     if args.dataset is not None:
         cases, filtered_confidential = load_jsonl_dataset(args.dataset, set_filter=args.dataset_set)
-        source_desc = f"jsonl:{args.dataset}"
+        source_desc = f"jsonl:{args.dataset.name}"
     else:
         auth_b64 = trace_reader_auth(env_path)
         base_url = resolve_base_url(env_path, args.base_url)
@@ -692,7 +709,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
         )
         cases, filtered_confidential = cases_from_langfuse_observations(observations, set_filter=args.dataset_set)
-        source_desc = f"langfuse:{base_url}"
+        parsed_netloc = urllib.parse.urlparse(base_url).netloc or "local"
+        source_desc = f"langfuse:{parsed_netloc}"
 
     rows = evaluate_matrix(
         cases,
@@ -700,9 +718,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_chars_list=args.parsed_max_chars,
         timeout_s=args.timeout,
         zdr=not args.no_zdr,
-        openrouter_api_key=openrouter_key,
+        env_path=env_path,
         local_url=args.local_url,
-        local_api_key=local_key,
     )
     report = {
         "source": source_desc,

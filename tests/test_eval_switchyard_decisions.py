@@ -128,7 +128,10 @@ def test_load_jsonl_and_langfuse_conversion(tmp_path):
     assert [c.case_id for c in lf_b_only] == ["lf-cloud"]
 
 
-def test_replay_case_metrics_and_markdown():
+def test_replay_case_metrics_and_markdown(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("ROUTER_API_KEY", raising=False)
+
     case_a = esd.DecisionCase(
         case_id="c1",
         dataset_set="A",
@@ -156,8 +159,13 @@ def test_replay_case_metrics_and_markdown():
     assert or_payload["provider"] == {"zdr": True}
 
     # Missing OpenRouter key returns error outcome without HTTP call
-    missing_key = esd.replay_case(case_a, backend="gemini-decision-2", max_chars=2000, openrouter_api_key=None)
-    assert missing_key.error == "OPENROUTER_API_KEY not configured"
+    missing_key = esd.replay_case(
+        case_a, backend="gemini-decision-2", max_chars=2000, env_path=tmp_path / "missing.env"
+    )
+    assert missing_key.error == "PermissionError"
+
+    env_file = tmp_path / "auth.env"
+    env_file.write_text("OPENROUTER_API_KEY=or-key\n", encoding="utf-8")
 
     # Successful local & OpenRouter replays + malformed response error
     seen_reqs = []
@@ -181,23 +189,24 @@ def test_replay_case_metrics_and_markdown():
         return resp
 
     with patch("eval_switchyard_decisions.urllib.request.urlopen", side_effect=fake_urlopen):
+        monkeypatch.setenv("ROUTER_API_KEY", "tok-local")
         out_local = esd.replay_case(
             case_a,
             backend="local",
             max_chars=2000,
             local_url="http://127.0.0.1:8086/v1/systemone",
-            local_api_key="tok-local",
         )
         assert out_local.predicted == "efficient"
         assert out_local.capable_prob == 0.1
         assert out_local.cost_usd is None
         assert seen_reqs[0].headers["Authorization"] == "Bearer tok-local"
+        monkeypatch.delenv("ROUTER_API_KEY", raising=False)
 
         out_or = esd.replay_case(
             case_b,
             backend="gemini-decision-2",
             max_chars=16000,
-            openrouter_api_key="or-key",
+            env_path=env_file,
         )
         assert out_or.predicted == "capable"
         assert out_or.capable_prob == 0.85
@@ -205,7 +214,7 @@ def test_replay_case_metrics_and_markdown():
         assert seen_reqs[1].headers["Authorization"] == "Bearer or-key"
 
         out_bad = esd.replay_case(case_a, backend="local", max_chars=2000)
-        assert out_bad.error and "Missing answers" in out_bad.error
+        assert out_bad.error == "ValueError"
 
     assert esd._extract_response_cost({"usage": {"cost": "bad"}}) is None
     assert esd._extract_response_cost({}) is None
