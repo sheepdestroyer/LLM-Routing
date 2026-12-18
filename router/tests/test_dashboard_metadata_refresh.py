@@ -51,7 +51,6 @@ def rendered_dashboard():
         0,
     )
     data.update(
-        best_free_model=None,
         last_triage_decision="Synthetic fixture",
         oauth_status={"status": "valid", "detail": "Synthetic fixture"},
         llamacpp={"models": [], "slots": []},

@@ -8,7 +8,7 @@ import time
 async def main():
     url = "http://localhost:5000/v1/chat/completions"
     payload = {
-        "model": "agent-complex-core",
+        "model": "local-llm",
         "messages": [{"role": "user", "content": "Write a 50-word story about a spaceship"}],
         "stream": True,
     }

@@ -3,8 +3,7 @@ general_settings:
   store_model_in_db: true
 litellm_settings:
   # -------------------------------------------------------------------------
-  # FALLBACK CHAINS (cascading, in order of escalation)
-  # Simple → medium → complex → reasoning → advanced → x570-llm → gx10-llm → ollama → openrouter-auto
+  # FALLBACK CHAINS (LAN-only pooled routes + free-cloud-auto → local-llm)
   # -------------------------------------------------------------------------
   cache: true
   cache_params:
@@ -38,17 +37,10 @@ litellm_settings:
     - local-stt
     # External / cloud models
     - openrouter-auto
-    - openrouter-pareto-code
     - openrouter-auto-code
     - openrouter-muse-ember
-    - openrouter-deepseek-flash-latest
     - openrouter-gpt-6.2-sol
     - free-cloud-auto
-    - agent-advanced-core
-    - agent-reasoning-core
-    - agent-complex-core
-    - agent-medium-core
-    - agent-simple-core
   fallbacks:
   # local-llm: pooled LAN chat route (x570 primary + GX10 overflow/failover). Strictly LAN-only:
   # security logs and legal case chats must never leave the LAN. gx10-llm has no fallback of its own.
@@ -67,26 +59,6 @@ litellm_settings:
   # gx10-llm-vl have no fallbacks of their own.
   - local-llm-vl:
     - x570-llm-vl
-  - agent-simple-core:
-    - agent-medium-core
-    - agent-complex-core
-    - agent-reasoning-core
-    - agent-advanced-core
-    - openrouter-auto
-  - agent-medium-core:
-    - agent-complex-core
-    - agent-reasoning-core
-    - agent-advanced-core
-    - openrouter-auto
-  - agent-complex-core:
-    - agent-reasoning-core
-    - agent-advanced-core
-    - openrouter-auto
-  - agent-reasoning-core:
-    - agent-advanced-core
-    - openrouter-auto
-  - agent-advanced-core:
-    - openrouter-auto
   # free-cloud-auto: strictly free overflow — fall back to local-llm, NEVER paid OpenRouter.
   - free-cloud-auto:
     - local-llm

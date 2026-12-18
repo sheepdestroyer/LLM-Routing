@@ -46,20 +46,20 @@ def test_agy_models_retired_and_agent_tiers_avoid_x570_slot():
     assert "gx10-llm" not in fallbacks
     assert "x570-llm" not in fallbacks
 
-    # agent-*-core groups must have no static x570-llm deployment and keep valid fallbacks
-    agent_tiers = (
+    # Legacy agent-*-core and retired OpenRouter models must be absent from config.yaml
+    retired_legacy = {
         "agent-simple-core",
         "agent-medium-core",
         "agent-complex-core",
         "agent-reasoning-core",
         "agent-advanced-core",
-    )
-    assert not any(d["model_name"] in agent_tiers for d in config["model_list"])
-    for tier in agent_tiers:
-        assert tier in public
-        assert "openrouter-auto" in fallbacks[tier]
-        assert "ollama-deepseek-v4-pro" not in fallbacks[tier]
-        assert "x570-llm" not in fallbacks[tier]
+        "llm-routing-auto-free",
+        "openrouter-pareto-code",
+        "openrouter-deepseek-flash-latest",
+    }
+    assert not (retired_legacy & public)
+    assert not (retired_legacy & set(fallbacks))
+    assert not (retired_legacy & {d["model_name"] for d in config["model_list"]})
 
 
 def test_local_llm_fallback_closure_stays_local():

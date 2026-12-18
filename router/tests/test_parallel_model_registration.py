@@ -5,10 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from router.main import (
-    _register_openrouter_models_in_db,
-    sync_adaptive_router_roster,
-)
+from router.main import _register_openrouter_models_in_db
 
 
 @pytest.fixture
@@ -64,64 +61,6 @@ async def test_register_openrouter_models_concurrency_and_semaphore(mock_env):
 
     assert mock_client.post.call_count == num_models
     assert 1 < max_active <= 10
-
-
-@pytest.mark.asyncio
-async def test_sync_adaptive_router_roster_concurrency_and_semaphore():
-    """Verify that sync_adaptive_router_roster registers tier models concurrently respecting semaphore."""
-    num_models = 15
-    mock_openrouter_response = MagicMock()
-    mock_openrouter_response.status_code = 200
-    mock_openrouter_response.json.return_value = {
-        "data": [
-            {
-                "id": f"model-{i}",
-                "supported_parameters": ["tools"],
-                "pricing": {"prompt": "0", "completion": "0"},
-                "context_length": 4096,
-            }
-            for i in range(num_models)
-        ]
-    }
-
-    current_active = 0
-    max_active = 0
-    lock = asyncio.Lock()
-
-    async def mock_post(url, **kwargs):
-        nonlocal current_active, max_active
-        async with lock:
-            current_active += 1
-            if current_active > max_active:
-                max_active = current_active
-        await asyncio.sleep(0.01)
-        async with lock:
-            current_active -= 1
-        resp = MagicMock()
-        resp.status_code = 200
-        return resp
-
-    mock_client_instance = AsyncMock()
-    mock_client_instance.get.return_value = mock_openrouter_response
-    mock_client_instance.post.side_effect = mock_post
-
-    scores = [85.0 - i for i in range(num_models)]
-    with (
-        patch("router.main.get_http_client", return_value=mock_client_instance),
-        patch("router.main.compute_free_model_score", side_effect=scores),
-        patch("router.main._load_aa_scores"),
-        patch("router.main._purge_stale_deployments", new_callable=AsyncMock),
-        patch.dict(os.environ, {"DATABASE_URL": "postgresql://test:test@localhost:5432/testdb"}),
-        patch("router.main._registered_free_models", {}),
-    ):
-        await sync_adaptive_router_roster("test_key")
-
-        import router.main as r_main
-
-        assert mock_client_instance.post.call_count > 0
-        assert 1 < max_active <= 10
-        # Verify atomic swap populated the roster with registered models across tiers
-        assert any(len(models) > 0 for models in r_main._registered_free_models.values())
 
 
 @pytest.mark.asyncio

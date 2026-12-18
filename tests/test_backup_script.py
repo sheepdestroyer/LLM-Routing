@@ -32,7 +32,6 @@ CONFIG_FILES = (
     "router/config.yaml",
     "router/main.py",
     "router/memory_mcp.py",
-    "router/agentic_scores.json",
     "pod.yaml",
 )
 
