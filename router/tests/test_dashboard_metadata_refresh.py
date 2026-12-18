@@ -300,3 +300,57 @@ def test_redirect_does_not_send_key_cross_origin(synthetic_ui):
     expect(page.locator("#metadata-refresh-result")).to_contain_text("Network error")
     assert escaped == []
     assert_cleared(synthetic_ui)
+
+
+def test_switchyard_threshold_knob_apply_reset_and_transient_key(synthetic_ui):
+    page, _, console = synthetic_ui
+    page.goto(ORIGIN + "/dashboard")
+    expect(page.locator("#switchyard-threshold-current")).to_have_text("0.75")
+
+    observed = []
+
+    def handle_sy(route):
+        observed.append(route.request)
+        body = json.loads(route.request.post_data or "{}")
+        assert page.locator("#switchyard-admin-key").input_value() == ""
+        if body.get("reset"):
+            route.fulfill(json={"status": "ok", "switchyard": {"auto_base_threshold": 0.75, "source": "default"}})
+        else:
+            route.fulfill(
+                json={
+                    "status": "ok",
+                    "switchyard": {"auto_base_threshold": body["auto_base_threshold"], "source": "valkey"},
+                }
+            )
+
+    page.route("**/admin/switchyard-config", handle_sy)
+
+    # Slider syncs with numeric input and aria-valuetext
+    page.locator("#switchyard-threshold-number").fill("0.68")
+    page.locator("#switchyard-threshold-number").dispatch_event("input")
+    expect(page.locator("#switchyard-threshold-slider")).to_have_value("0.68")
+
+    # Submit without key fails locally without HTTP
+    page.locator("#switchyard-apply-button").click()
+    expect(page.locator("#switchyard-threshold-result")).to_contain_text("Enter an admin key")
+    assert observed == []
+
+    # Valid apply sends same-origin POST, updates readout, and clears key
+    page.locator("#switchyard-admin-key").fill(KEY)
+    page.locator("#switchyard-apply-button").click()
+    expect(page.locator("#switchyard-threshold-result")).to_have_attribute("data-state", "success")
+    expect(page.locator("#switchyard-threshold-current")).to_have_text("0.68")
+    expect(page.locator("#switchyard-threshold-source")).to_have_text("source: valkey")
+    assert len(observed) == 1
+    assert observed[0].headers["authorization"] == "Bearer " + KEY
+    assert json.loads(observed[0].post_data) == {"auto_base_threshold": 0.68}
+    expect(page.locator("#switchyard-admin-key")).to_have_value("")
+
+    # Reset button sends reset=True
+    page.locator("#switchyard-admin-key").fill(KEY)
+    page.locator("#switchyard-reset-button").click()
+    expect(page.locator("#switchyard-threshold-current")).to_have_text("0.75")
+    expect(page.locator("#switchyard-threshold-source")).to_have_text("source: default")
+    assert json.loads(observed[1].post_data) == {"reset": True}
+    assert KEY not in page.content()
+    assert not any(KEY in message for message in console)

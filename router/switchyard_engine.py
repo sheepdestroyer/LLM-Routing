@@ -29,6 +29,9 @@ DEFAULT_LOCAL_LLM_CODING_SCORE = 0.271
 PARETO_HIGH_TIER_MIN = 0.66
 PARETO_MEDIUM_TIER_MIN = 0.40
 DEFAULT_SWITCHYARD_CAPABLE_TARGET = "openrouter-auto-code"
+DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD = 0.75
+MIN_SWITCHYARD_AUTO_BASE_THRESHOLD = 0.05
+MAX_SWITCHYARD_AUTO_BASE_THRESHOLD = 0.99
 DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS: tuple[str, ...] = (
     "meta/muse-ember-1.1",
     "openai/gpt-6.2-sol",
@@ -242,13 +245,59 @@ def is_lan_only_request(headers: Mapping[str, str] | None, body: Mapping[str, An
     return False
 
 
-def build_switchyard_toml(litellm_url: str, router_url: str, capable_target: str | None = None) -> str:
+def parse_switchyard_auto_base_threshold(raw: Any) -> float | None:
+    """Parse and validate a Switchyard route/auto decision cutoff in [0.05, 0.99], else None."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            val = float(stripped)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(val) or val < MIN_SWITCHYARD_AUTO_BASE_THRESHOLD or val > MAX_SWITCHYARD_AUTO_BASE_THRESHOLD:
+        return None
+    return round(val, 2)
+
+
+def resolve_switchyard_auto_base_threshold(override: float | None = None) -> float:
+    """Resolve active route/auto decision cutoff from override, SWITCHYARD_AUTO_BASE_THRESHOLD env, or 0.75."""
+    if override is not None:
+        parsed_override = parse_switchyard_auto_base_threshold(override)
+        if parsed_override is not None:
+            return parsed_override
+    raw_env = os.getenv("SWITCHYARD_AUTO_BASE_THRESHOLD")
+    parsed_env = parse_switchyard_auto_base_threshold(raw_env)
+    if parsed_env is not None:
+        return parsed_env
+    if raw_env is not None and raw_env.strip():
+        logger.warning(
+            "Invalid SWITCHYARD_AUTO_BASE_THRESHOLD=%r; defaulting to %.2f",
+            raw_env,
+            DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        )
+    return DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD
+
+
+def build_switchyard_toml(
+    litellm_url: str,
+    router_url: str,
+    capable_target: str | None = None,
+    auto_base_threshold: float | None = None,
+) -> str:
     """Build the Switchyard schema_version=1 TOML policy for homelab routes."""
     litellm_base = f"{litellm_url.rstrip('/')}/v1"
     decisions_endpoint = f"{router_url.rstrip('/')}/v1/decisions"
     resolved_capable = (
         capable_target or os.getenv("SWITCHYARD_CAPABLE_TARGET") or DEFAULT_SWITCHYARD_CAPABLE_TARGET
     ).strip() or DEFAULT_SWITCHYARD_CAPABLE_TARGET
+    resolved_threshold = resolve_switchyard_auto_base_threshold(auto_base_threshold)
     return f"""schema_version = 1
 
 [llm_clients.litellm]
@@ -307,6 +356,9 @@ type = "composite"
 target = "classifier"
 classify_trigger = "user_turn"
 fail_open = true
+
+[routes.auto.classifier.decision]
+cutoff = {resolved_threshold:.2f}
 
 [routes.auto.stage]
 capable_target = "capable"
@@ -665,14 +717,45 @@ async def evaluate_decisions_system_one(
 class SwitchyardEngine:
     """Hosts configured NVIDIA NeMo Switchyard v0.4.0 policy algorithms."""
 
-    def __init__(self, *, litellm_url: str, router_url: str, capable_target: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        litellm_url: str,
+        router_url: str,
+        capable_target: str | None = None,
+        auto_base_threshold: float | None = None,
+    ) -> None:
+        self._litellm_url = litellm_url
+        self._router_url = router_url
+        self._capable_target = capable_target
+        self.auto_base_threshold = resolve_switchyard_auto_base_threshold(auto_base_threshold)
         self.toml = build_switchyard_toml(
             litellm_url=litellm_url,
             router_url=router_url,
             capable_target=capable_target,
+            auto_base_threshold=self.auto_base_threshold,
         )
         self._translator = TranslationEngine()
         self._algorithms: dict[str, Any] | None = None
+
+    def set_auto_base_threshold(self, threshold: float) -> float:
+        """Update route/auto decision cutoff dynamically and invalidate compiled algorithms."""
+        parsed = parse_switchyard_auto_base_threshold(threshold)
+        if parsed is None:
+            raise ValueError(
+                f"auto_base_threshold must be within [{MIN_SWITCHYARD_AUTO_BASE_THRESHOLD:.2f}, "
+                f"{MAX_SWITCHYARD_AUTO_BASE_THRESHOLD:.2f}]"
+            )
+        if parsed != self.auto_base_threshold:
+            self.auto_base_threshold = parsed
+            self.toml = build_switchyard_toml(
+                litellm_url=self._litellm_url,
+                router_url=self._router_url,
+                capable_target=self._capable_target,
+                auto_base_threshold=parsed,
+            )
+            self._algorithms = None
+        return self.auto_base_threshold
 
     def _get_algorithms(self) -> dict[str, Any]:
         if self._algorithms is None:
@@ -731,7 +814,7 @@ class SwitchyardEngine:
 
                 if isinstance(step, Step.CallDecision):
                     if decision_fn is None:
-                        step.call.fail("decision client unavailable")
+                        await step.call.fail(RuntimeError("decision client unavailable"))
                     else:
                         try:
                             decision_payload = await decision_fn(dict(step.call.request))
@@ -741,7 +824,7 @@ class SwitchyardEngine:
 
                             await step.call.respond(_deliver())
                         except Exception as exc:
-                            step.call.fail(str(exc))
+                            await step.call.fail(exc)
                     continue
 
                 if isinstance(step, Step.CallModel):

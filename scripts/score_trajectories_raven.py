@@ -20,11 +20,12 @@ import math
 import os
 import socket
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -42,6 +43,11 @@ OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
 RAVEN_FREE_MODEL = "langchain/raven-1:free"
 RAVEN_PAID_MODEL = "langchain/raven-1"
 RAVEN_PAID_SWITCH_UTC = datetime(2027, 1, 1, tzinfo=UTC)
+DEFAULT_FREE_MIN_INTERVAL_S = 1.0
+DEFAULT_RAVEN_MAX_RETRIES = 3
+DEFAULT_RAVEN_BACKOFF_BASE_S = 2.0
+MAX_RAVEN_RETRY_DELAY_S = 30.0
+RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
 
 DEFAULT_ENV_FILE = Path("/mnt/DATA/boy/prod/LLM-Routing/.env")
 DEFAULT_STATE_FILE = Path.home() / ".local" / "state" / "raven-trajectory-score" / "state.json"
@@ -872,6 +878,26 @@ def reconstruct_session_trajectory(
     return telemetry, truncate_trajectory_messages(messages, max_chars=max_chars)
 
 
+def _parse_retry_after(headers: Any) -> float | None:
+    """Parse numeric ``Retry-After`` seconds from an HTTP error header mapping, else None."""
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if raw is None:
+        return None
+    val = _as_float(str(raw).strip())
+    if val is None or val < 0.0:
+        return None
+    return min(val, MAX_RAVEN_RETRY_DELAY_S)
+
+
+def resolve_min_interval_s(model: str, explicit: float | None = None) -> float:
+    """Return inter-request pacing delay in seconds (1.0s for ``:free`` models by default)."""
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    return DEFAULT_FREE_MIN_INTERVAL_S if model.strip().endswith(":free") else 0.0
+
+
 def evaluate_trajectory_raven(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -880,20 +906,36 @@ def evaluate_trajectory_raven(
     questions: Mapping[str, Any] = RAVEN_QUESTIONS,
     decisions_url: str = OPENROUTER_DECISIONS_URL,
     timeout_s: float = 60.0,
+    max_retries: int = DEFAULT_RAVEN_MAX_RETRIES,
+    backoff_base_s: float = DEFAULT_RAVEN_BACKOFF_BASE_S,
+    sleep_fn: Callable[[float], Any] = time.sleep,
 ) -> dict[str, Any]:
-    """Run a single bundled OpenRouter ``/api/v1/decisions`` call for the given rubrics."""
+    """Run a single bundled OpenRouter ``/api/v1/decisions`` call with 429/5xx exponential backoff."""
     payload = {
         "model": model,
         "state": list(messages),
         "questions": dict(questions),
     }
-    return _http_json(
-        decisions_url,
-        method="POST",
-        headers={"Authorization": f"Bearer {api_key}"},
-        payload=payload,
-        timeout_s=timeout_s,
-    )
+    attempts = max(1, max_retries + 1)
+    for attempt in range(attempts):
+        try:
+            return _http_json(
+                decisions_url,
+                method="POST",
+                headers={"Authorization": f"Bearer {api_key}"},
+                payload=payload,
+                timeout_s=timeout_s,
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_HTTP_STATUSES or attempt >= attempts - 1:
+                raise
+            retry_after = _parse_retry_after(exc.headers)
+            delay = (
+                retry_after if retry_after is not None else min(MAX_RAVEN_RETRY_DELAY_S, backoff_base_s * (2**attempt))
+            )
+            if delay > 0.0:
+                sleep_fn(delay)
+    raise RuntimeError("evaluate_trajectory_raven exhausted retries")  # pragma: no cover
 
 
 def _extract_evidence_quotes(answer: Mapping[str, Any], *, max_quotes: int = 2, max_len: int = 220) -> tuple[str, ...]:
@@ -1819,6 +1861,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Maximum unscored native Hindsight LLM traces to evaluate per run (default: 20).",
     )
     parser.add_argument(
+        "--min-interval",
+        type=float,
+        default=None,
+        help="Minimum seconds between OpenRouter Raven-1 requests (default: 1.0s for :free models, 0.0s for paid).",
+    )
+    parser.add_argument(
         "--output", type=Path, default=None, help="Optional file path to also write the rendered report."
     )
     return parser
@@ -1880,6 +1928,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     base_url = resolve_langfuse_base_url(env_vars, args.base_url)
     model = resolve_raven_model(args.model)
+    min_interval_s = resolve_min_interval_s(model, args.min_interval)
+    last_raven_call_mono: float | None = None
+
+    def _pace_raven_call() -> None:
+        nonlocal last_raven_call_mono
+        now_mono = time.monotonic()
+        if min_interval_s > 0.0 and last_raven_call_mono is not None:
+            wait_s = min_interval_s - (now_mono - last_raven_call_mono)
+            if wait_s > 0.0:
+                time.sleep(wait_s)
+        last_raven_call_mono = time.monotonic()
+
     from_dt = datetime.now(UTC) - timedelta(hours=args.hours)
     from_timestamp = from_dt.isoformat().replace("+00:00", "Z")
 
@@ -1910,6 +1970,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 skipped_count += 1
                 continue
             telemetry, trajectory = reconstruct_session_trajectory(session_id, details, max_chars=args.max_chars)
+            _pace_raven_call()
             raw_resp = evaluate_trajectory_raven(trajectory, api_key=openrouter_key, model=model)
             eval_res = parse_raven_response(raw_resp, telemetry, model=model)
             written = 0
@@ -1955,6 +2016,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 continue
             try:
                 hs_msgs = build_hindsight_trace_messages(item, max_chars=args.max_chars)
+                _pace_raven_call()
                 raw_hs = evaluate_trajectory_raven(
                     hs_msgs,
                     api_key=openrouter_key,

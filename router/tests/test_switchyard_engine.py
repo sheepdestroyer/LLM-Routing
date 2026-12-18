@@ -612,3 +612,87 @@ def test_resolve_openrouter_auto_allowed_models(monkeypatch):
     )
     assert resolve_openrouter_auto_allowed_models() == ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"]
     assert resolve_openrouter_auto_allowed_models("google/gemini-3.8-flash") == ["google/gemini-3.8-flash"]
+
+
+@pytest.mark.asyncio
+async def test_switchyard_auto_base_threshold_parsing_reload_and_fail_open(monkeypatch):
+    from router.switchyard_engine import (
+        DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        SwitchyardEngine,
+        build_switchyard_toml,
+        parse_switchyard_auto_base_threshold,
+        resolve_switchyard_auto_base_threshold,
+    )
+
+    assert parse_switchyard_auto_base_threshold(None) is None
+    assert parse_switchyard_auto_base_threshold(True) is None
+    assert parse_switchyard_auto_base_threshold("") is None
+    assert parse_switchyard_auto_base_threshold("   ") is None
+    assert parse_switchyard_auto_base_threshold("not-a-float") is None
+    assert parse_switchyard_auto_base_threshold(["0.75"]) is None
+    assert parse_switchyard_auto_base_threshold(float("nan")) is None
+    assert parse_switchyard_auto_base_threshold(0.01) is None
+    assert parse_switchyard_auto_base_threshold(1.0) is None
+    assert parse_switchyard_auto_base_threshold(0.754) == 0.75
+    assert parse_switchyard_auto_base_threshold("0.82") == 0.82
+
+    monkeypatch.delenv("SWITCHYARD_AUTO_BASE_THRESHOLD", raising=False)
+    assert resolve_switchyard_auto_base_threshold() == DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD
+    assert resolve_switchyard_auto_base_threshold(0.65) == 0.65
+    assert resolve_switchyard_auto_base_threshold(99.0) == DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD
+
+    monkeypatch.setenv("SWITCHYARD_AUTO_BASE_THRESHOLD", "0.80")
+    assert resolve_switchyard_auto_base_threshold() == 0.80
+    monkeypatch.setenv("SWITCHYARD_AUTO_BASE_THRESHOLD", "bad-val")
+    assert resolve_switchyard_auto_base_threshold() == DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD
+    monkeypatch.setenv("SWITCHYARD_AUTO_BASE_THRESHOLD", "   ")
+    assert resolve_switchyard_auto_base_threshold() == DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD
+    monkeypatch.delenv("SWITCHYARD_AUTO_BASE_THRESHOLD", raising=False)
+
+    toml_default = build_switchyard_toml("http://127.0.0.1:4000", "http://127.0.0.1:5000")
+    assert "[routes.auto.classifier.decision]" in toml_default
+    assert "cutoff = 0.75" in toml_default
+
+    engine = SwitchyardEngine(litellm_url="http://127.0.0.1:4000", router_url="http://127.0.0.1:5000")
+    assert engine.auto_base_threshold == 0.75
+    assert engine.set_auto_base_threshold(0.75) == 0.75
+
+    with pytest.raises(ValueError, match="auto_base_threshold must be within"):
+        engine.set_auto_base_threshold(1.5)
+
+    body = {"model": "route/auto", "messages": [{"role": "user", "content": "Prove Raft safety"}]}
+
+    async def _prob_80(_req: dict) -> dict:
+        return {
+            "answers": {
+                "route": {
+                    "value": {
+                        "type": "choice",
+                        "data": {"selected": "capable", "probabilities": {"capable": 0.80, "efficient": 0.20}},
+                    }
+                }
+            }
+        }
+
+    dec_75 = await engine.decide("route/auto", body, session_id="s-75", decision_fn=_prob_80)
+    assert dec_75.selected_model == "openrouter-auto-code"
+    assert dec_75.evidence.get("capable_threshold") == pytest.approx(0.75)
+
+    # Dynamic reload to 0.90 should now keep the 0.80 prompt local without recreating engine
+    assert engine.set_auto_base_threshold(0.90) == 0.90
+    assert "cutoff = 0.90" in engine.toml
+    dec_90 = await engine.decide("route/auto", body, session_id="s-90", decision_fn=_prob_80)
+    assert dec_90.selected_model == "local-llm"
+    assert dec_90.evidence.get("capable_threshold") == pytest.approx(0.90)
+
+    # Real Switchyard Step.CallDecision.fail(BaseException) fail-open paths (no TypeError)
+    dec_none = await engine.decide("route/auto", body, session_id="s-none", decision_fn=None)
+    assert dec_none.selected_model == "local-llm"
+    assert dec_none.algorithm != "switchyard_fallback"
+
+    async def _boom(_req: dict) -> dict:
+        raise RuntimeError("decision service offline")
+
+    dec_err = await engine.decide("route/auto", body, session_id="s-err", decision_fn=_boom)
+    assert dec_err.selected_model == "local-llm"
+    assert dec_err.algorithm != "switchyard_fallback"

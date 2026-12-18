@@ -478,7 +478,10 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
         seen_urls.append(req.full_url)
         expected_auth = base64.b64encode(b"pk-read:sk-read").decode()
         assert req.headers["Authorization"] == f"Basic {expected_auth}"
-        payload = page1 if len(seen_urls) == 1 else page2
+        if "/api/public/scores" in req.full_url:
+            payload = {"data": [], "meta": {"totalPages": 1}}
+        else:
+            payload = page1 if len(seen_urls) == 1 else page2
         resp = MagicMock()
         resp.__enter__.return_value = BytesIO(json.dumps(payload).encode("utf-8"))
         resp.__exit__.return_value = False
@@ -503,11 +506,12 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
             ]
         )
     assert rc == 0
-    assert len(seen_urls) == 2
+    assert len(seen_urls) == 3
     assert "metadata" in seen_urls[0]
     assert "userId=u1" in seen_urls[0]
     assert "sessionId=s1" in seen_urls[0]
     assert "cursor=cur-2" in seen_urls[1]
+    assert "/api/public/scores" in seen_urls[2]
     out = json.loads(capsys.readouterr().out)
     assert "google_ultra_quota" not in out
     assert out["filters"]["source"] == "gateway"
@@ -667,3 +671,89 @@ def test_load_quota_summary_edge_cases(tmp_path: Path):
     assert stale["samples"] == 0
     stale_lines = es.format_quota_summary_lines(stale)
     assert "delta=n/a" in "\n".join(stale_lines)
+
+
+def test_openrouter_billed_costs_fetch_and_enrichment():
+    import urllib.error
+
+    score_pages = [
+        {
+            "data": [
+                "not-a-dict",
+                {"traceId": "", "value": 0.01},
+                {"traceId": "t-zero", "value": 0.0},
+                {"traceId": "t-1", "value": 0.0002, "metadata": {"openrouter_served_model": "openai/gpt-6.2-sol"}},
+                {"traceId": "t-1", "value": 0.0005, "metadata": "not-a-map"},
+            ],
+            "meta": {"totalPages": 2},
+        },
+        {
+            "data": [
+                {"traceId": "t-2", "value": 0.0003, "metadata": {"openrouter_served_model": "  "}},
+            ],
+            "meta": {"totalPages": 2},
+        },
+    ]
+    idx = {"n": 0}
+
+    def _fake_open(_req, timeout=15):
+        payload = score_pages[idx["n"]]
+        idx["n"] += 1
+        resp = MagicMock()
+        resp.__enter__.return_value = BytesIO(json.dumps(payload).encode("utf-8"))
+        resp.__exit__.return_value = False
+        return resp
+
+    with patch("efficiency_scorecard.urllib.request.urlopen", side_effect=_fake_open):
+        costs = es.fetch_openrouter_billed_costs(
+            base_url="http://127.0.0.1:3011",
+            auth_b64="YWJj",
+            from_timestamp="2026-12-18T00:00:00Z",
+            limit=5,
+        )
+    assert costs == {"t-1": (0.0005, "openai/gpt-6.2-sol"), "t-2": (0.0003, None)}
+
+    # Pagination capped at max_pages=1 exits loop naturally without break
+    idx["n"] = 0
+    with patch("efficiency_scorecard.urllib.request.urlopen", side_effect=_fake_open):
+        capped = es.fetch_openrouter_billed_costs(
+            base_url="http://127.0.0.1:3011",
+            auth_b64="YWJj",
+            from_timestamp="2026-12-18T00:00:00Z",
+            limit=5,
+            max_pages=1,
+        )
+    assert capped == {"t-1": (0.0005, "openai/gpt-6.2-sol")}
+
+    # Fail-open on network error
+    with patch(
+        "efficiency_scorecard.urllib.request.urlopen",
+        side_effect=urllib.error.URLError("offline"),
+    ):
+        assert (
+            es.fetch_openrouter_billed_costs(
+                base_url="http://127.0.0.1:3011",
+                auth_b64="YWJj",
+                from_timestamp="2026-12-18T00:00:00Z",
+            )
+            == {}
+        )
+
+    # Empty cost map returns plain copies
+    raw_obs = [
+        {"traceId": "t-1", "name": "litellm_request", "totalCost": 0.0, "metadata": "bad"},
+        {"traceId": "t-1", "name": "litellm_request", "totalCost": 0.0, "metadata": {}},
+        {"traceId": "t-2", "name": "litellm_request", "totalCost": 0.0},
+        {"traceId": "t-2", "name": "hermes-turn", "totalCost": 0.009},
+    ]
+    assert len(es.enrich_observations_with_openrouter_costs(raw_obs, {})) == 4
+
+    enriched = es.enrich_observations_with_openrouter_costs(raw_obs, costs)
+    assert enriched[0]["totalCost"] == 0.0005
+    assert enriched[0]["metadata"]["openrouter_served_model"] == "openai/gpt-6.2-sol"
+    # Second gateway obs in same trace is not double-attributed
+    assert enriched[1]["totalCost"] == 0.0
+    assert enriched[2]["totalCost"] == 0.0003
+    assert "openrouter_served_model" not in enriched[2]["metadata"]
+    # Already-priced observation keeps its existing cost
+    assert enriched[3]["totalCost"] == 0.009
