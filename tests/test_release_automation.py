@@ -105,7 +105,7 @@ def test_start_stack_and_compose_manifest_consistency():
     assert 'manifests = [os.path.join(workdir, "pod.yaml")]' not in start_stack
     assert 'manifest = os.path.join(workdir, "pod.yaml")' in start_stack
     assert "docker-compose.yml" not in (ROOT / "scripts" / "package_release.sh").read_text()
-    assert "DEPRECATED" in (ROOT / "docker-compose.yml").read_text()
+    assert not (ROOT / "docker-compose.yml").exists()
 
     pod_images = [
         m.group(1)

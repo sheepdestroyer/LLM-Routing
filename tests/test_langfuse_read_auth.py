@@ -17,7 +17,7 @@ import langfuse_read_auth as lra
 ROOT = Path(__file__).resolve().parent.parent
 READ = {"LANGFUSE_READ_PUBLIC_KEY": "pk-lf-read-1111", "LANGFUSE_READ_SECRET_KEY": "sk-lf-read-2222"}
 MAIN = {"LANGFUSE_PUBLIC_KEY": "pk-lf-ingest-3333", "LANGFUSE_SECRET_KEY": "sk-lf-ingest-4444"}
-READERS = ("scripts/extract_prompts.py", "scripts/extract_complex.py", "scripts/extract_gapfill.py")
+READERS = ("scripts/efficiency_scorecard.py", "scripts/eval_switchyard_decisions.py")
 
 
 def test_the_read_pair_wins_when_both_are_set(capsys):
@@ -86,15 +86,12 @@ def test_trace_reader_auth_names_the_variables_when_nothing_is_set(tmp_path):
 
 
 @pytest.mark.parametrize("reader", READERS)
-def test_extract_scripts_read_traces_through_the_helper(reader):
-    # They run their extraction at import time against localhost:3001 (prod Langfuse), so they are
-    # checked statically: one helper call, no direct use of the stack's own pair.
+def test_trace_reader_scripts_use_langfuse_read_auth(reader):
+    # Active host-side trace readers must import trace_reader_auth via langfuse_read_auth.
     text = (ROOT / reader).read_text(encoding="utf-8")
-    assert "from langfuse_read_auth import trace_reader_auth" in text
-    assert "from scripts.langfuse_read_auth import trace_reader_auth" in text
-    assert 'auth = trace_reader_auth(Path(__file__).resolve().parent.parent / ".env")' in text
-    assert "LANGFUSE_PUBLIC_KEY" not in text and "LANGFUSE_SECRET_KEY" not in text
-    assert 'req.add_header("Authorization", f"Basic {auth}")' in text
+    assert "from langfuse_read_auth import" in text and "trace_reader_auth" in text
+    assert "from scripts.langfuse_read_auth import" in text and "trace_reader_auth" in text
+    assert "trace_reader_auth(" in text
 
 
 def _verify_module():

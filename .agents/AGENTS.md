@@ -7,7 +7,7 @@ Host-wide rules live in `~/AGENTS.md` (`E1`–`LOG6`, sudoless user `boy`). This
 Query the dedicated NotebookLM notebook (`LLM-Routing-KB`, alias `llm-triage-gateway`, URL: `https://notebooklm.google.com/notebook/826cbd87-7969-4b0e-a38e-5517b5ab7d28`) via MCP `notebook_query` before architectural changes to:
 - FastAPI triage router, NVIDIA NeMo Switchyard (`route/*`, `/v1/decisions`), and `X-Lan-Only` privacy isolation
 - LiteLLM proxy, PostgreSQL dynamic model sync (`router/model_sync.py`), and `local-llm*` pooling (`x570-llm` + `gx10-llm`)
-- Langfuse v4 OTEL observability, ClickHouse, Valkey, MinIO, Pareto guardrails, and Raven trajectory scoring
+- Langfuse v4 OTEL observability, ClickHouse, Valkey, MinIO, Pareto guardrails, Raven trajectory scoring, and the Control Center `/dashboard` (`router/dashboard_telemetry.py`)
 
 ## Git, Testing & CI Gate
 

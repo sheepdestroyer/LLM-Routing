@@ -37,6 +37,6 @@ Check afterwards: no `Error decrypting` line in the LiteLLM journal, every DB de
 
 Rollback before the second boot: restore the `.env` backup and `./start-stack.sh --replace` only if the migration boot has not run; once it has, restore the database backup as well. After the second boot: restore the database backup and the `.env` backup, `podman secret rm <namespace>-litellm-salt-key`, then `./start-stack.sh --replace`.
 
-## The hand-made drop-in of 2026-11-08
+## Historical note: the hand-made drop-in of 2026-11-08
 
-Before v0.1.96 the repository did not pass the salt key, so the credential rotation of 2026-11-08 added `~/.config/containers/systemd/<namespace>/<namespace>-litellm.container.d/50-litellm-salt-key.conf` with `Secret=<namespace>-litellm-salt-key,type=env,target=LITELLM_SALT_KEY`. It names the same secret as the unit now does: Quadlet emits the flag twice and Podman accepts the duplicate, so both may coexist, and `apply` reports the drop-in as redundant. Keep it while a rollback to v0.1.95 or older is possible (those releases do not render the line), then delete it and run `systemctl --user daemon-reload`.
+Before v0.1.96 the repository did not pass the salt key, so the credential rotation of 2026-11-08 added `~/.config/containers/systemd/<namespace>/<namespace>-litellm.container.d/50-litellm-salt-key.conf` with `Secret=<namespace>-litellm-salt-key,type=env,target=LITELLM_SALT_KEY`. That drop-in was retired and deleted on 2026-12-18 once prod moved past v0.1.96; `litellm_secrets.py` still detects and reports any leftover drop-in cleanly.
