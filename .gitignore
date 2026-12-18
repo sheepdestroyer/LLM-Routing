@@ -1,45 +1,35 @@
-# Exclude local environment files containing API keys
+# Local environment files containing API keys
 .env
 
-# Exclude Podman runtime file generated dynamically at startup
-pod-run.yaml
-
-# Exclude persistent database and cache storages (all under data/ and data-dev/)
+# Persistent database and cache storage (all under data/ and data-dev/)
 data/
 data-dev/
 .coverage
 
-
-# Exclude auto-generated backups
+# Auto-generated backups
 backups/
 
-# OS-specific clutter
+# OS & Python cache clutter
 .DS_Store
 Thumbs.db
-router/config.yaml.tpl
 __pycache__/
 router/__pycache__/
+.cache/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
 
-# Runtime data (regenerated on each run)
+# Runtime telemetry files (regenerated on each run)
 router/router_stats.json
-router/quantization_report.txt
 router/router_timeline.json
-router/best_free_model.json
-router/free_models_roster.json
 
-# Dev venv
+# Python virtual environments
 .venv/
+venv/
 
-# agent artifacts
+# Agent & local scratch artifacts
 .hermes/
-.jules/
 .local/
 workdirs/
 pr_description.txt
-
-# Python virtual environment
-.venv/
-
-.cache/
 test_output*.log
-venv/

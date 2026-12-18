@@ -1,6 +1,6 @@
 """Deploy output never carries a secret value.
 
-start-stack.sh output (also printed by upgrade-prod.sh and start-dev.sh) ends up in terminals,
+start-stack.sh output (also printed by upgrade-prod.sh) ends up in terminals,
 upgrade logs and agent transcripts. The success banner names where each credential lives
 (variable and file), never its value; no echo/printf in the deploy scripts expands a credential.
 """
@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / "start-stack.sh").read_text()
 DEPLOY_SCRIPTS = (
     "start-stack.sh",
-    "start-dev.sh",
     "scripts/upgrade-prod.sh",
     "scripts/backup.sh",
     "scripts/dev-setup.sh",

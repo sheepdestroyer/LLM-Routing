@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-routing"
-version = "0.1.79"
+version = "0.1.120"
 description = "FastAPI LLM Triage Gateway & Multi-Model Proxy"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
@@ -33,6 +33,9 @@ dev = [
     "ruff>=0.9.0",
     "mypy>=1.14.0",
 ]
+
+[tool.setuptools.packages.find]
+include = ["router*"]
 
 [tool.ruff]
 line-length = 120
@@ -107,4 +110,25 @@ exclude_lines = [
     "raise NotImplementedError",
     "if __name__ == .__main__.:",
     "if TYPE_CHECKING:",
+]
+
+[tool.pytest.ini_options]
+addopts = "-n auto --import-mode=importlib --ignore=tests/e2e"
+testpaths = ["tests", "router/tests", "litellm/tests"]
+norecursedirs = [
+    "clickhouse-data",
+    "postgres-data",
+    "langfuse-data",
+    "redis-lf-data",
+    "valkey-data",
+    "minio-data",
+    ".git",
+    ".github",
+    "scripts",
+]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::starlette.exceptions.StarletteDeprecationWarning",
 ]
