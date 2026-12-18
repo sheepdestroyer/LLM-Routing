@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -547,11 +548,24 @@ def test_raven_eval_parsing_severity_scoring_state_report_and_email(tmp_path: Pa
     sf.write_text('{"scored_sessions": []}', encoding="utf-8")
     assert mod.load_scorer_state(sf) == {"scored_sessions": {}}
 
-    # Digest summary & Markdown rendering (empty + populated with >3 quotes + zero quotes)
+    # Digest summary & Markdown rendering (empty + populated with >3 quotes + zero quotes + quota header)
     empty_md = mod.render_digest_markdown(
-        [], model="langchain/raven-1:free", hours=24, skipped_count=2, failed_count=0, dry_run=True
+        [],
+        model="langchain/raven-1:free",
+        hours=24,
+        skipped_count=2,
+        failed_count=0,
+        dry_run=True,
+        quota_summary={
+            "current_used_pct": 1.8,
+            "delta_pct": None,
+            "reset_at": None,
+            "samples": 0,
+            "window_hours": 24.0,
+        },
     )
     assert "No new unscored sessions" in empty_md
+    assert "Google AI Ultra Quota:** `1.80%` used (`n/a` over 24h, samples=0) | resets `unknown`" in empty_md
 
     no_ev_raw = _sample_raven_response()
     for ans in no_ev_raw["answers"].values():
@@ -564,7 +578,15 @@ def test_raven_eval_parsing_severity_scoring_state_report_and_email(tmp_path: Pa
         skipped_count=1,
         failed_count=1,
         dry_run=False,
+        quota_summary={
+            "current_used_pct": 2.1,
+            "delta_pct": 0.4,
+            "reset_at": "2027-01-01T08:00:00+00:00",
+            "samples": 12,
+            "window_hours": 48.0,
+        },
     )
+    assert "Google AI Ultra Quota:** `2.10%` used (`+0.40%` over 48h, samples=12) | resets `2027-01-01`" in full_md
     assert "Top 5 Lowest-Scoring / Highest-Regret Sessions" in full_md
     assert "Evidence Excerpts" in full_md
     assert "Tuning Hints" in full_md
@@ -643,6 +665,20 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
 
     emailed: list[dict] = []
     out_file = tmp_path / "report.json"
+    quota_log = tmp_path / "quota.jsonl"
+    quota_log.write_text(
+        json.dumps(
+            {
+                "ts": datetime.now(UTC).isoformat(),
+                "used_pct": 1.8,
+                "reset_at": "2027-01-01T08:00:00+00:00",
+                "plan": None,
+                "ok": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     with (
         patch.object(mod, "fetch_recent_traces", return_value=traces_list),
@@ -651,6 +687,31 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
         patch.object(mod, "evaluate_trajectory_raven", return_value=_sample_raven_response()),
         patch.object(mod, "post_langfuse_scores", return_value=5) as mock_post,
         patch.object(mod, "send_digest_email", side_effect=lambda **kw: emailed.append(kw) or "ok"),
+        patch.object(mod, "fetch_hindsight_llm_traces", return_value=[]),
+        patch.object(
+            mod,
+            "fetch_hindsight_summary",
+            return_value={
+                "available": True,
+                "bank_id": "hermes",
+                "total_documents": 2,
+                "total_nodes": 64,
+                "total_observations": 48,
+                "total_links": 492,
+                "pending_operations": 0,
+                "failed_operations": 0,
+                "pending_consolidation": 0,
+                "failed_consolidation": 0,
+                "last_consolidated_at": "2026-12-17T23:16:46+00:00",
+                "llm_calls_total": 4,
+                "llm_input_tokens": 1200,
+                "llm_cached_tokens": 900,
+                "llm_output_tokens": 150,
+                "llm_thoughts_tokens": 80,
+                "retain_documents_total": 2,
+                "recall_calls_total": 5,
+            },
+        ),
     ):
         rc = mod.main(
             [
@@ -658,6 +719,8 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
                 str(env_full),
                 "--state-file",
                 str(state_file),
+                "--quota-log",
+                str(quota_log),
                 "--limit",
                 "1",
                 "--notify-email",
@@ -669,19 +732,23 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
     assert rc == 0
     assert mock_post.call_count == 1
     assert len(emailed) == 1
+    assert "Google AI Ultra Quota:" in emailed[0]["text_body"]
+    assert "Hindsight Memory (`hermes`):" in emailed[0]["text_body"]
     captured = capsys.readouterr()
     assert "failed to evaluate session sess-fail" in captured.err
     payload = json.loads(captured.out)
     assert payload["skipped_count"] == 3
     assert payload["failed_count"] == 1
     assert payload["emailed"] is True
+    assert payload["google_ultra_quota"]["current_used_pct"] == 1.8
+    assert payload["hindsight_memory"]["total_nodes"] == 64
     assert payload["summary"]["sessions_scored"] == 1
     assert payload["sessions"][0]["scores_written"] == 5
     assert out_file.exists()
     saved = json.loads(state_file.read_text(encoding="utf-8"))
     assert "sess-good" in saved["scored_sessions"]
 
-    # Dry-run with Markdown output, no writes, no state change, no email
+    # Dry-run with Markdown output, missing quota log -> no quota header, no writes, no state change, no email
     state_before = state_file.read_text(encoding="utf-8")
     with (
         patch.object(
@@ -703,10 +770,474 @@ def test_cli_main_lifecycle_dry_run_live_skip_fail_and_errors(tmp_path: Path, ca
                 str(env_full),
                 "--state-file",
                 str(state_file),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
+                "--hindsight-url",
+                "",
             ]
         )
     assert rc2 == 0
     assert mock_post_dry.call_count == 0
     assert mock_mail_dry.call_count == 0
     assert state_file.read_text(encoding="utf-8") == state_before
-    assert "DRY-RUN" in capsys.readouterr().out
+    dry_out = capsys.readouterr().out
+    assert "DRY-RUN" in dry_out
+    assert "Google AI Ultra Quota:" not in dry_out
+    assert "Hindsight Memory" not in dry_out
+
+    # JSON output when quota log is missing and hindsight disabled omits both keys
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=[]),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+    ):
+        rc3 = mod.main(
+            [
+                "--dry-run",
+                "--json",
+                "--env-file",
+                str(env_full),
+                "--state-file",
+                str(state_file),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
+                "--hindsight-url",
+                "",
+            ]
+        )
+    assert rc3 == 0
+    payload3 = json.loads(capsys.readouterr().out)
+    assert "google_ultra_quota" not in payload3
+    assert "hindsight_memory" not in payload3
+
+
+def test_hindsight_prometheus_parser_and_summary():
+    sample_metrics = (
+        "# HELP hindsight_llm_calls_total Total calls\n"
+        "# TYPE hindsight_llm_calls_total counter\n"
+        "\n"
+        "malformed_single_token\n"
+        'hindsight_llm_calls_total{model="gx10-llm",scope="retain"} 3.0\n'
+        'hindsight_llm_calls_total{model="gx10-llm",scope="recall"} 2.0\n'
+        'hindsight_llm_calls_total{model="gx10-llm",scope="bad"} not_a_float\n'
+        'other_metric{foo="bar"} 99.0\n'
+        "hindsight_retain_documents_total 7\n"
+    )
+    totals = mod.parse_prometheus_counter_totals(
+        sample_metrics,
+        ("hindsight_llm_calls_total", "hindsight_retain_documents_total"),
+    )
+    assert totals == {"hindsight_llm_calls_total": 5.0, "hindsight_retain_documents_total": 7.0}
+
+    # Empty URL disables Hindsight query
+    assert mod.fetch_hindsight_summary("   ") is None
+
+    # Happy path with stats + metrics
+    stats_body = json.dumps(
+        {
+            "bank_id": "hermes",
+            "total_documents": 3,
+            "total_nodes": 70,
+            "total_observations": 50,
+            "total_links": 510,
+            "pending_operations": 1,
+            "failed_operations": 0,
+            "pending_consolidation": 2,
+            "failed_consolidation": 0,
+            "last_consolidated_at": "2026-12-18T00:00:00Z",
+        }
+    ).encode()
+    metrics_body = (
+        b'hindsight_llm_calls_total{model="gx10-llm"} 4.0\n'
+        b'hindsight_llm_tokens_input_tokens_total{model="gx10-llm"} 100.0\n'
+        b'hindsight_llm_tokens_cached_input_tokens_total{model="gx10-llm"} 80.0\n'
+        b'hindsight_llm_tokens_output_tokens_total{model="gx10-llm"} 20.0\n'
+        b'hindsight_llm_tokens_thoughts_tokens_total{model="gx10-llm"} 10.0\n'
+        b'hindsight_retain_documents_total{bank="hermes"} 3.0\n'
+        b'hindsight_recall_phase_duration_seconds_count{bank="hermes"} 6.0\n'
+    )
+
+    class _FakeResp:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_open(url: str, timeout: float = 5.0):
+        if url.endswith("/stats"):
+            return _FakeResp(stats_body)
+        return _FakeResp(metrics_body)
+
+    with patch.object(mod.urllib.request, "urlopen", side_effect=_fake_open):
+        summary = mod.fetch_hindsight_summary("http://127.0.0.1:8888/", bank="hermes")
+    assert summary is not None
+    assert summary["available"] is True
+    assert summary["total_nodes"] == 70
+    assert summary["llm_calls_total"] == 4
+    assert summary["llm_cached_tokens"] == 80
+    assert summary["recall_calls_total"] == 6
+    line = mod._format_hindsight_header_line(summary)
+    assert "docs=3, nodes=70 (obs=50), links=510" in line
+    assert "pending=1/2, failed=0/0" in line
+    assert "LLM calls=4 (in=100, cached=80, out=20, thoughts=10)" in line
+
+    # Metrics endpoint fails softly while stats still succeed
+    def _metrics_fail(url: str, timeout: float = 5.0):
+        if url.endswith("/stats"):
+            return _FakeResp(stats_body)
+        raise OSError("metrics refused")
+
+    with patch.object(mod.urllib.request, "urlopen", side_effect=_metrics_fail):
+        summary_no_metrics = mod.fetch_hindsight_summary("http://127.0.0.1:8888", bank="hermes")
+    assert summary_no_metrics is not None
+    assert summary_no_metrics["available"] is True
+    assert summary_no_metrics["llm_calls_total"] == 0
+
+    # Non-dict stats payload -> fail-open unavailable
+    with patch.object(mod.urllib.request, "urlopen", return_value=_FakeResp(b"[]")):
+        bad_summary = mod.fetch_hindsight_summary("http://127.0.0.1:8888", bank="hermes")
+    assert bad_summary is not None
+    assert bad_summary["available"] is False
+    assert "not a JSON object" in bad_summary["error"]
+    assert "unavailable" in mod._format_hindsight_header_line(bad_summary)
+
+    # Stats endpoint unreachable -> fail-open unavailable
+    with patch.object(mod.urllib.request, "urlopen", side_effect=OSError("conn refused")):
+        down_summary = mod.fetch_hindsight_summary("http://127.0.0.1:8888", bank="hermes")
+    assert down_summary is not None
+    assert down_summary["available"] is False
+    assert "conn refused" in mod._format_hindsight_header_line(down_summary)
+
+
+def _sample_hindsight_item(
+    trace_id: str = "hs-trace-001",
+    *,
+    operation: str = "consolidation",
+    scope: str = "consolidation",
+    status: str = "success",
+    started_at: str = "2026-12-18T00:10:00+00:00",
+    error: str | None = None,
+    output: Any = '{"facts": [{"fact_id": "F1"}]}',
+    input_msgs: Any = None,
+    thoughts_tokens: int = 100,
+    output_tokens: int = 200,
+) -> dict[str, Any]:
+    if input_msgs is None:
+        input_msgs = [
+            {"role": "system", "content": "Extract and consolidate memories."},
+            {"role": "user", "content": "User upgraded local-embed to embeddinggemma-2."},
+        ]
+    return {
+        "id": trace_id,
+        "operation": operation,
+        "scope": scope,
+        "model": "gx10-llm",
+        "status": status,
+        "error": error,
+        "duration_ms": 12000,
+        "input_tokens": 2000,
+        "cached_tokens": 1500,
+        "output_tokens": output_tokens,
+        "thoughts_tokens": thoughts_tokens,
+        "started_at": started_at,
+        "input": input_msgs,
+        "output": output,
+    }
+
+
+def _sample_hindsight_raven_response(
+    *,
+    precision_raw: float = 3.5,
+    efficiency_raw: float = 3.2,
+    consolidation: str = "accurate",
+    evidence: bool = True,
+) -> dict[str, Any]:
+    ev = [{"text": "Evidence line 1", "score": 0.9}, {"text": "Evidence line 2", "score": 0.8}] if evidence else []
+    return {
+        "model": "langchain/raven-1:free",
+        "answers": {
+            "hindsight_extraction_precision": {
+                "score": precision_raw,
+                "confidence": 0.9,
+                "probabilities": {"4": 0.9},
+                "evidence": ev,
+            },
+            "hindsight_consolidation_quality": {
+                "choice": consolidation,
+                "confidence": 0.85,
+                "probabilities": {consolidation: 0.85},
+                "evidence": ev,
+            },
+            "hindsight_llm_efficiency": {
+                "score": efficiency_raw,
+                "confidence": 0.88,
+                "probabilities": {"4": 0.88},
+                "evidence": ev,
+            },
+        },
+        "usage": {"input_tokens": 1234, "cost": 0.0},
+    }
+
+
+def test_hindsight_native_trace_fetch_build_parse_and_render(tmp_path: Path, capsys):
+    # _parse_iso_dt edge cases
+    assert mod._parse_iso_dt("") is None
+    assert mod._parse_iso_dt("not-a-date") is None
+    assert mod._parse_iso_dt("2026-12-18T00:00:00").tzinfo is UTC
+    assert mod._parse_iso_dt("2026-12-18T00:00:00Z").tzinfo is not None
+
+    # fetch_hindsight_llm_traces edge cases
+    assert mod.fetch_hindsight_llm_traces("  ") == []
+    assert mod.fetch_hindsight_llm_traces("http://127.0.0.1:8888", limit=0) == []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch.object(mod.urllib.request, "urlopen", side_effect=OSError("down")):
+        assert mod.fetch_hindsight_llm_traces("http://127.0.0.1:8888") == []
+
+    with patch.object(mod.urllib.request, "urlopen", return_value=_FakeResp(b'{"items": "bad"}')):
+        assert mod.fetch_hindsight_llm_traces("http://127.0.0.1:8888") == []
+
+    raw_items = [
+        "not-a-dict",
+        {"id": ""},
+        _sample_hindsight_item("old-1", started_at="2026-12-10T00:00:00+00:00"),
+        _sample_hindsight_item("new-1", started_at="2026-12-18T00:10:00+00:00"),
+        _sample_hindsight_item("nodate-1", started_at=""),
+    ]
+    payload_bytes = json.dumps({"items": raw_items}).encode()
+    with patch.object(mod.urllib.request, "urlopen", return_value=_FakeResp(payload_bytes)):
+        got = mod.fetch_hindsight_llm_traces(
+            "http://127.0.0.1:8888",
+            from_dt=datetime(2026, 12, 17, 0, 0, tzinfo=UTC),
+        )
+    assert [it["id"] for it in got] == ["new-1", "nodate-1"]
+
+    with patch.object(mod.urllib.request, "urlopen", return_value=_FakeResp(payload_bytes)):
+        got_all = mod.fetch_hindsight_llm_traces("http://127.0.0.1:8888", from_dt=None)
+    assert [it["id"] for it in got_all] == ["old-1", "new-1", "nodate-1"]
+
+    # build_hindsight_trace_messages edge cases (invalid entries, weird role, dict content, dict/empty output, no user msg)
+    msgs_clean = mod.build_hindsight_trace_messages(_sample_hindsight_item())
+    assert msgs_clean[0]["role"] == "system"
+    assert msgs_clean[-1]["role"] == "assistant"
+
+    msgs_edge = mod.build_hindsight_trace_messages(
+        _sample_hindsight_item(
+            status="error",
+            error="timeout",
+            output=None,
+            input_msgs=[
+                "skip-non-mapping",
+                {"role": "weird_role", "content": {"k": "v"}},
+                {"role": "system", "content": "   "},
+            ],
+        )
+    )
+    assert "error=timeout" in msgs_edge[0]["content"]
+    assert any(m["role"] == "user" and '{"k": "v"}' in m["content"] for m in msgs_edge)
+    assert "[no assistant output; status=error; error=timeout]" in msgs_edge[-1]["content"]
+
+    msgs_dict_out = mod.build_hindsight_trace_messages(
+        _sample_hindsight_item(
+            output={"ok": True},
+            input_msgs="not-a-list",
+        )
+    )
+    assert msgs_dict_out[1]["role"] == "user"
+    assert '{"ok": true}' in msgs_dict_out[-1]["content"]
+
+    # parse_hindsight_raven_response error branches
+    item = _sample_hindsight_item()
+    with pytest.raises(ValueError, match="missing 'answers'"):
+        mod.parse_hindsight_raven_response({}, item, model="langchain/raven-1:free")
+
+    bad_score_resp = _sample_hindsight_raven_response()
+    bad_score_resp["answers"]["hindsight_extraction_precision"] = {}
+    with pytest.raises(ValueError, match="Missing numeric 'score'"):
+        mod.parse_hindsight_raven_response(bad_score_resp, item, model="langchain/raven-1:free")
+
+    bad_choice_resp = _sample_hindsight_raven_response()
+    bad_choice_resp["answers"]["hindsight_consolidation_quality"] = {}
+    with pytest.raises(ValueError, match="Missing 'choice'"):
+        mod.parse_hindsight_raven_response(bad_choice_resp, item, model="langchain/raven-1:free")
+
+    bad_opt_resp = _sample_hindsight_raven_response(consolidation="bogus")
+    with pytest.raises(ValueError, match="Unexpected choice"):
+        mod.parse_hindsight_raven_response(bad_opt_resp, item, model="langchain/raven-1:free")
+
+    # Happy, partial, degraded, error & clean tuning hints
+    res_clean = mod.parse_hindsight_raven_response(
+        _sample_hindsight_raven_response(precision_raw=3.5, efficiency_raw=3.5, consolidation="accurate"),
+        item,
+        model="langchain/raven-1:free",
+    )
+    assert res_clean.tuning_hints == ("Memory extraction/consolidation trace looks clean.",)
+
+    res_bad = mod.parse_hindsight_raven_response(
+        _sample_hindsight_raven_response(
+            precision_raw=1.0, efficiency_raw=1.0, consolidation="degraded", evidence=False
+        ),
+        _sample_hindsight_item(status="error", thoughts_tokens=1000, output_tokens=100),
+        model="langchain/raven-1:free",
+    )
+    assert res_bad.severity > res_clean.severity
+    assert any("status=error" in h for h in res_bad.tuning_hints)
+    assert any("Low extraction precision" in h for h in res_bad.tuning_hints)
+    assert any("Degraded consolidation" in h for h in res_bad.tuning_hints)
+    assert any("High reasoning/output ratio" in h for h in res_bad.tuning_hints)
+
+    res_partial = mod.parse_hindsight_raven_response(
+        _sample_hindsight_raven_response(precision_raw=3.5, efficiency_raw=3.5, consolidation="partial"),
+        item,
+        model="langchain/raven-1:free",
+    )
+    assert any("Partial consolidation" in h for h in res_partial.tuning_hints)
+
+    # summarize_hindsight_eval_results empty vs populated + render_digest_markdown section
+    empty_sum = mod.summarize_hindsight_eval_results([])
+    assert empty_sum["traces_scored"] == 0
+    md_empty_hs = mod.render_digest_markdown(
+        [],
+        model="langchain/raven-1:free",
+        hours=24,
+        skipped_count=0,
+        failed_count=0,
+        dry_run=True,
+        hindsight_traces_skipped=2,
+    )
+    assert "## Hindsight Internal LLM Trace Audit" in md_empty_hs
+    assert "_No new unscored Hindsight LLM traces found in this window._" in md_empty_hs
+
+    md_with_hs = mod.render_digest_markdown(
+        [],
+        model="langchain/raven-1:free",
+        hours=24,
+        skipped_count=0,
+        failed_count=0,
+        dry_run=True,
+        hindsight_trace_results=[res_clean, res_bad],
+    )
+    assert "### Top Lowest-Scoring Hindsight Traces" in md_with_hs
+    assert "- **Evidence Excerpts:**" in md_with_hs
+
+    # End-to-end main() with Hindsight trace evaluation: skip, score, fail, limit, state save & JSON
+    env_full = tmp_path / ".env"
+    env_full.write_text(
+        "OPENROUTER_API_KEY=sk-or-test\nLANGFUSE_READ_PUBLIC_KEY=pk-r\nLANGFUSE_READ_SECRET_KEY=sk-r\n"
+        "LANGFUSE_PUBLIC_KEY=pk-w\nLANGFUSE_SECRET_KEY=sk-w\n",
+        encoding="utf-8",
+    )
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps({"scored_sessions": {}, "scored_hindsight_traces": {"hs-skip": {"scored_at": "2026-12-17"}}}),
+        encoding="utf-8",
+    )
+
+    hs_batch = [
+        _sample_hindsight_item("hs-skip"),
+        _sample_hindsight_item("hs-fail"),
+        _sample_hindsight_item("hs-ok-1"),
+        _sample_hindsight_item("hs-ok-2"),
+    ]
+
+    def _fake_eval(msgs, **kwargs):
+        if "hs-fail" in msgs[0]["content"]:
+            raise RuntimeError("transient raven error")
+        return _sample_hindsight_raven_response()
+
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=[]),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+        patch.object(mod, "fetch_hindsight_summary", return_value={"available": True, "bank_id": "hermes"}),
+        patch.object(mod, "fetch_hindsight_llm_traces", return_value=hs_batch),
+        patch.object(mod, "evaluate_trajectory_raven", side_effect=_fake_eval),
+    ):
+        rc = mod.main(
+            [
+                "--env-file",
+                str(env_full),
+                "--state-file",
+                str(state_file),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
+                "--hindsight-trace-limit",
+                "1",
+                "--json",
+            ]
+        )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "failed to evaluate Hindsight trace hs-fail" in captured.err
+    payload = json.loads(captured.out)
+    audit = payload["hindsight_trace_audit"]
+    assert audit["skipped_count"] == 1
+    assert audit["failed_count"] == 1
+    assert audit["summary"]["traces_scored"] == 1
+    assert audit["traces"][0]["trace_id"] == "hs-ok-1"
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "hs-ok-1" in saved["scored_hindsight_traces"]
+    assert "hs-ok-2" not in saved["scored_hindsight_traces"]
+
+    # --dry-run does not save scored_hindsight_traces; --no-hindsight-trace-eval skips entirely
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=[]),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+        patch.object(mod, "fetch_hindsight_summary", return_value={"available": True, "bank_id": "hermes"}),
+        patch.object(mod, "fetch_hindsight_llm_traces", return_value=[_sample_hindsight_item("hs-dry")]),
+        patch.object(mod, "evaluate_trajectory_raven", return_value=_sample_hindsight_raven_response()),
+    ):
+        rc_dry = mod.main(
+            [
+                "--dry-run",
+                "--env-file",
+                str(env_full),
+                "--state-file",
+                str(state_file),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
+            ]
+        )
+    assert rc_dry == 0
+    assert "## Hindsight Internal LLM Trace Audit" in capsys.readouterr().out
+    assert "hs-dry" not in json.loads(state_file.read_text(encoding="utf-8"))["scored_hindsight_traces"]
+
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=[]),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+        patch.object(mod, "fetch_hindsight_summary", return_value={"available": True, "bank_id": "hermes"}),
+        patch.object(mod, "fetch_hindsight_llm_traces") as mock_fetch_hs,
+    ):
+        rc_off = mod.main(
+            [
+                "--dry-run",
+                "--no-hindsight-trace-eval",
+                "--json",
+                "--env-file",
+                str(env_full),
+                "--state-file",
+                str(state_file),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
+            ]
+        )
+    assert rc_off == 0
+    assert mock_fetch_hs.call_count == 0
+    assert "hindsight_trace_audit" not in json.loads(capsys.readouterr().out)

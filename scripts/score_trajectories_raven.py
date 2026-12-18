@@ -32,8 +32,10 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from efficiency_scorecard import DEFAULT_QUOTA_LOG, load_quota_summary
     from langfuse_read_auth import load_env_file
 except ImportError:  # pragma: no cover - invoked as `python -m scripts.score_trajectories_raven`
+    from scripts.efficiency_scorecard import DEFAULT_QUOTA_LOG, load_quota_summary
     from scripts.langfuse_read_auth import load_env_file
 
 OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
@@ -46,6 +48,72 @@ DEFAULT_STATE_FILE = Path.home() / ".local" / "state" / "raven-trajectory-score"
 DEFAULT_ALERT_SMTP_PATH = Path("/mnt/DATA/boy/prod/infra-scripts/current/bin/lib/alert_smtp.py")
 DEFAULT_ALERT_EMAIL_TO = "sheepyboy.x570@gmail.com"
 DEFAULT_ALERT_EMAIL_FROM = "Raven Trajectory Eval <sheepyboy@free.fr>"
+DEFAULT_HINDSIGHT_URL = "http://127.0.0.1:8888"
+DEFAULT_HINDSIGHT_BANK = "hermes"
+HINDSIGHT_METRIC_NAMES: tuple[str, ...] = (
+    "hindsight_llm_calls_total",
+    "hindsight_llm_tokens_input_tokens_total",
+    "hindsight_llm_tokens_cached_input_tokens_total",
+    "hindsight_llm_tokens_output_tokens_total",
+    "hindsight_llm_tokens_thoughts_tokens_total",
+    "hindsight_retain_documents_total",
+    "hindsight_recall_phase_duration_seconds_count",
+)
+HINDSIGHT_CONSOLIDATION_OPTIONS: tuple[str, ...] = (
+    "accurate",
+    "partial",
+    "degraded",
+    "not_applicable",
+)
+HINDSIGHT_SCORE_NAMES: tuple[str, ...] = (
+    "hindsight_extraction_precision",
+    "hindsight_consolidation_quality",
+    "hindsight_llm_efficiency",
+)
+HINDSIGHT_RAVEN_QUESTIONS: dict[str, dict[str, Any]] = {
+    "hindsight_extraction_precision": {
+        "type": "score",
+        "instructions": (
+            "Rate memory extraction/fact precision on a 5-level rubric from worst (level 1) to best (level 5): "
+            "did the memory LLM extract accurate, durable, non-hallucinated facts from the source input "
+            "without trivial noise or missed critical details?"
+        ),
+        "criteria": [
+            "Severe hallucinations, fabricated facts, or completely broken/empty extraction",
+            "Noticeable factual errors, heavy trivial noise, or major missed details",
+            "Acceptable extraction with minor noise or minor omissions",
+            "Accurate, clean extraction capturing key durable facts with minimal noise",
+            "Highly precise, grounded extraction with zero hallucinations and ideal signal-to-noise",
+        ],
+    },
+    "hindsight_consolidation_quality": {
+        "type": "choice",
+        "instructions": (
+            "For memory consolidation or reflection calls, evaluate whether existing observations and new facts "
+            "were deduplicated and contradictions resolved accurately. Choose not_applicable for pure extraction calls."
+        ),
+        "criteria": {
+            "accurate": "Duplicates merged cleanly and contradictions or updates resolved accurately.",
+            "partial": "Mostly reasonable consolidation but missed a merge, nuance, or minor contradiction.",
+            "degraded": "Kept contradictory/stale facts, corrupted valid observations, or produced invalid merges.",
+            "not_applicable": "Pure extraction or non-consolidation call with no existing memories to reconcile.",
+        },
+    },
+    "hindsight_llm_efficiency": {
+        "type": "score",
+        "instructions": (
+            "Rate memory LLM execution efficiency on a 5-level rubric from worst (level 1) to best (level 5): "
+            "was the structured output valid, concise, and free of truncation, repetition, or excessive reasoning waste?"
+        ),
+        "criteria": [
+            "Failed call, invalid/truncated JSON, or severe repetitive looping",
+            "Bloated output or excessive reasoning/latency relative to payload size",
+            "Adequate valid output with some unnecessary verbosity",
+            "Clean, valid structured output with reasonable token and reasoning efficiency",
+            "Concise, valid structured output with minimal wasted reasoning or latency",
+        ],
+    },
+}
 
 PRIMARY_SCORE_NAME = "raven_task_completed"
 SCORE_NAMES: tuple[str, ...] = (
@@ -140,6 +208,29 @@ RAVEN_QUESTIONS: dict[str, dict[str, Any]] = {
         },
     },
 }
+
+
+@dataclass(frozen=True)
+class HindsightTraceEvalResult:
+    """Bundled Raven-1 evaluation result for one internal Hindsight LLM trace."""
+
+    trace_id: str
+    operation: str
+    scope: str
+    llm_model: str
+    status: str
+    duration_ms: int
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    thoughts_tokens: int
+    started_at: str
+    evaluator_model: str
+    rubrics: dict[str, RavenRubricScore]
+    raven_input_tokens: int
+    raven_cost_usd: float
+    severity: float
+    tuning_hints: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -786,14 +877,15 @@ def evaluate_trajectory_raven(
     *,
     api_key: str,
     model: str,
+    questions: Mapping[str, Any] = RAVEN_QUESTIONS,
     decisions_url: str = OPENROUTER_DECISIONS_URL,
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Run a single bundled OpenRouter ``/api/v1/decisions`` call for all 5 rubrics."""
+    """Run a single bundled OpenRouter ``/api/v1/decisions`` call for the given rubrics."""
     payload = {
         "model": model,
         "state": list(messages),
-        "questions": RAVEN_QUESTIONS,
+        "questions": dict(questions),
     }
     return _http_json(
         decisions_url,
@@ -1067,6 +1159,435 @@ def summarize_eval_results(results: Sequence[SessionEvalResult]) -> dict[str, An
     }
 
 
+def parse_prometheus_counter_totals(metrics_text: str, metric_names: Sequence[str]) -> dict[str, float]:
+    """Sum Prometheus exposition counter samples for each metric in ``metric_names``."""
+    targets = set(metric_names)
+    totals: dict[str, float] = {name: 0.0 for name in metric_names}
+    for raw_line in metrics_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        metric_key = parts[0].split("{", 1)[0]
+        if metric_key not in targets:
+            continue
+        try:
+            totals[metric_key] += float(parts[1])
+        except ValueError:
+            continue
+    return totals
+
+
+def fetch_hindsight_summary(
+    base_url: str = DEFAULT_HINDSIGHT_URL,
+    *,
+    bank: str = DEFAULT_HINDSIGHT_BANK,
+    timeout: float = 5.0,
+) -> dict[str, Any] | None:
+    """Query local Hindsight bank stats and Prometheus counters (fail-open)."""
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned:
+        return None
+    bank_encoded = urllib.parse.quote(bank, safe="")
+    stats_url = f"{cleaned}/v1/default/banks/{bank_encoded}/stats"
+    try:
+        with urllib.request.urlopen(stats_url, timeout=timeout) as resp:
+            stats = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(stats, Mapping):
+            raise ValueError("Hindsight stats response is not a JSON object")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return {"available": False, "bank_id": bank, "error": str(exc)}
+
+    counters: dict[str, float] = {name: 0.0 for name in HINDSIGHT_METRIC_NAMES}
+    metrics_url = f"{cleaned}/metrics"
+    try:
+        with urllib.request.urlopen(metrics_url, timeout=timeout) as resp:
+            metrics_text = resp.read().decode("utf-8", errors="replace")
+        counters = parse_prometheus_counter_totals(metrics_text, HINDSIGHT_METRIC_NAMES)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+
+    return {
+        "available": True,
+        "bank_id": str(stats.get("bank_id") or bank),
+        "total_documents": int(stats.get("total_documents") or 0),
+        "total_nodes": int(stats.get("total_nodes") or 0),
+        "total_observations": int(stats.get("total_observations") or 0),
+        "total_links": int(stats.get("total_links") or 0),
+        "pending_operations": int(stats.get("pending_operations") or 0),
+        "failed_operations": int(stats.get("failed_operations") or 0),
+        "pending_consolidation": int(stats.get("pending_consolidation") or 0),
+        "failed_consolidation": int(stats.get("failed_consolidation") or 0),
+        "last_consolidated_at": stats.get("last_consolidated_at"),
+        "llm_calls_total": int(counters["hindsight_llm_calls_total"]),
+        "llm_input_tokens": int(counters["hindsight_llm_tokens_input_tokens_total"]),
+        "llm_cached_tokens": int(counters["hindsight_llm_tokens_cached_input_tokens_total"]),
+        "llm_output_tokens": int(counters["hindsight_llm_tokens_output_tokens_total"]),
+        "llm_thoughts_tokens": int(counters["hindsight_llm_tokens_thoughts_tokens_total"]),
+        "retain_documents_total": int(counters["hindsight_retain_documents_total"]),
+        "recall_calls_total": int(counters["hindsight_recall_phase_duration_seconds_count"]),
+    }
+
+
+def _format_hindsight_header_line(hindsight_summary: Mapping[str, Any]) -> str:
+    """Format a compact 1-line Hindsight memory health bullet for the digest header."""
+    bank = str(hindsight_summary.get("bank_id") or DEFAULT_HINDSIGHT_BANK)
+    if not hindsight_summary.get("available"):
+        err = str(hindsight_summary.get("error") or "unreachable")
+        return f"- **Hindsight Memory (`{bank}`):** unavailable ({err})"
+    return (
+        f"- **Hindsight Memory (`{bank}`):** "
+        f"docs={int(hindsight_summary.get('total_documents') or 0)}, "
+        f"nodes={int(hindsight_summary.get('total_nodes') or 0)} "
+        f"(obs={int(hindsight_summary.get('total_observations') or 0)}), "
+        f"links={int(hindsight_summary.get('total_links') or 0)} | "
+        f"pending={int(hindsight_summary.get('pending_operations') or 0)}/"
+        f"{int(hindsight_summary.get('pending_consolidation') or 0)}, "
+        f"failed={int(hindsight_summary.get('failed_operations') or 0)}/"
+        f"{int(hindsight_summary.get('failed_consolidation') or 0)} | "
+        f"LLM calls={int(hindsight_summary.get('llm_calls_total') or 0)} "
+        f"(in={int(hindsight_summary.get('llm_input_tokens') or 0)}, "
+        f"cached={int(hindsight_summary.get('llm_cached_tokens') or 0)}, "
+        f"out={int(hindsight_summary.get('llm_output_tokens') or 0)}, "
+        f"thoughts={int(hindsight_summary.get('llm_thoughts_tokens') or 0)})"
+    )
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def fetch_hindsight_llm_traces(
+    base_url: str = DEFAULT_HINDSIGHT_URL,
+    *,
+    bank: str = DEFAULT_HINDSIGHT_BANK,
+    limit: int = 20,
+    from_dt: datetime | None = None,
+    timeout: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Fetch recent native ``call_type=llm`` traces from Hindsight's HTTP API (fail-open)."""
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned or limit <= 0:
+        return []
+    bank_encoded = urllib.parse.quote(bank, safe="")
+    url = f"{cleaned}/v1/default/banks/{bank_encoded}/llm-requests?call_type=llm&limit={int(limit)}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        items = payload.get("items") if isinstance(payload, Mapping) else None
+        if not isinstance(items, list):
+            return []
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return []
+
+    filtered: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        if not str(item.get("id") or "").strip():
+            continue
+        if from_dt is not None:
+            started = _parse_iso_dt(item.get("started_at"))
+            if started is not None and started < from_dt:
+                continue
+        filtered.append(dict(item))
+    return filtered
+
+
+def build_hindsight_trace_messages(
+    item: Mapping[str, Any],
+    *,
+    max_chars: int = 120_000,
+) -> list[dict[str, Any]]:
+    """Convert one Hindsight native LLM trace into an OpenAI-format trajectory for Raven-1."""
+    trace_id = str(item.get("id") or "unknown")
+    operation = str(item.get("operation") or "unknown")
+    scope = str(item.get("scope") or "unknown")
+    llm_model = str(item.get("model") or "unknown")
+    status = str(item.get("status") or "unknown")
+    error_text = str(item.get("error") or "").strip()
+    duration_ms = _as_int(item.get("duration_ms"))
+    in_tok = _as_int(item.get("input_tokens"))
+    cached_tok = _as_int(item.get("cached_tokens"))
+    out_tok = _as_int(item.get("output_tokens"))
+    thoughts_tok = _as_int(item.get("thoughts_tokens"))
+
+    header = (
+        f"Hindsight internal LLM trace metadata: id={trace_id}, operation={operation}, scope={scope}, "
+        f"model={llm_model}, status={status}, duration_ms={duration_ms}, input_tokens={in_tok}, "
+        f"cached_tokens={cached_tok}, output_tokens={out_tok}, thoughts_tokens={thoughts_tok}."
+    )
+    if error_text:
+        header += f" error={error_text}"
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": header}]
+    raw_input = item.get("input")
+    if isinstance(raw_input, list):
+        for entry in raw_input:
+            if not isinstance(entry, Mapping):
+                continue
+            role = str(entry.get("role") or "user").strip().lower()
+            if role not in VALID_OPENAI_ROLES:
+                role = "user"
+            content = entry.get("content")
+            content_str = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            if content_str.strip():
+                messages.append({"role": role, "content": content_str})
+
+    raw_output = item.get("output")
+    if isinstance(raw_output, str) and raw_output.strip():
+        output_str = raw_output
+    elif raw_output is not None and not isinstance(raw_output, str):
+        output_str = json.dumps(raw_output, ensure_ascii=False)
+    else:
+        output_str = f"[no assistant output; status={status}; error={error_text or 'none'}]"
+    messages.append({"role": "assistant", "content": output_str})
+
+    if not any(m.get("role") == "user" for m in messages):
+        messages.insert(1, {"role": "user", "content": f"Hindsight {operation}/{scope} request {trace_id}."})
+    return truncate_trajectory_messages(messages, max_chars=max_chars)
+
+
+def parse_hindsight_raven_response(
+    response: Mapping[str, Any],
+    item: Mapping[str, Any],
+    *,
+    model: str,
+) -> HindsightTraceEvalResult:
+    """Parse OpenRouter ``/api/v1/decisions`` response for one Hindsight internal LLM trace."""
+    answers = response.get("answers")
+    if not isinstance(answers, Mapping):
+        raise ValueError("OpenRouter /api/v1/decisions response missing 'answers' object")
+
+    rubrics: dict[str, RavenRubricScore] = {}
+    for name in ("hindsight_extraction_precision", "hindsight_llm_efficiency"):
+        ans = answers.get(name)
+        if not isinstance(ans, Mapping) or _as_float(ans.get("score")) is None:
+            raise ValueError(f"Missing numeric 'score' for {name}")
+        scaled = round(min(5.0, max(1.0, float(ans["score"]) + 1.0)), 4)
+        rubrics[name] = RavenRubricScore(
+            name=name,
+            data_type="NUMERIC",
+            value=scaled,
+            confidence=_as_float(ans.get("confidence")),
+            probabilities=_extract_probabilities(ans),
+            evidence_quotes=_extract_evidence_quotes(ans),
+        )
+
+    cons_ans = answers.get("hindsight_consolidation_quality")
+    if not isinstance(cons_ans, Mapping) or not isinstance(cons_ans.get("choice"), str):
+        raise ValueError("Missing 'choice' for hindsight_consolidation_quality")
+    cons_choice = cons_ans["choice"].strip()
+    if cons_choice not in HINDSIGHT_CONSOLIDATION_OPTIONS:
+        raise ValueError(f"Unexpected choice {cons_choice!r} for hindsight_consolidation_quality")
+    rubrics["hindsight_consolidation_quality"] = RavenRubricScore(
+        name="hindsight_consolidation_quality",
+        data_type="CATEGORICAL",
+        value=cons_choice,
+        confidence=_as_float(cons_ans.get("confidence")),
+        probabilities=_extract_probabilities(cons_ans),
+        evidence_quotes=_extract_evidence_quotes(cons_ans),
+    )
+
+    precision = float(rubrics["hindsight_extraction_precision"].value)
+    efficiency = float(rubrics["hindsight_llm_efficiency"].value)
+    status = str(item.get("status") or "unknown")
+    thoughts_tok = _as_int(item.get("thoughts_tokens"))
+    out_tok = _as_int(item.get("output_tokens"))
+
+    severity = (5.0 - precision) * 1.5 + (5.0 - efficiency)
+    hints: list[str] = []
+    if status != "success":
+        severity += 2.0
+        hints.append(f"Hindsight LLM call status={status}: check gx10-llm availability or JSON schema failures.")
+    if precision < 3.5:
+        hints.append("Low extraction precision: review bank mission / extraction prompt or gx10-llm output quality.")
+    if cons_choice == "degraded":
+        severity += 2.5
+        hints.append(
+            "Degraded consolidation: inspect contradiction handling and observation merges in Control Plane UI."
+        )
+    elif cons_choice == "partial":
+        severity += 1.0
+        hints.append("Partial consolidation: check if overlapping facts were left unmerged.")
+    if efficiency < 3.5 or (out_tok > 0 and thoughts_tok > out_tok * 2):
+        hints.append(
+            "High reasoning/output ratio or low efficiency: consider tuning HINDSIGHT_API_LLM_EXTRA_BODY reasoning_effort."
+        )
+    if not hints:
+        hints.append("Memory extraction/consolidation trace looks clean.")
+
+    raw_usage = response.get("usage")
+    usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+    return HindsightTraceEvalResult(
+        trace_id=str(item.get("id") or "unknown"),
+        operation=str(item.get("operation") or "unknown"),
+        scope=str(item.get("scope") or "unknown"),
+        llm_model=str(item.get("model") or "unknown"),
+        status=status,
+        duration_ms=_as_int(item.get("duration_ms")),
+        input_tokens=_as_int(item.get("input_tokens")),
+        cached_tokens=_as_int(item.get("cached_tokens")),
+        output_tokens=out_tok,
+        thoughts_tokens=thoughts_tok,
+        started_at=str(item.get("started_at") or ""),
+        evaluator_model=str(response.get("model") or model),
+        rubrics=rubrics,
+        raven_input_tokens=_as_int(usage.get("input_tokens")),
+        raven_cost_usd=round(max(0.0, _as_float(usage.get("cost")) or 0.0), 6),
+        severity=round(severity, 3),
+        tuning_hints=tuple(hints),
+    )
+
+
+def summarize_hindsight_eval_results(results: Sequence[HindsightTraceEvalResult]) -> dict[str, Any]:
+    """Compute aggregate KPIs across evaluated internal Hindsight LLM traces."""
+    n = len(results)
+    if n == 0:
+        return {
+            "traces_scored": 0,
+            "mean_extraction_precision": 0.0,
+            "mean_llm_efficiency": 0.0,
+            "consolidation_quality_counts": {k: 0 for k in HINDSIGHT_CONSOLIDATION_OPTIONS},
+            "total_raven_input_tokens": 0,
+            "total_raven_cost_usd": 0.0,
+        }
+    prec_vals = [float(r.rubrics["hindsight_extraction_precision"].value) for r in results]
+    eff_vals = [float(r.rubrics["hindsight_llm_efficiency"].value) for r in results]
+    cons_ctr = Counter(str(r.rubrics["hindsight_consolidation_quality"].value) for r in results)
+    return {
+        "traces_scored": n,
+        "mean_extraction_precision": round(sum(prec_vals) / n, 2),
+        "mean_llm_efficiency": round(sum(eff_vals) / n, 2),
+        "consolidation_quality_counts": {k: cons_ctr.get(k, 0) for k in HINDSIGHT_CONSOLIDATION_OPTIONS},
+        "total_raven_input_tokens": sum(r.raven_input_tokens for r in results),
+        "total_raven_cost_usd": round(sum(r.raven_cost_usd for r in results), 6),
+    }
+
+
+def _hindsight_result_to_dict(res: HindsightTraceEvalResult) -> dict[str, Any]:
+    return {
+        "trace_id": res.trace_id,
+        "operation": res.operation,
+        "scope": res.scope,
+        "llm_model": res.llm_model,
+        "status": res.status,
+        "duration_ms": res.duration_ms,
+        "input_tokens": res.input_tokens,
+        "cached_tokens": res.cached_tokens,
+        "output_tokens": res.output_tokens,
+        "thoughts_tokens": res.thoughts_tokens,
+        "started_at": res.started_at,
+        "evaluator_model": res.evaluator_model,
+        "raven_input_tokens": res.raven_input_tokens,
+        "raven_cost_usd": res.raven_cost_usd,
+        "severity": res.severity,
+        "tuning_hints": list(res.tuning_hints),
+        "rubrics": {
+            name: {
+                "value": rub.value,
+                "data_type": rub.data_type,
+                "confidence": rub.confidence,
+                "probabilities": rub.probabilities,
+                "evidence_quotes": list(rub.evidence_quotes),
+            }
+            for name, rub in res.rubrics.items()
+        },
+    }
+
+
+def _render_hindsight_audit_section(
+    results: Sequence[HindsightTraceEvalResult],
+    *,
+    skipped_count: int,
+    failed_count: int,
+) -> list[str]:
+    hs_summary = summarize_hindsight_eval_results(results)
+    cons = hs_summary["consolidation_quality_counts"]
+    section = [
+        "",
+        "## Hindsight Internal LLM Trace Audit",
+        "",
+        (
+            f"- **Traces:** scored={hs_summary['traces_scored']}, "
+            f"skipped={skipped_count}, failed={failed_count} | "
+            f"eval_tokens={hs_summary['total_raven_input_tokens']}, "
+            f"eval_cost=${hs_summary['total_raven_cost_usd']:.6f}"
+        ),
+        f"- **Extraction Precision (1-5):** mean **{hs_summary['mean_extraction_precision']:.2f}**",
+        f"- **LLM Efficiency (1-5):** mean **{hs_summary['mean_llm_efficiency']:.2f}**",
+        (
+            "- **Consolidation Quality:** "
+            f"accurate={cons['accurate']}, partial={cons['partial']}, "
+            f"degraded={cons['degraded']}, not_applicable={cons['not_applicable']}"
+        ),
+    ]
+    if not results:
+        section.extend(["", "_No new unscored Hindsight LLM traces found in this window._"])
+        return section
+
+    top_hs = sorted(
+        results,
+        key=lambda r: (-r.severity, float(r.rubrics["hindsight_extraction_precision"].value), r.trace_id),
+    )[:5]
+    section.extend(["", "### Top Lowest-Scoring Hindsight Traces", ""])
+    for idx, res in enumerate(top_hs, start=1):
+        prec = float(res.rubrics["hindsight_extraction_precision"].value)
+        eff = float(res.rubrics["hindsight_llm_efficiency"].value)
+        cons_val = str(res.rubrics["hindsight_consolidation_quality"].value)
+        section.append(
+            f"#### {idx}. `{res.trace_id[:12]}` ({res.operation}/{res.scope}, model=`{res.llm_model}`, severity={res.severity:.2f})"
+        )
+        section.append(
+            f"- **Telemetry:** status=`{res.status}` | duration=`{res.duration_ms}ms` | "
+            f"in={res.input_tokens} (cached={res.cached_tokens}), out={res.output_tokens}, thoughts={res.thoughts_tokens}"
+        )
+        section.append(
+            f"- **Scores:** precision=`{prec:.2f}/5` | consolidation=`{cons_val}` | efficiency=`{eff:.2f}/5`"
+        )
+        ev_quotes: list[str] = []
+        for sname in HINDSIGHT_SCORE_NAMES:
+            for quote in res.rubrics[sname].evidence_quotes:
+                ev_quotes.append(f"[{sname}] {quote}")
+                if len(ev_quotes) >= 3:
+                    break
+            if len(ev_quotes) >= 3:
+                break
+        if ev_quotes:
+            section.append("- **Evidence Excerpts:**")
+            for q in ev_quotes:
+                section.append(f"  - {q}")
+        section.append("- **Tuning Hints:**")
+        for hint in res.tuning_hints:
+            section.append(f"  - {hint}")
+        section.append("")
+    return section
+
+
+def _format_quota_header_line(quota_summary: Mapping[str, Any]) -> str:
+    """Format a compact 1-line Google AI Ultra Quota status bullet for the daily digest header."""
+    used = float(quota_summary["current_used_pct"])
+    delta = quota_summary.get("delta_pct")
+    window_h = float(quota_summary.get("window_hours") or 24.0)
+    delta_str = "n/a" if delta is None else f"{float(delta):+.2f}%"
+    reset_raw = str(quota_summary.get("reset_at") or "").strip()
+    reset_date = reset_raw[:10] if reset_raw else "unknown"
+    samples = int(quota_summary.get("samples") or 0)
+    return (
+        f"- **Google AI Ultra Quota:** `{used:.2f}%` used "
+        f"(`{delta_str}` over {window_h:g}h, samples={samples}) | resets `{reset_date}`"
+    )
+
+
 def render_digest_markdown(
     results: Sequence[SessionEvalResult],
     *,
@@ -1075,6 +1596,11 @@ def render_digest_markdown(
     skipped_count: int,
     failed_count: int,
     dry_run: bool,
+    quota_summary: Mapping[str, Any] | None = None,
+    hindsight_summary: Mapping[str, Any] | None = None,
+    hindsight_trace_results: Sequence[HindsightTraceEvalResult] = (),
+    hindsight_traces_skipped: int = 0,
+    hindsight_traces_failed: int = 0,
 ) -> str:
     """Render a daily Markdown digest with KPI summary and top 5 actionable sessions."""
     summary = summarize_eval_results(results)
@@ -1086,71 +1612,87 @@ def render_digest_markdown(
         f"- **Evaluator Model:** `{model}` | **Mode:** {'DRY-RUN (no Langfuse writes)' if dry_run else 'LIVE (scored to Langfuse)'}",
         f"- **Sessions:** scored={summary['sessions_scored']}, skipped={skipped_count}, failed={failed_count}",
         f"- **Eval Usage:** input_tokens={summary['total_raven_input_tokens']}, cost=${summary['total_raven_cost_usd']:.6f}",
-        "",
-        "## Aggregate Quality Metrics",
-        "",
-        f"- **Task Completion Rate (`>=0.5`):** {summary['completion_rate_pct']:.1f}% (mean prob: {summary['mean_completion_prob']:.3f})",
-        f"- **Delegation Quality (1-5):** mean **{summary['mean_delegation_quality']:.2f}**",
-        f"- **Tool Efficiency (1-5):** mean **{summary['mean_tool_efficiency']:.2f}**",
-        (
-            "- **Routing Regret:** "
-            f"appropriate={regret['appropriate']}, "
-            f"under_routed={regret['under_routed_should_escalate']}, "
-            f"over_routed={regret['over_routed_local_suffices']}"
-        ),
-        (
-            "- **Memory Helpfulness:** "
-            f"helpful={mem['helpful']}, neutral={mem['neutral']}, "
-            f"noisy={mem['noisy']}, not_applicable={mem['not_applicable']}"
-        ),
     ]
+    if quota_summary is not None:
+        lines.append(_format_quota_header_line(quota_summary))
+    if hindsight_summary is not None:
+        lines.append(_format_hindsight_header_line(hindsight_summary))
+    lines.extend(
+        [
+            "",
+            "## Aggregate Quality Metrics",
+            "",
+            f"- **Task Completion Rate (`>=0.5`):** {summary['completion_rate_pct']:.1f}% (mean prob: {summary['mean_completion_prob']:.3f})",
+            f"- **Delegation Quality (1-5):** mean **{summary['mean_delegation_quality']:.2f}**",
+            f"- **Tool Efficiency (1-5):** mean **{summary['mean_tool_efficiency']:.2f}**",
+            (
+                "- **Routing Regret:** "
+                f"appropriate={regret['appropriate']}, "
+                f"under_routed={regret['under_routed_should_escalate']}, "
+                f"over_routed={regret['over_routed_local_suffices']}"
+            ),
+            (
+                "- **Memory Helpfulness:** "
+                f"helpful={mem['helpful']}, neutral={mem['neutral']}, "
+                f"noisy={mem['noisy']}, not_applicable={mem['not_applicable']}"
+            ),
+        ]
+    )
     if not results:
         lines.extend(["", "_No new unscored sessions found in this window._"])
-        return "\n".join(lines)
+    else:
+        top_issues = sorted(
+            results,
+            key=lambda r: (
+                -r.severity,
+                float(r.rubrics["raven_task_completed"].value),
+                r.telemetry.session_id,
+            ),
+        )[:5]
 
-    top_issues = sorted(
-        results,
-        key=lambda r: (
-            -r.severity,
-            float(r.rubrics["raven_task_completed"].value),
-            r.telemetry.session_id,
-        ),
-    )[:5]
-
-    lines.extend(["", "## Top 5 Lowest-Scoring / Highest-Regret Sessions", ""])
-    for idx, res in enumerate(top_issues, start=1):
-        t = res.telemetry
-        comp = float(res.rubrics["raven_task_completed"].value)
-        reg = str(res.rubrics["raven_routing_regret"].value)
-        deleg = float(res.rubrics["raven_delegation_quality"].value)
-        tool = float(res.rubrics["raven_tool_efficiency"].value)
-        mhelp = str(res.rubrics["raven_memory_helpfulness"].value)
-        lines.append(
-            f"### {idx}. `{t.session_id}` (user=`{t.user_id}`, severity={res.severity:.2f}, traces={t.trace_count})"
-        )
-        lines.append(
-            f"- **Routing:** models=`{list(t.models)}` | cost=`${t.total_cost_usd:.5f}` | cache_hit=`{t.cache_hit_pct:.1f}%` | errors=`{t.error_count}`"
-        )
-        lines.append(
-            f"- **Scores:** completed=`{comp:.2f}` | regret=`{reg}` | delegation=`{deleg:.2f}/5` | "
-            f"tool_eff=`{tool:.2f}/5` | memory=`{mhelp}`"
-        )
-        ev_quotes: list[str] = []
-        for sname in SCORE_NAMES:
-            for quote in res.rubrics[sname].evidence_quotes:
-                ev_quotes.append(f"[{sname}] {quote}")
+        lines.extend(["", "## Top 5 Lowest-Scoring / Highest-Regret Sessions", ""])
+        for idx, res in enumerate(top_issues, start=1):
+            t = res.telemetry
+            comp = float(res.rubrics["raven_task_completed"].value)
+            reg = str(res.rubrics["raven_routing_regret"].value)
+            deleg = float(res.rubrics["raven_delegation_quality"].value)
+            tool = float(res.rubrics["raven_tool_efficiency"].value)
+            mhelp = str(res.rubrics["raven_memory_helpfulness"].value)
+            lines.append(
+                f"### {idx}. `{t.session_id}` (user=`{t.user_id}`, severity={res.severity:.2f}, traces={t.trace_count})"
+            )
+            lines.append(
+                f"- **Routing:** models=`{list(t.models)}` | cost=`${t.total_cost_usd:.5f}` | cache_hit=`{t.cache_hit_pct:.1f}%` | errors=`{t.error_count}`"
+            )
+            lines.append(
+                f"- **Scores:** completed=`{comp:.2f}` | regret=`{reg}` | delegation=`{deleg:.2f}/5` | "
+                f"tool_eff=`{tool:.2f}/5` | memory=`{mhelp}`"
+            )
+            ev_quotes: list[str] = []
+            for sname in SCORE_NAMES:
+                for quote in res.rubrics[sname].evidence_quotes:
+                    ev_quotes.append(f"[{sname}] {quote}")
+                    if len(ev_quotes) >= 3:
+                        break
                 if len(ev_quotes) >= 3:
                     break
-            if len(ev_quotes) >= 3:
-                break
-        if ev_quotes:
-            lines.append("- **Evidence Excerpts:**")
-            for q in ev_quotes:
-                lines.append(f"  - {q}")
-        lines.append("- **Tuning Hints:**")
-        for hint in res.tuning_hints:
-            lines.append(f"  - {hint}")
-        lines.append("")
+            if ev_quotes:
+                lines.append("- **Evidence Excerpts:**")
+                for q in ev_quotes:
+                    lines.append(f"  - {q}")
+            lines.append("- **Tuning Hints:**")
+            for hint in res.tuning_hints:
+                lines.append(f"  - {hint}")
+            lines.append("")
+
+    if hindsight_trace_results or hindsight_traces_skipped or hindsight_traces_failed:
+        lines.extend(
+            _render_hindsight_audit_section(
+                hindsight_trace_results,
+                skipped_count=hindsight_traces_skipped,
+                failed_count=hindsight_traces_failed,
+            )
+        )
 
     return "\n".join(lines).rstrip()
 
@@ -1250,6 +1792,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base-url", default=None, help="Langfuse base URL override (default: from .env / port 3001).")
     parser.add_argument(
+        "--quota-log",
+        type=Path,
+        default=DEFAULT_QUOTA_LOG,
+        help=f"Optional Google AI Ultra quota JSONL log (default: {DEFAULT_QUOTA_LOG}).",
+    )
+    parser.add_argument(
+        "--hindsight-url",
+        default=DEFAULT_HINDSIGHT_URL,
+        help=f"Optional Hindsight API base URL for bank health summary; pass '' to disable (default: {DEFAULT_HINDSIGHT_URL}).",
+    )
+    parser.add_argument(
+        "--hindsight-bank",
+        default=DEFAULT_HINDSIGHT_BANK,
+        help=f"Hindsight memory bank ID to inspect (default: {DEFAULT_HINDSIGHT_BANK}).",
+    )
+    parser.add_argument(
+        "--no-hindsight-trace-eval",
+        action="store_true",
+        help="Disable Raven-1 evaluation of native Hindsight internal LLM traces.",
+    )
+    parser.add_argument(
+        "--hindsight-trace-limit",
+        type=int,
+        default=20,
+        help="Maximum unscored native Hindsight LLM traces to evaluate per run (default: 20).",
+    )
+    parser.add_argument(
         "--output", type=Path, default=None, help="Optional file path to also write the rendered report."
     )
     return parser
@@ -1316,6 +1885,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     state = load_scorer_state(args.state_file)
     scored_sessions: dict[str, Any] = dict(state.get("scored_sessions", {}))
+    scored_hindsight_traces: dict[str, Any] = dict(state.get("scored_hindsight_traces", {}))
 
     traces = fetch_recent_traces(base_url, read_auth, from_timestamp=from_timestamp)
     already_scored_traces = fetch_scored_trace_ids(base_url, read_auth, from_timestamp=from_timestamp)
@@ -1366,12 +1936,59 @@ def main(argv: Sequence[str] | None = None) -> int:
             failed_count += 1
             print(f"Warning: failed to evaluate session {session_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
-    if not args.dry_run and results:
+    hindsight_trace_results: list[HindsightTraceEvalResult] = []
+    hindsight_traces_skipped = 0
+    hindsight_traces_failed = 0
+    if not args.no_hindsight_trace_eval and args.hindsight_url.strip():
+        hs_items = fetch_hindsight_llm_traces(
+            args.hindsight_url,
+            bank=args.hindsight_bank,
+            limit=max(args.hindsight_trace_limit * 2, 20),
+            from_dt=from_dt,
+        )
+        for item in hs_items:
+            if len(hindsight_trace_results) >= args.hindsight_trace_limit:
+                break
+            trace_id = str(item["id"])
+            if trace_id in scored_hindsight_traces:
+                hindsight_traces_skipped += 1
+                continue
+            try:
+                hs_msgs = build_hindsight_trace_messages(item, max_chars=args.max_chars)
+                raw_hs = evaluate_trajectory_raven(
+                    hs_msgs,
+                    api_key=openrouter_key,
+                    model=model,
+                    questions=HINDSIGHT_RAVEN_QUESTIONS,
+                )
+                hs_res = parse_hindsight_raven_response(raw_hs, item, model=model)
+                hindsight_trace_results.append(hs_res)
+                if not args.dry_run:
+                    scored_hindsight_traces[trace_id] = {
+                        "operation": hs_res.operation,
+                        "scope": hs_res.scope,
+                        "model": hs_res.evaluator_model,
+                        "scored_at": datetime.now(UTC).isoformat(),
+                    }
+            except Exception as exc:
+                hindsight_traces_failed += 1
+                print(
+                    f"Warning: failed to evaluate Hindsight trace {trace_id}: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+
+    if not args.dry_run and (results or hindsight_trace_results):
         save_scorer_state(
             args.state_file,
-            {"updated_at": datetime.now(UTC).isoformat(), "scored_sessions": scored_sessions},
+            {
+                "updated_at": datetime.now(UTC).isoformat(),
+                "scored_sessions": scored_sessions,
+                "scored_hindsight_traces": scored_hindsight_traces,
+            },
         )
 
+    quota_summary = load_quota_summary(args.quota_log, hours=args.hours)
+    hindsight_summary = fetch_hindsight_summary(args.hindsight_url, bank=args.hindsight_bank)
     markdown_report = render_digest_markdown(
         results,
         model=model,
@@ -1379,6 +1996,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         skipped_count=skipped_count,
         failed_count=failed_count,
         dry_run=args.dry_run,
+        quota_summary=quota_summary,
+        hindsight_summary=hindsight_summary,
+        hindsight_trace_results=hindsight_trace_results,
+        hindsight_traces_skipped=hindsight_traces_skipped,
+        hindsight_traces_failed=hindsight_traces_failed,
     )
 
     emailed = False
@@ -1395,19 +2017,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         emailed = True
 
     if args.as_json:
-        output_text = json.dumps(
-            {
-                "model": model,
-                "hours": args.hours,
-                "dry_run": args.dry_run,
-                "skipped_count": skipped_count,
-                "failed_count": failed_count,
-                "emailed": emailed,
-                "summary": summarize_eval_results(results),
-                "sessions": [_result_to_dict(r) for r in results],
-            },
-            indent=2,
-        )
+        json_payload: dict[str, Any] = {
+            "model": model,
+            "hours": args.hours,
+            "dry_run": args.dry_run,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
+            "emailed": emailed,
+            "summary": summarize_eval_results(results),
+            "sessions": [_result_to_dict(r) for r in results],
+        }
+        if quota_summary is not None:
+            json_payload["google_ultra_quota"] = quota_summary
+        if hindsight_summary is not None:
+            json_payload["hindsight_memory"] = hindsight_summary
+        if hindsight_trace_results or hindsight_traces_skipped or hindsight_traces_failed:
+            json_payload["hindsight_trace_audit"] = {
+                "skipped_count": hindsight_traces_skipped,
+                "failed_count": hindsight_traces_failed,
+                "summary": summarize_hindsight_eval_results(hindsight_trace_results),
+                "traces": [_hindsight_result_to_dict(r) for r in hindsight_trace_results],
+            }
+        output_text = json.dumps(json_payload, indent=2)
     else:
         output_text = markdown_report
 

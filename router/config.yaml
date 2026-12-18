@@ -11,49 +11,19 @@ router:
 
 llama_server_url: "os.environ/LLAMA_SERVER_URL"
 
-classification_rules:
-  system_prompt: |
-    Classify the coding task complexity. Output ONLY the tier name.
-
-    agent-simple-core: trivial one-liners, syntax fixes, single-line edits
-    agent-medium-core: single-function changes, light refactoring, simple tests
-    agent-complex-core: multi-file changes, algorithmic work, data pipelines
-    agent-reasoning-core: deep analysis, architecture decisions, debugging complex systems
-    agent-advanced-core: system-level architecture, cross-cutting concerns, novel design
-
-    Task:
-
-# 5-tier classifier dispatch backends — all proxied through LiteLLM (port 4000).
-#  Tiers (complexity ↑):
-#    agent-simple-core    — trivial / syntax / boilerplate (cheapest model)
-#    agent-medium-core    — moderate logic, light refactoring
-#    agent-complex-core   — multi-file tracing, algorithmic
-#    agent-reasoning-core — heavy reasoning, deep multi-step analysis
-#    agent-advanced-core  — system architecture, deep reasoning
-#  Premium / OpenRouter backends (proxied through LiteLLM):
-#    openrouter-auto                  — catch-all OpenRouter fallback
-#    openrouter-pareto-code           — paid coding router (legacy Pareto target)
-#    openrouter-auto-code             — paid OpenRouter auto coding router (Switchyard capable target, allowlist-enforced)
-#    openrouter-muse-ember            — low-cost OpenRouter Meta Muse Ember 1.1 executor
-#    openrouter-deepseek-flash-latest — low-cost OpenRouter DeepSeek Flash latest floating alias
-#    openrouter-gpt-6.2-sol           — OpenRouter OpenAI GPT-6.2 Sol ($2/$10, $0.10 cache, 1.05M ctx)
+# Active dispatch backends — all proxied through LiteLLM (port 4000).
+#  Local LAN pools & single-host targets:
+#    local-llm{,-x570,-gx10,-vl,-hass}, x570-llm{,-vl,-hass}, gx10-llm{,-vl,-hass}
+#    local-classifier, local-embed, local-stt
+#  Free cloud overflow (strictly fails over to local-llm):
+#    free-cloud-auto
+#  Guardrail-approved OpenRouter backends (proxied through LiteLLM):
+#    openrouter-auto        — catch-all OpenRouter auto router (allowlist-enforced)
+#    openrouter-auto-code   — paid OpenRouter auto coding router (Switchyard capable target, allowlist-enforced)
+#    openrouter-muse-ember  — low-cost OpenRouter Meta Muse Ember 1.1 executor
+#    openrouter-gpt-6.2-sol — OpenRouter OpenAI GPT-6.2 Sol ($2/$10, $0.10 cache, 1.05M ctx)
 #  The api_key placeholder is resolved at runtime by main.py.
 backends:
-  - name: "agent-simple-core"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "agent-medium-core"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "agent-complex-core"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "agent-reasoning-core"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "agent-advanced-core"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
   - name: "local-llm"
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
@@ -99,16 +69,10 @@ backends:
   - name: "openrouter-auto"
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "openrouter-pareto-code"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
   - name: "openrouter-auto-code"
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
   - name: "openrouter-muse-ember"
-    api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
-    api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
-  - name: "openrouter-deepseek-flash-latest"
     api_base: "http://127.0.0.1:LITELLM_PORT_PLACEHOLDER/v1"
     api_key: "DYNAMIC_LITELLM_MASTER_KEY_PLACEHOLDER"
   - name: "openrouter-gpt-6.2-sol"

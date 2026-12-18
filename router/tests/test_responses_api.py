@@ -56,21 +56,19 @@ async def test_responses_api_direct_model_non_streaming():
 
 
 @pytest.mark.anyio
-async def test_responses_api_auto_model_triage():
-    """Test POST /v1/responses with auto model (llm-routing-auto-free) triggers classifier."""
+async def test_responses_api_omitted_model_defaults_to_local_llm():
+    """Test POST /v1/responses defaults omitted model to local-llm."""
     mock_request = MagicMock()
-    mock_request.json = AsyncMock(
-        return_value={"model": "llm-routing-auto-free", "input": "Fix typo in variable name x = 1"}
-    )
+    mock_request.json = AsyncMock(return_value={"input": "Fix typo in variable name x = 1"})
     mock_request.headers = {"content-type": "application/json", "Authorization": "Bearer test-token"}
 
     mock_lite_resp = MagicMock()
     mock_lite_resp.status_code = 200
     mock_lite_resp.content = json.dumps(
         {
-            "id": "resp_triage123",
+            "id": "resp_default123",
             "object": "response",
-            "model": "agent-simple-core",
+            "model": "x570-llm",
             "status": "completed",
             "output": [],
         }
@@ -81,17 +79,18 @@ async def test_responses_api_auto_model_triage():
     mock_client.post.return_value = mock_lite_resp
 
     with (
-        patch("router.main.classify_request", new=AsyncMock(return_value=("agent-simple-core", 10.0, False, "simple"))),
         patch("router.main.get_http_client", return_value=mock_client),
         patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch("router.main.get_redis", return_value=None),
         patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
     ):
         response = await responses_api(mock_request)
         assert isinstance(response, Response)
         assert response.status_code == 200
-        # Verify body sent to LiteLLM was updated with target_model
+        # Verify omitted model defaulted to local-llm (dispatched via Sticky QFN to x570-llm)
         called_args, called_kwargs = mock_client.post.call_args
-        assert called_kwargs["json"]["model"] == "agent-simple-core"
+        assert called_kwargs["json"]["model"] == "x570-llm"
+        assert response.headers["x-llm-backend"] == "x570"
 
 
 @pytest.mark.anyio
@@ -313,7 +312,7 @@ async def test_responses_api_input_text_extraction():
     mock_request = MagicMock()
     mock_request.json = AsyncMock(
         return_value={
-            "model": "llm-routing-auto-free",
+            "model": "local-llm",
             "input": [
                 {"role": "user", "content": [{"type": "input_text", "text": "Old turn"}]},
                 {"role": "assistant", "content": "Previous assistant answer"},
@@ -334,20 +333,17 @@ async def test_responses_api_input_text_extraction():
     mock_client = AsyncMock()
     mock_client.post.return_value = mock_lite_resp
 
-    classify_mock = AsyncMock(return_value=("agent-simple-core", 10.0, False, "simple"))
-
     with (
-        patch("router.main.classify_request", classify_mock),
+        patch("router.main._start_request_trace", return_value=(None, None, None)) as trace_mock,
         patch("router.main.get_http_client", return_value=mock_client),
         patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
-        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key", "STICKY_QFN_ENABLED": "false"}),
     ):
         response = await responses_api(mock_request)
         assert isinstance(response, Response)
-        # Verify classify_request was called with extracted last user turn: "Part 1 Part 2"
-        classify_mock.assert_called_once()
-        last_msg = classify_mock.call_args[0][0]
-        assert last_msg == "Part 1 Part 2"
+        # Verify extracted last user turn was passed to trace preview: "Part 1 Part 2"
+        trace_mock.assert_called_once()
+        assert trace_mock.call_args.kwargs["user_preview"] == "Part 1 Part 2"
 
 
 @pytest.mark.anyio

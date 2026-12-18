@@ -153,9 +153,6 @@ async def test_startup_order_nonfatal_failure_and_shutdown(monkeypatch, ready, f
         events.append("registry")
         return {}
 
-    async def roster(*args):
-        events.append("roster")
-
     async def langfuse():
         events.append("langfuse")
 
@@ -185,20 +182,17 @@ async def test_startup_order_nonfatal_failure_and_shutdown(monkeypatch, ready, f
             stack.enter_context(patch.object(rm, name, AsyncMock()))
         for name in [
             "push_aggregate_scores",
-            "_periodic_triage_cache_cleanup",
             "_periodic_model_sync",
-            "_periodic_best_free_model_refresh",
             "_periodic_model_metadata_sync",
         ]:
             stack.enter_context(patch.object(rm, name, AsyncMock(side_effect=wait_forever)))
         stack.enter_context(patch.object(rm, "get_http_client", return_value=client))
         stack.enter_context(patch.object(ModelRegistrySync, "sync_all_models", AsyncMock(side_effect=registry)))
-        stack.enter_context(patch.object(rm, "sync_adaptive_router_roster", AsyncMock(side_effect=roster)))
         stack.enter_context(patch.object(rm, "_register_langfuse_models_in_db", AsyncMock(side_effect=langfuse)))
         stack.enter_context(patch.object(engine, "reconcile", AsyncMock(side_effect=metadata)))
         async with rm.lifespan(rm.app):
             await asyncio.sleep(0)
-            assert events == (["registry", "roster", "langfuse", "metadata"] if ready else ["langfuse"])
+            assert events == (["registry", "langfuse", "metadata"] if ready else ["langfuse"])
     assert rm._metadata_sync is None
     assert rm._metadata_sync_config is None
     client.aclose.assert_awaited_once()
@@ -305,10 +299,8 @@ def test_openrouter_registry_omits_derived_metadata_and_preserves_targets():
     models = ModelRegistrySync("http://test", "key").build_openrouter_models()
     assert [m["litellm_params"]["model"] for m in models] == [
         "openrouter/openrouter/auto",
-        "openrouter/openrouter/pareto-code",
         "openrouter/openrouter/auto-code",
         "openrouter/meta/muse-ember-1.1",
-        "openrouter/~deepseek/deepseek-flash-latest",
         "openrouter/openai/gpt-6.2-sol",
     ]
     assert all(m["model_info"] == {"is_public_model_group": True} for m in models)
@@ -397,15 +389,13 @@ async def test_fallback_registration_omits_derived_fields(monkeypatch):
     monkeypatch.setattr(rm, "get_http_client", lambda: client)
     with patch.object(rm.os.path, "exists", return_value=False):
         await rm._register_openrouter_models_in_db("test-master-key")
-    assert client.post.await_count == 6
+    assert client.post.await_count == 4
     payloads = [call.kwargs["json"] for call in client.post.await_args_list]
     assert all(payload["model_info"] == {"is_public_model_group": True} for payload in payloads)
     assert [p["model_name"] for p in payloads] == [
         "openrouter-auto",
-        "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-flash-latest",
         "openrouter-gpt-6.2-sol",
     ]
 
@@ -425,36 +415,3 @@ async def test_config_registration_retains_explicit_operator_metadata(monkeypatc
     payload = client.post.call_args.kwargs["json"]
     assert payload["model_info"] == {"max_input_tokens": 17, "supports_vision": False, "input_cost_per_token": 0}
     assert payload["litellm_params"]["api_key"] == "os.environ/OPENROUTER_API_KEY"
-
-
-@pytest.mark.asyncio
-async def test_free_roster_registration_has_one_metadata_owner(monkeypatch):
-    client = AsyncMock()
-    client.post.return_value = MagicMock(status_code=200)
-    monkeypatch.setattr(rm, "get_http_client", lambda: client)
-    monkeypatch.setenv("DATABASE_URL", "")
-    monkeypatch.setattr(
-        rm,
-        "_fetch_openrouter_free_models",
-        AsyncMock(
-            return_value=[
-                {
-                    "id": "test/free",
-                    "score": 90,
-                    "has_tools": True,
-                    "context_length": 100,
-                    "supported_parameters": ["tools", "vision"],
-                }
-            ]
-        ),
-    )
-    monkeypatch.setattr(rm, "_registered_free_models", {})
-    monkeypatch.setattr(rm, "_last_roster_sync", 0)
-    purge = AsyncMock(side_effect=AssertionError("DB writes forbidden in this test"))
-    monkeypatch.setattr(rm, "_purge_stale_deployments", purge)
-    await rm.sync_adaptive_router_roster("test-master-key")
-    purge.assert_not_awaited()
-    assert client.post.await_count == 5
-    for call in client.post.await_args_list:
-        assert call.kwargs["json"]["model_info"] == {"is_public_model_group": True}
-        assert call.kwargs["json"]["litellm_params"] == {"model": "openrouter/test/free", "request_timeout": 20}

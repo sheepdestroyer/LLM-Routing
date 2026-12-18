@@ -260,20 +260,20 @@ def test_e2e_chat(cfg: dict) -> tuple[int, int]:
 
     tests = [
         {
-            "label": "llm-routing-auto-free (simple)",
-            "model": "llm-routing-auto-free",
+            "label": "local-llm (direct)",
+            "model": "local-llm",
             "prompt": "Say 'hello' in exactly one word.",
             "max_tokens": 5,
         },
         {
-            "label": "agent-simple-core (direct)",
-            "model": "agent-simple-core",
+            "label": "route/auto (Switchyard)",
+            "model": "route/auto",
             "prompt": "What is 2+2? Answer with just the number.",
             "max_tokens": 5,
         },
         {
-            "label": "llm-routing-auto-free (medium)",
-            "model": "llm-routing-auto-free",
+            "label": "free-cloud-auto (free overflow)",
+            "model": "free-cloud-auto",
             "prompt": "Explain what a Python decorator is in one sentence.",
             "max_tokens": 50,
         },
@@ -466,7 +466,7 @@ def test_litellm_direct_chat(cfg: dict) -> tuple[int, int]:
 
     total += 1
     payload = {
-        "model": "agent-simple-core",
+        "model": "local-llm",
         "messages": [{"role": "user", "content": "Say 'ok' and nothing else."}],
         "max_tokens": 5,
     }
@@ -483,11 +483,11 @@ def test_litellm_direct_chat(cfg: dict) -> tuple[int, int]:
                 detail += f", '{content[:40]}'"
             elif reasoning:
                 detail += f", reasoning='{reasoning[:40]}'"
-            passed += check("agent-simple-core (direct)", ok, detail)
+            passed += check("local-llm (direct)", ok, detail)
         else:
-            passed += check("agent-simple-core (direct)", False, f"HTTP {r.status_code}: {r.text[:100]}")
+            passed += check("local-llm (direct)", False, f"HTTP {r.status_code}: {r.text[:100]}")
     except Exception as e:
-        passed += check("agent-simple-core (direct)", False, str(e))
+        passed += check("local-llm (direct)", False, str(e))
 
     return passed, total
 
@@ -527,7 +527,7 @@ def test_langfuse_session_propagation(cfg: dict) -> tuple[int, int]:
     # --- Step 1: Request WITH session ---
     total += 1
     payload = {
-        "model": "agent-simple-core",
+        "model": "local-llm",
         "messages": [{"role": "user", "content": "Say 'test' and nothing else."}],
         "max_tokens": 5,
         "session_id": session_id,
@@ -621,7 +621,7 @@ def test_langfuse_session_propagation(cfg: dict) -> tuple[int, int]:
     # --- Step 2: Request WITHOUT session (leak test) ---
     total += 1
     payload_no_session = {
-        "model": "agent-simple-core",
+        "model": "local-llm",
         "messages": [{"role": "user", "content": "Say 'leaktest' and nothing else."}],
         "max_tokens": 5,
     }
@@ -778,7 +778,7 @@ def test_canonical_urls(cfg: dict) -> tuple[int, int, int]:
     url = f"{router_base}/v1/chat/completions"
     try:
         payload = {
-            "model": "agent-simple-core",
+            "model": "local-llm",
             "messages": [{"role": "user", "content": "What is 2+2? Answer with just the number."}],
             "max_tokens": 5,
         }

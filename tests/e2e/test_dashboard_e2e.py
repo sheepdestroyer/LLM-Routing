@@ -60,7 +60,7 @@ async def test_dashboard_live_polling_dom_updates(page: Page, base_url: str):
         "llama_server_status": True,
         "langfuse_status": True,
         "total_requests": 8844,
-        "last_triage_decision": "agent-reasoning-core",
+        "last_triage_decision": "local-llm",
         "avg_triage_latency_ms": 14.2,
         "avg_proxy_latency_ms": 38.5,
         "cache_hits": 512,
@@ -68,7 +68,6 @@ async def test_dashboard_live_polling_dom_updates(page: Page, base_url: str):
         "c_tokens": 84200,
         "t_tokens": 204700,
         "oauth_banner_html": "<div class='oauth-banner-valid'>OAuth Token Active</div>",
-        "tier_table_html": "<table><tbody><tr><td>Tier Simple</td><td>100</td></tr></tbody></table>",
         "pie_legend_html": "<div class='mock-legend'>Legend Data</div>",
         "routing_legend_html": "<div class='mock-routing'>Routing Data</div>",
         "tool_tokens_html": "<div class='mock-tools'>Tool Tokens</div>",
@@ -76,13 +75,6 @@ async def test_dashboard_live_polling_dom_updates(page: Page, base_url: str):
         "goose_html": "<div class='mock-goose'>Active Goose Session #1</div>",
         "llamacpp_models_html": "<div class='mock-models'>Model: gemma-4b</div>",
         "llamacpp_slots_html": "<div class='mock-slots'>Slot: Idle</div>",
-        "best_free_model": {
-            "id": "openrouter/meta-llama-3.3-70b-instruct:free",
-            "name": "Meta Llama 3.3 70B",
-            "score": 94.8,
-            "context_length": 131072,
-            "is_fallback": False,
-        },
         "llamacpp_build": "3499",
         "pie_gradient": "background: conic-gradient(#34d399 0% 100%);",
         "routing_gradient": "background: conic-gradient(#818cf8 0% 100%);",
@@ -104,7 +96,7 @@ async def test_dashboard_live_polling_dom_updates(page: Page, base_url: str):
 
     # Verify updated values in DOM
     await expect(page.locator("#total-requests")).to_have_text("8844")
-    await expect(page.locator("#last-triage-decision")).to_have_text("agent-reasoning-core")
+    await expect(page.locator("#last-triage-decision")).to_have_text("local-llm")
     await expect(page.locator("#avg-triage-latency")).to_have_text("14.2 ms")
     await expect(page.locator("#avg-proxy-latency")).to_have_text("38.5 ms")
     await expect(page.locator("#cache-hits")).to_have_text("512")
@@ -119,11 +111,8 @@ async def test_dashboard_live_polling_dom_updates(page: Page, base_url: str):
     await expect(page.locator("#llama-server-status")).to_have_class(re.compile(r"badge-online"))
     await expect(page.locator("#langfuse-status")).to_have_class(re.compile(r"badge-online"))
 
-    # Llama build & Free Model widget
+    # Llama build
     await expect(page.locator("#llamacpp-build")).to_have_text("build 3499")
-    await expect(page.locator("#best-free-model-container")).to_contain_text("Meta Llama 3.3 70B")
-    await expect(page.locator("#best-free-model-container")).to_contain_text("94.8")
-    await expect(page.locator("#best-free-model-container")).to_contain_text("LIVE")
 
 
 @pytest.mark.anyio
@@ -143,7 +132,6 @@ async def test_dashboard_offline_service_status_badges(page: Page, base_url: str
         "c_tokens": 0,
         "t_tokens": 0,
         "oauth_banner_html": "",
-        "tier_table_html": "",
         "pie_legend_html": "",
         "routing_legend_html": "",
         "tool_tokens_html": "",
@@ -151,13 +139,6 @@ async def test_dashboard_offline_service_status_badges(page: Page, base_url: str
         "goose_html": "",
         "llamacpp_models_html": "",
         "llamacpp_slots_html": "",
-        "best_free_model": {
-            "id": "none",
-            "name": "Fallback Model",
-            "score": 0.0,
-            "context_length": 4096,
-            "is_fallback": True,
-        },
         "llamacpp_build": "unknown",
         "pie_gradient": "",
         "routing_gradient": "",
@@ -183,9 +164,6 @@ async def test_dashboard_offline_service_status_badges(page: Page, base_url: str
     await expect(page.locator("#langfuse-status")).to_have_class(re.compile(r"badge-offline"))
     await expect(page.locator("#langfuse-status")).to_contain_text("Offline")
 
-    # Fallback model badge
-    await expect(page.locator("#best-free-model-container")).to_contain_text("FALLBACK")
-
 
 @pytest.mark.anyio
 async def test_dashboard_pie_chart_gradients(page: Page, base_url: str):
@@ -196,7 +174,7 @@ async def test_dashboard_pie_chart_gradients(page: Page, base_url: str):
         "llama_server_status": True,
         "langfuse_status": True,
         "total_requests": 10,
-        "last_triage_decision": "agent-simple-core",
+        "last_triage_decision": "local-llm",
         "avg_triage_latency_ms": 5.0,
         "avg_proxy_latency_ms": 10.0,
         "cache_hits": 2,
@@ -204,7 +182,6 @@ async def test_dashboard_pie_chart_gradients(page: Page, base_url: str):
         "c_tokens": 50,
         "t_tokens": 150,
         "oauth_banner_html": "",
-        "tier_table_html": "",
         "pie_legend_html": "",
         "routing_legend_html": "",
         "tool_tokens_html": "",
@@ -212,13 +189,6 @@ async def test_dashboard_pie_chart_gradients(page: Page, base_url: str):
         "goose_html": "",
         "llamacpp_models_html": "",
         "llamacpp_slots_html": "",
-        "best_free_model": {
-            "id": "model",
-            "name": "Model",
-            "score": 80.0,
-            "context_length": 8192,
-            "is_fallback": False,
-        },
         "llamacpp_build": "3500",
         "pie_gradient": "background: conic-gradient(rgb(52, 211, 153) 0%, rgb(52, 211, 153) 100%);",
         "routing_gradient": "background: conic-gradient(rgb(129, 140, 248) 0%, rgb(129, 140, 248) 100%);",

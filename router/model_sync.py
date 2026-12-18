@@ -77,6 +77,14 @@ DEPRECATED_MODEL_NAMES = [
     "ollama-deepseek-v4-flash",
     "llm-routing-ollama",
     "llm-routing-auto-ollama",
+    "agent-simple-core",
+    "agent-medium-core",
+    "agent-complex-core",
+    "agent-reasoning-core",
+    "agent-advanced-core",
+    "llm-routing-auto-free",
+    "openrouter-pareto-code",
+    "openrouter-deepseek-flash-latest",
 ]
 
 
@@ -617,16 +625,6 @@ class ModelRegistrySync:
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-pareto-code",
-                "litellm_params": {
-                    "model": "openrouter/openrouter/pareto-code",
-                    "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "drop_params": True,
-                    "request_timeout": 120,
-                },
-                "model_info": {"is_public_model_group": True},
-            },
-            {
                 "model_name": "openrouter-auto-code",
                 "litellm_params": {
                     "model": "openrouter/openrouter/auto-code",
@@ -640,16 +638,6 @@ class ModelRegistrySync:
                 "model_name": "openrouter-muse-ember",
                 "litellm_params": {
                     "model": "openrouter/meta/muse-ember-1.1",
-                    "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "drop_params": True,
-                    "request_timeout": 120,
-                },
-                "model_info": {"is_public_model_group": True},
-            },
-            {
-                "model_name": "openrouter-deepseek-flash-latest",
-                "litellm_params": {
-                    "model": "openrouter/~deepseek/deepseek-flash-latest",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
                     "drop_params": True,
                     "request_timeout": 120,

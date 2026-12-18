@@ -78,7 +78,7 @@ fi
 
 # ---- Config Files (lightweight copy) ----
 CONFIG_SNAPSHOT="${BACKUP_DIR}/configs_${TIMESTAMP}.tar.gz"
-CONFIG_FILES=(litellm/config.yaml router/config.yaml router/main.py router/memory_mcp.py router/agentic_scores.json pod.yaml)
+CONFIG_FILES=(litellm/config.yaml router/config.yaml router/main.py router/memory_mcp.py pod.yaml)
 if [ -f "${WORKDIR}/.env" ]; then
     CONFIG_FILES+=(.env)
 fi

@@ -156,7 +156,7 @@ async def test_system_one_decisions_and_pareto_injection(monkeypatch):
                 json={
                     "model": "route/plan-execute",
                     "messages": [{"role": "user", "content": "Refactor module"}],
-                    "extra_body": {"plugins": [{"id": "pareto-router", "min_coding_score": 0.1}, {"id": "other"}]},
+                    "extra_body": {"plugins": [{"id": "other"}]},
                 },
             )
             assert resp.status_code == 200
@@ -168,29 +168,12 @@ async def test_system_one_decisions_and_pareto_injection(monkeypatch):
             assert sent["extra_body"]["session_id"]
             assert sent["extra_body"]["usage"] == {"include": True}
             assert sent["extra_body"]["plugins"] == [
-                {"id": "pareto-router", "min_coding_score": 0.1},
                 {"id": "other"},
                 {
                     "id": "auto-router",
                     "enabled": True,
                     "allowed_models": ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"],
                 },
-            ]
-
-            resp_pareto = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "openrouter-pareto-code",
-                    "messages": [{"role": "user", "content": "Pareto direct"}],
-                    "extra_body": {"plugins": [{"id": "pareto-router", "min_coding_score": 0.1}, {"id": "other"}]},
-                },
-            )
-            assert resp_pareto.status_code == 200
-            assert resp_pareto.headers["X-Pareto-Min-Coding-Score"] == "0.66"
-            sent_pareto = mock_http.post.call_args.kwargs["json"]
-            assert sent_pareto["extra_body"]["plugins"] == [
-                {"id": "other"},
-                {"id": "pareto-router", "min_coding_score": 0.66},
             ]
 
             resp_auto = await client.post(
@@ -541,13 +524,11 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
     assert main._sanitize_openrouter_identifier("Bearer tok123") is None
     assert main._sanitize_openrouter_identifier("boy-hermes") == "boy-hermes"
 
-    # Applies user + session_id + usage accounting to all OpenRouter aliases, never forwards secrets
+    # Applies user + session_id + usage accounting to all approved OpenRouter aliases, never forwards secrets
     for alias in (
         "openrouter-auto",
-        "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-flash-latest",
         "openrouter-gpt-6.2-sol",
     ):
         body = {"model": alias}
@@ -618,13 +599,11 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
         model_name="openrouter-auto",
         session_id="pk-lf-secret",
         user_id="sk-or-v1-secret",
-        pareto_min_coding_score=0.66,
         proxy_headers=None,
     )
     assert "user" not in secret_body["extra_body"]
     assert "session_id" not in secret_body["extra_body"]
     assert secret_body["extra_body"]["plugins"] == [
-        {"id": "pareto-router", "min_coding_score": 0.66},
         {
             "id": "auto-router",
             "enabled": True,
@@ -811,3 +790,37 @@ async def test_openrouter_served_model_and_billed_cost_langfuse_telemetry(monkey
             assert parent_obs.update.call_args.kwargs["metadata"]["openrouter_served_model"] == "openai/gpt-6.2-sol"
             assert parent_obs.update.call_args.kwargs["metadata"]["openrouter_billed_cost_usd"] == 0.00042
             assert fake_lf.create_score.call_args.kwargs["value"] == 0.00042
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_omitted_model_defaults_to_route_auto(monkeypatch):
+    """Omitting `model` in /v1/chat/completions defaults to Switchyard `route/auto`."""
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "test-master-key")
+    monkeypatch.setenv("STICKY_QFN_ENABLED", "false")
+    monkeypatch.setattr(main, "_authenticate_client_request", AsyncMock(return_value="test-key"))
+    monkeypatch.setattr(main, "sync_cooldowns_from_valkey", AsyncMock())
+    monkeypatch.setattr(main, "save_persisted_stats", AsyncMock())
+
+    mock_http = AsyncMock()
+    mock_http.post.return_value = MagicMock(
+        status_code=200,
+        json=MagicMock(return_value={"id": "c-default", "choices": [{"message": {"content": "ok"}}]}),
+        headers={},
+    )
+
+    transport = httpx.ASGITransport(app=main.app)
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=None),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "Hello"}]},
+                headers={"X-Lan-Only": "true"},
+            )
+            assert resp.status_code == 200
+            assert resp.headers["X-Switchyard-Route"] == "route/auto"
+            assert resp.headers["X-Switchyard-Selected"] == "local-llm"
+            assert resp.headers["X-Switchyard-Lan-Only"] == "true"
