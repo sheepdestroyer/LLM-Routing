@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -29,9 +30,13 @@ DEFAULT_LOCAL_LLM_CODING_SCORE = 0.271
 PARETO_HIGH_TIER_MIN = 0.66
 PARETO_MEDIUM_TIER_MIN = 0.40
 DEFAULT_SWITCHYARD_CAPABLE_TARGET = "openrouter-auto-code"
+DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET = "openrouter-auto"
 DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD = 0.75
 MIN_SWITCHYARD_AUTO_BASE_THRESHOLD = 0.05
 MAX_SWITCHYARD_AUTO_BASE_THRESHOLD = 0.99
+DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS = 3600
+DEFAULT_SWITCHYARD_RATCHET_MAX_ENTRIES = 4096
+_LOCAL_TARGET_PREFIXES: tuple[str, ...] = ("local-", "x570-", "gx10-")
 DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS: tuple[str, ...] = (
     "meta/muse-ember-1.1",
     "openai/gpt-6.2-sol",
@@ -304,11 +309,44 @@ def resolve_switchyard_auto_base_threshold(override: float | None = None) -> flo
     return DEFAULT_SWITCHYARD_AUTO_BASE_THRESHOLD
 
 
+def is_escalated_target(model: str) -> bool:
+    """Return True when a resolved Switchyard target executes off-LAN (cloud escalation)."""
+    cleaned = model.strip()
+    return bool(cleaned) and not cleaned.startswith(_LOCAL_TARGET_PREFIXES)
+
+
+def resolve_switchyard_ratchet_ttl_seconds(override: int | None = None) -> int:
+    """Resolve sliding TTL (seconds) for Switchyard session-sticky escalation pins (0 disables)."""
+    if override is not None:
+        return override if override >= 0 else DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
+    raw_env = os.getenv("SWITCHYARD_RATCHET_TTL_SECONDS")
+    if raw_env is None or not raw_env.strip():
+        return DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
+    try:
+        parsed = int(raw_env.strip())
+    except ValueError:
+        logger.warning(
+            "Invalid SWITCHYARD_RATCHET_TTL_SECONDS=%r; defaulting to %d",
+            raw_env,
+            DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS,
+        )
+        return DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
+    if parsed < 0:
+        logger.warning(
+            "Negative SWITCHYARD_RATCHET_TTL_SECONDS=%r; defaulting to %d",
+            raw_env,
+            DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS,
+        )
+        return DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
+    return parsed
+
+
 def build_switchyard_toml(
     litellm_url: str,
     router_url: str,
     capable_target: str | None = None,
     auto_base_threshold: float | None = None,
+    auto_capable_target: str | None = None,
 ) -> str:
     """Build the Switchyard schema_version=1 TOML policy for homelab routes."""
     litellm_base = f"{litellm_url.rstrip('/')}/v1"
@@ -316,6 +354,9 @@ def build_switchyard_toml(
     resolved_capable = (
         capable_target or os.getenv("SWITCHYARD_CAPABLE_TARGET") or DEFAULT_SWITCHYARD_CAPABLE_TARGET
     ).strip() or DEFAULT_SWITCHYARD_CAPABLE_TARGET
+    resolved_auto_capable = (
+        auto_capable_target or os.getenv("SWITCHYARD_AUTO_CAPABLE_TARGET") or DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET
+    ).strip() or DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET
     resolved_threshold = resolve_switchyard_auto_base_threshold(auto_base_threshold)
     return f"""schema_version = 1
 
@@ -335,6 +376,10 @@ llm_client = "litellm"
 
 [targets.capable]
 id = "{resolved_capable}"
+llm_client = "litellm"
+
+[targets.auto_capable]
+id = "{resolved_auto_capable}"
 llm_client = "litellm"
 
 [targets.free_cloud]
@@ -380,7 +425,7 @@ fail_open = true
 cutoff = {resolved_threshold:.2f}
 
 [routes.auto.stage]
-capable_target = "capable"
+capable_target = "auto_capable"
 efficient_target = "efficient"
 efficient_first_threshold = 0.5
 capable_first_threshold = 0.2
@@ -734,7 +779,7 @@ async def evaluate_decisions_system_one(
 
 
 class SwitchyardEngine:
-    """Hosts configured NVIDIA NeMo Switchyard v0.4.0 policy algorithms."""
+    """Hosts configured NVIDIA NeMo Switchyard v0.4.0 policy algorithms with session escalation ratchet."""
 
     def __init__(
         self,
@@ -743,19 +788,89 @@ class SwitchyardEngine:
         router_url: str,
         capable_target: str | None = None,
         auto_base_threshold: float | None = None,
+        auto_capable_target: str | None = None,
+        ratchet_ttl_seconds: int | None = None,
+        max_ratchet_pins: int = DEFAULT_SWITCHYARD_RATCHET_MAX_ENTRIES,
+        ratchet_get_fn: Callable[[str, str], Awaitable[str | None]] | None = None,
+        ratchet_set_fn: Callable[[str, str, str, int], Awaitable[None]] | None = None,
     ) -> None:
         self._litellm_url = litellm_url
         self._router_url = router_url
         self._capable_target = capable_target
+        self._auto_capable_target = auto_capable_target
         self.auto_base_threshold = resolve_switchyard_auto_base_threshold(auto_base_threshold)
+        self._ratchet_ttl_seconds = resolve_switchyard_ratchet_ttl_seconds(ratchet_ttl_seconds)
+        self._max_ratchet_pins = max(1, int(max_ratchet_pins))
+        self._ratchet_get_fn = ratchet_get_fn
+        self._ratchet_set_fn = ratchet_set_fn
+        self._ratchet_pins: dict[tuple[str, str], tuple[str, float]] = {}
         self.toml = build_switchyard_toml(
             litellm_url=litellm_url,
             router_url=router_url,
             capable_target=capable_target,
             auto_base_threshold=self.auto_base_threshold,
+            auto_capable_target=auto_capable_target,
         )
         self._translator = TranslationEngine()
         self._algorithms: dict[str, Any] | None = None
+
+    def reset_ratchet(self) -> None:
+        """Clear in-memory session escalation ratchet pins (primarily for tests)."""
+        self._ratchet_pins.clear()
+
+    def _get_local_ratchet_pin(self, route: str, session_id: str) -> str | None:
+        key = (route, session_id)
+        entry = self._ratchet_pins.get(key)
+        if entry is None:
+            return None
+        model, expires_at = entry
+        now = time.monotonic()
+        if now >= expires_at:
+            self._ratchet_pins.pop(key, None)
+            return None
+        self._ratchet_pins[key] = (model, now + self._ratchet_ttl_seconds)
+        return model
+
+    def _set_local_ratchet_pin(self, route: str, session_id: str, model: str) -> None:
+        now = time.monotonic()
+        if len(self._ratchet_pins) >= self._max_ratchet_pins and (route, session_id) not in self._ratchet_pins:
+            expired = [k for k, (_, exp) in self._ratchet_pins.items() if now >= exp]
+            for k in expired:
+                self._ratchet_pins.pop(k, None)
+            if len(self._ratchet_pins) >= self._max_ratchet_pins:
+                self._ratchet_pins.pop(next(iter(self._ratchet_pins)))
+        self._ratchet_pins[(route, session_id)] = (model, now + self._ratchet_ttl_seconds)
+
+    async def _lookup_ratchet_pin(self, route: str, session_id: str) -> str | None:
+        if self._ratchet_ttl_seconds <= 0:
+            return None
+        local = self._get_local_ratchet_pin(route, session_id)
+        if local is not None:
+            return local
+        if self._ratchet_get_fn is None:
+            return None
+        try:
+            remote = await self._ratchet_get_fn(route, session_id)
+        except Exception as exc:
+            logger.warning("Switchyard ratchet lookup failed for route=%s (%s); continuing", route, exc)
+            return None
+        if isinstance(remote, str) and is_escalated_target(remote):
+            cleaned = remote.strip()
+            self._set_local_ratchet_pin(route, session_id, cleaned)
+            return cleaned
+        return None
+
+    async def _latch_ratchet_pin(self, route: str, session_id: str, model: str) -> None:
+        if self._ratchet_ttl_seconds <= 0 or not is_escalated_target(model):
+            return
+        cleaned = model.strip()
+        self._set_local_ratchet_pin(route, session_id, cleaned)
+        if self._ratchet_set_fn is None:
+            return
+        try:
+            await self._ratchet_set_fn(route, session_id, cleaned, self._ratchet_ttl_seconds)
+        except Exception as exc:
+            logger.warning("Switchyard ratchet persist failed for route=%s (%s); kept in-memory", route, exc)
 
     def set_auto_base_threshold(self, threshold: float) -> float:
         """Update route/auto decision cutoff dynamically and invalidate compiled algorithms."""
@@ -772,6 +887,7 @@ class SwitchyardEngine:
                 router_url=self._router_url,
                 capable_target=self._capable_target,
                 auto_base_threshold=parsed,
+                auto_capable_target=self._auto_capable_target,
             )
             self._algorithms = None
         return self.auto_base_threshold
@@ -809,6 +925,20 @@ class SwitchyardEngine:
                 lan_only=True,
                 fallback_models=("gx10-llm",),
             )
+
+        clean_sid = session_id.strip() if isinstance(session_id, str) else ""
+        if clean_sid and route in SWITCHYARD_ROUTES:
+            locked_model = await self._lookup_ratchet_pin(route, clean_sid)
+            if locked_model is not None:
+                return SwitchyardDecision(
+                    route=route,
+                    selected_model=locked_model,
+                    algorithm="session_ratchet",
+                    evidence={"source": "session_escalation_ratchet", "locked_model": locked_model},
+                    outcome_id="",
+                    lan_only=False,
+                    fallback_models=("local-llm",),
+                )
 
         try:
             algorithms = self._get_algorithms()
@@ -851,6 +981,8 @@ class SwitchyardEngine:
                     primary_key = str(raw_models[0]) if raw_models else "efficient"
                     selected = self._resolve_target_model(target_map, primary_key)
                     fallbacks = tuple(self._resolve_target_model(target_map, str(k)) for k in raw_models[1:])
+                    if clean_sid:
+                        await self._latch_ratchet_pin(route, clean_sid, selected)
                     return SwitchyardDecision(
                         route=route,
                         selected_model=selected,
@@ -865,6 +997,8 @@ class SwitchyardEngine:
                     selected = self._resolve_target_model(target_map, str(raw_ids[0]))
                     fallbacks = tuple(self._resolve_target_model(target_map, str(k)) for k in raw_ids[1:])
                     meta = outcome.metadata
+                    if clean_sid:
+                        await self._latch_ratchet_pin(route, clean_sid, selected)
                     return SwitchyardDecision(
                         route=route,
                         selected_model=selected,

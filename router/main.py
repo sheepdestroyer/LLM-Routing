@@ -241,8 +241,28 @@ def get_classifier_client():
 
 
 VALKEY_SWITCHYARD_THRESHOLD_KEY = "router:switchyard_auto_base_threshold"
+VALKEY_SWITCHYARD_RATCHET_PREFIX = "router:switchyard_ratchet:"
 _switchyard_engine: SwitchyardEngine | None = None
 _switchyard_threshold_override: float | None = None
+
+
+async def _valkey_get_switchyard_ratchet(route: str, session_id: str) -> str | None:
+    """Read a persisted Switchyard session escalation pin from Valkey (fail-open)."""
+    redis = get_redis()
+    if not redis:
+        return None
+    raw = await redis.get(f"{VALKEY_SWITCHYARD_RATCHET_PREFIX}{route}:{session_id}")
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="ignore")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+async def _valkey_set_switchyard_ratchet(route: str, session_id: str, model: str, ttl_seconds: int) -> None:
+    """Persist a Switchyard session escalation pin in Valkey with sliding TTL (fail-open)."""
+    redis = get_redis()
+    if not redis:
+        return
+    await redis.set(f"{VALKEY_SWITCHYARD_RATCHET_PREFIX}{route}:{session_id}", model, ex=ttl_seconds)
 
 
 def get_switchyard_threshold_state() -> dict[str, Any]:
@@ -276,6 +296,8 @@ def get_switchyard_engine() -> SwitchyardEngine:
             litellm_url=LITELLM_URL,
             router_url=f"http://127.0.0.1:{router_port}",
             auto_base_threshold=_switchyard_threshold_override,
+            ratchet_get_fn=_valkey_get_switchyard_ratchet,
+            ratchet_set_fn=_valkey_set_switchyard_ratchet,
         )
     return _switchyard_engine
 
@@ -1058,11 +1080,19 @@ def _apply_openrouter_extra_body(
             list(auto_allowed_models) if auto_allowed_models is not None else resolve_openrouter_auto_allowed_models()
         )
         if allowed_list:
+            effective_allowed = [allowed_list[0]] if model_name == "openrouter-auto" else allowed_list
+            plugin_entry: dict[str, Any] = {
+                "id": "auto-router",
+                "enabled": True,
+                "allowed_models": effective_allowed,
+            }
+            if model_name == "openrouter-auto":
+                plugin_entry["cost_tier"] = "low"
             plugins = [p for p in plugins if p.get("id") != "auto-router"]
-            plugins.append({"id": "auto-router", "enabled": True, "allowed_models": allowed_list})
+            plugins.append(plugin_entry)
             plugins_modified = True
             if proxy_headers is not None:
-                proxy_headers["X-OpenRouter-Allowed-Models"] = ",".join(allowed_list)
+                proxy_headers["X-OpenRouter-Allowed-Models"] = ",".join(effective_allowed)
 
     if plugins_modified:
         extra_body["plugins"] = plugins
