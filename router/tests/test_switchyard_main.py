@@ -544,7 +544,16 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
             "user": "boy-hermes",
             "usage": {"include": True},
         }
-        if alias in main.OPENROUTER_AUTO_ROUTER_MODELS:
+        if alias == "openrouter-auto":
+            expected_extra["plugins"] = [
+                {
+                    "id": "auto-router",
+                    "enabled": True,
+                    "allowed_models": ["meta/muse-ember-1.1"],
+                    "cost_tier": "low",
+                }
+            ]
+        elif alias == "openrouter-auto-code":
             expected_extra["plugins"] = [
                 {
                     "id": "auto-router",
@@ -608,7 +617,8 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
         {
             "id": "auto-router",
             "enabled": True,
-            "allowed_models": ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"],
+            "allowed_models": ["meta/muse-ember-1.1"],
+            "cost_tier": "low",
         },
     ]
 
@@ -1233,3 +1243,46 @@ async def test_switchyard_threshold_valkey_sync_and_admin_endpoints(monkeypatch)
 
     monkeypatch.setattr(main, "_switchyard_engine", None)
     monkeypatch.setattr(main, "_switchyard_threshold_override", None)
+
+
+@pytest.mark.asyncio
+async def test_valkey_switchyard_ratchet_helpers_and_openrouter_auto_pinning():
+    with patch("router.main.get_redis", return_value=None):
+        assert await main._valkey_get_switchyard_ratchet("route/auto", "s1") is None
+        await main._valkey_set_switchyard_ratchet("route/auto", "s1", "openrouter-auto", 3600)
+
+    fake_redis = AsyncMock()
+    fake_redis.get.side_effect = [b"openrouter-auto", "  openrouter-auto-code  ", b"   ", None]
+    with patch("router.main.get_redis", return_value=fake_redis):
+        assert await main._valkey_get_switchyard_ratchet("route/auto", "s1") == "openrouter-auto"
+        assert await main._valkey_get_switchyard_ratchet("route/stage-coding", "s2") == "openrouter-auto-code"
+        assert await main._valkey_get_switchyard_ratchet("route/auto", "s3") is None
+        assert await main._valkey_get_switchyard_ratchet("route/auto", "s4") is None
+        await main._valkey_set_switchyard_ratchet("route/auto", "s1", "openrouter-auto", 1800)
+
+    fake_redis.set.assert_awaited_once_with(
+        f"{main.VALKEY_SWITCHYARD_RATCHET_PREFIX}route/auto:s1",
+        "openrouter-auto",
+        ex=1800,
+    )
+
+    # openrouter-auto pins cheapest Pareto model in header and plugin while openrouter-auto-code keeps full list
+    hdrs_auto: dict[str, str] = {}
+    body_auto: dict = {"model": "openrouter-auto"}
+    main._apply_openrouter_extra_body(
+        body_auto,
+        model_name="openrouter-auto",
+        session_id="sess-pin",
+        user_id="boy-hermes",
+        auto_allowed_models=["meta/muse-ember-1.1", "openai/gpt-6.2-sol"],
+        proxy_headers=hdrs_auto,
+    )
+    assert hdrs_auto["X-OpenRouter-Allowed-Models"] == "meta/muse-ember-1.1"
+    assert body_auto["extra_body"]["plugins"] == [
+        {
+            "id": "auto-router",
+            "enabled": True,
+            "allowed_models": ["meta/muse-ember-1.1"],
+            "cost_tier": "low",
+        }
+    ]

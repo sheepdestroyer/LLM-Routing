@@ -116,9 +116,9 @@ sequenceDiagram
         else route/auto (composite, cutoff=0.75 dynamic via Valkey)
             Switchyard->>Decider: OpenRouter Decisions (google/gemini-decision-2 ZDR, 2s timeout) -> :8086 /v1/systemone fallback
             Decider-->>Switchyard: choice + calibrated capable probability
-            Switchyard-->>Router: local-llm or openrouter-auto-code (X-Switchyard-*)
+            Switchyard-->>Router: local-llm or openrouter-auto (ratchet-locked per session; X-Switchyard-*)
         else route/stage-coding | route/plan-execute | route/free-overflow
-            Switchyard-->>Router: stage_router target (local-llm / openrouter-auto-code / free-cloud-auto)
+            Switchyard-->>Router: stage_router target (local-llm / openrouter-auto-code / free-cloud-auto; ratchet-locked on escalation)
         end
     else Direct model (local-llm*, x570-llm*, gx10-llm*, free-cloud-auto, openrouter-*)
         Note over Router: Skip Switchyard, route directly
@@ -151,12 +151,12 @@ sequenceDiagram
 | `local-llm-hass` | **Pooled LAN Home Assistant Assist (strictly LAN-only)**: `gx10-llm-hass` primary -> `x570-llm-hass` failover (`enable_thinking: false`). Works on `/v1/responses` and `/v1/chat/completions`. | 262,144 |
 | `x570-llm` / `-vl` / `-hass` | **Direct single-host x570 Strata (`:8087`)**, no cross-host fallback. | 262,144 |
 | `gx10-llm` / `-vl` / `-hass` | **Direct single-host GX10 Basalt (`192.168.0.31:8080`)**, no cross-host fallback. | 262,144 |
-| `route/auto` | **Switchyard `composite` (omitted-model default on `/v1/chat/completions`)**: evaluates Turn 1 via `DECISION_BACKEND=openrouter_decisions` (`google/gemini-decision-2` ZDR, `2.0 s` timeout, automatic `:8086` local fallback, `fail_open=true`) against dynamic cutoff `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` (tunable via `/dashboard` slider & `/admin/switchyard-config`) feeding `local-llm` or `openrouter-auto-code`. Respects `X-Lan-Only: true`. | 262,144 |
-| `route/stage-coding` | **Switchyard `stage_router` (efficient-first)**: starts on `local-llm`, escalates to `openrouter-auto-code` on stall/wrong-signal. Respects `X-Lan-Only: true`. | 262,144 |
-| `route/plan-execute` | **Switchyard `stage_router` (capable-first)**: starts on `openrouter-auto-code`, shifts execution to `local-llm`. Respects `X-Lan-Only: true`. | 262,144 |
+| `route/auto` | **Switchyard `composite` (omitted-model default on `/v1/chat/completions`)**: evaluates Turn 1 via `DECISION_BACKEND=openrouter_decisions` (`google/gemini-decision-2` ZDR, `2.0 s` timeout, automatic `:8086` local fallback, `fail_open=true`) against dynamic cutoff `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` (tunable via `/dashboard` slider & `/admin/switchyard-config`) feeding `local-llm` or `openrouter-auto` (pinned to cheapest Pareto winner `OPENROUTER_AUTO_ALLOWED_MODELS[0]` + `cost_tier=low`), with a Valkey-backed **session-sticky escalation ratchet** (`session_ratchet`, 1h sliding TTL, zero mid-session downgrade). Respects `X-Lan-Only: true`. | 262,144 |
+| `route/stage-coding` | **Switchyard `stage_router` (efficient-first)**: starts on `local-llm`, escalates to `openrouter-auto-code` on stall/wrong-signal and latches via session ratchet to prevent cold-cache flip-flops. Respects `X-Lan-Only: true`. | 262,144 |
+| `route/plan-execute` | **Switchyard `stage_router` (capable-first)**: starts on `openrouter-auto-code` and latches per session (`session_ratchet`). Respects `X-Lan-Only: true`. | 262,144 |
 | `route/free-overflow` | **Switchyard `stage_router` (non-confidential overflow)**: `local-llm` primary -> `free-cloud-auto` (FreeLLMAPI). Respects `X-Lan-Only: true`. | 262,144 |
 | `free-cloud-auto` | **Direct FreeLLMAPI non-confidential overflow** (`http://127.0.0.1:3015/v1`), falls back strictly to `local-llm` (never paid OpenRouter). | 131,072 |
-| `openrouter-auto-code` / `openrouter-auto` | **Allowlisted OpenRouter auto routers**: constrained to `OPENROUTER_AUTO_ALLOWED_MODELS` (`meta/muse-ember-1.1,openai/gpt-6.2-sol`), synced daily against live Artificial Analysis V2 Pareto picks under workspace spend guardrail. | 2M |
+| `openrouter-auto` / `openrouter-auto-code` | **Allowlisted OpenRouter auto routers**: `openrouter-auto` (`route/auto` target) dynamically pins `OPENROUTER_AUTO_ALLOWED_MODELS[0]` (`meta/muse-ember-1.1`, `cost_tier=low`); `openrouter-auto-code` (`route/stage-coding` target) exposes the full `OPENROUTER_AUTO_ALLOWED_MODELS` Pareto frontier (`meta/muse-ember-1.1,openai/gpt-6.2-sol`), synced daily against live Artificial Analysis V2 scores under workspace spend guardrail. | 2M |
 | `openrouter-gpt-6.2-sol` / `openrouter-muse-ember` / `litellm-divorce-ia` | **Direct OpenRouter cloud models** with async `/api/v1/generation` exact cost & served-model telemetry backfill. | up to 2M |
 | `local-classifier` / `local-embed` / `local-stt` | **Local utility endpoints**: CPU `h2o-lightning-4b` native `/v1/systemone` classifier (`:8086`), CPU `embeddinggemma-2` embeddings (`:8083`), `parakeet-tdt` STT (`:8084/v1`). | 8K–32K |
 
@@ -206,7 +206,7 @@ sequenceDiagram
 
 ### A. Custom Triage Router (`router/main.py`)
 Exposes the entry endpoint (`http://127.0.0.1:5000/v1`, HTTPS `https://llm-routing.vendeuvre.lan/v1`) and handles:
-- **Switchyard `v0.4.0` Policy Engine (`router/switchyard_engine.py`)**: Drives `route/auto`, `route/stage-coding`, `route/plan-execute`, and `route/free-overflow`, plus authenticated `POST /v1/decisions`. `route/auto` defaults to `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` and can be adjusted live via the `/dashboard` slider or `GET/POST /admin/switchyard-config` (persisted in Valkey `router:switchyard_auto_base_threshold`).
+- **Switchyard `v0.4.0` Policy Engine (`router/switchyard_engine.py`)**: Drives `route/auto`, `route/stage-coding`, `route/plan-execute`, and `route/free-overflow`, plus authenticated `POST /v1/decisions`. `route/auto` defaults to `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` (live `/dashboard` slider & `GET/POST /admin/switchyard-config`, persisted in Valkey `router:switchyard_auto_base_threshold`) and targets `openrouter-auto` (cheapest Pareto winner), while `route/stage-coding` / `route/plan-execute` target `openrouter-auto-code`. A **session-sticky escalation ratchet** (`router:switchyard_ratchet:*`, `SWITCHYARD_RATCHET_TTL_SECONDS=3600`) locks any escalated `(route, session_id)` to its cloud target so follow-up turns never downgrade back to local and thrash KV caches (`X-Lan-Only: true` always overrides fail-closed).
 - **Fail-Closed LAN Privacy Guard**: Any `route/*` call carrying `X-Lan-Only: true` (or `1`/`yes`) or `metadata.lan_only: true` bypasses Switchyard cloud deciders and cloud targets immediately and executes on `local-llm` (`X-Switchyard-Algorithm: lan_privacy_guard`).
 - **Sticky QFN Router (`router/sticky_qfn.py`)**: Active on both `/v1/chat/completions` and `/v1/responses`. Pins single-slot `local-llm` sessions to `x570-llm` by default (overridable via `metadata.local_llm_primary: "gx10"` or explicit `local-llm-x570` / `local-llm-gx10` pools) via Valkey (`qfn:pin:{pool}:{tenant}:{session}`) and overflows concurrent sessions to the peer host (`LOCAL_LLM_PRIMARY_MAX_SLOTS=1`, `LOCAL_LLM_GX10_MAX_SLOTS=4`), with `60 s` transient-failure cooldown.
 - **Context Pre-Screen (`ROUTER_CONTEXT_LIMITS`)**: Rejects prompts exceeding downstream context limits with HTTP 400 and clamps `/v1/models` advertised limits accordingly.
@@ -235,7 +235,7 @@ graph TD
 
     subgraph OverflowAndCloud ["Non-Confidential Overflow & Allowlisted Paid Cloud"]
         FC["free-cloud-auto (FreeLLMAPI :3015)"]:::free -->|"Free-only fallback"| LL
-        AC["openrouter-auto-code (Switchyard capable target)"]:::cloud
+        AC["openrouter-auto / openrouter-auto-code (Switchyard capable targets)"]:::cloud
         OA["openrouter-auto (allowlisted Pareto pool)"]:::cloud
     end
 ```

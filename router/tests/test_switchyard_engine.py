@@ -290,7 +290,7 @@ async def test_switchyard_engine_decide_all_routes_and_guards():
         session_id="sess-auto-1",
         decision_fn=capable_dec,
     )
-    assert comp.selected_model == "openrouter-auto-code"
+    assert comp.selected_model == "openrouter-auto"
     assert comp.algorithm == "composite"
 
     comp_no_fn = await engine.decide(
@@ -675,7 +675,7 @@ async def test_switchyard_auto_base_threshold_parsing_reload_and_fail_open(monke
         }
 
     dec_75 = await engine.decide("route/auto", body, session_id="s-75", decision_fn=_prob_80)
-    assert dec_75.selected_model == "openrouter-auto-code"
+    assert dec_75.selected_model == "openrouter-auto"
     assert dec_75.evidence.get("capable_threshold") == pytest.approx(0.75)
 
     # Dynamic reload to 0.90 should now keep the 0.80 prompt local without recreating engine
@@ -696,3 +696,247 @@ async def test_switchyard_auto_base_threshold_parsing_reload_and_fail_open(monke
     dec_err = await engine.decide("route/auto", body, session_id="s-err", decision_fn=_boom)
     assert dec_err.selected_model == "local-llm"
     assert dec_err.algorithm != "switchyard_fallback"
+
+
+@pytest.mark.asyncio
+async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from switchyard.libsy import Step
+
+    from router.switchyard_engine import (
+        DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET,
+        DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS,
+        is_escalated_target,
+        resolve_switchyard_ratchet_ttl_seconds,
+    )
+
+    # 1. Helper classification & TTL parsing
+    assert is_escalated_target("openrouter-auto") is True
+    assert is_escalated_target("openrouter-auto-code") is True
+    assert is_escalated_target("free-cloud-auto") is True
+    assert is_escalated_target("local-llm") is False
+    assert is_escalated_target("x570-llm") is False
+    assert is_escalated_target("gx10-llm") is False
+    assert is_escalated_target("   ") is False
+
+    monkeypatch.delenv("SWITCHYARD_RATCHET_TTL_SECONDS", raising=False)
+    assert resolve_switchyard_ratchet_ttl_seconds() == DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
+    assert resolve_switchyard_ratchet_ttl_seconds(120) == 120
+    assert resolve_switchyard_ratchet_ttl_seconds(0) == 0
+    assert resolve_switchyard_ratchet_ttl_seconds(-5) == DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
+
+    monkeypatch.setenv("SWITCHYARD_RATCHET_TTL_SECONDS", "900")
+    assert resolve_switchyard_ratchet_ttl_seconds() == 900
+    monkeypatch.setenv("SWITCHYARD_RATCHET_TTL_SECONDS", "0")
+    assert resolve_switchyard_ratchet_ttl_seconds() == 0
+    monkeypatch.setenv("SWITCHYARD_RATCHET_TTL_SECONDS", "not-an-int")
+    assert resolve_switchyard_ratchet_ttl_seconds() == DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
+    monkeypatch.setenv("SWITCHYARD_RATCHET_TTL_SECONDS", "-10")
+    assert resolve_switchyard_ratchet_ttl_seconds() == DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
+    monkeypatch.delenv("SWITCHYARD_RATCHET_TTL_SECONDS", raising=False)
+
+    # 2. Design A TOML split targets: route/auto -> auto_capable (openrouter-auto), stage-coding/plan-execute -> capable (openrouter-auto-code)
+    monkeypatch.delenv("SWITCHYARD_AUTO_CAPABLE_TARGET", raising=False)
+    toml_def = build_switchyard_toml("http://127.0.0.1:4000", "http://127.0.0.1:5000")
+    assert f'[targets.auto_capable]\nid = "{DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET}"' in toml_def
+    assert 'capable_target = "auto_capable"' in toml_def
+    assert 'capable_target = "capable"' in toml_def
+
+    monkeypatch.setenv("SWITCHYARD_AUTO_CAPABLE_TARGET", "openrouter-muse-ember")
+    toml_env = build_switchyard_toml("http://127.0.0.1:4000", "http://127.0.0.1:5000")
+    assert '[targets.auto_capable]\nid = "openrouter-muse-ember"' in toml_env
+    monkeypatch.delenv("SWITCHYARD_AUTO_CAPABLE_TARGET", raising=False)
+
+    toml_exp = build_switchyard_toml(
+        "http://127.0.0.1:4000", "http://127.0.0.1:5000", auto_capable_target="openrouter-auto-code"
+    )
+    assert '[targets.auto_capable]\nid = "openrouter-auto-code"' in toml_exp
+
+    # 3. Session-sticky escalation ratchet: Turn 0 escalates -> Turn 1 tool-result stays pinned without downgrade or decider call
+    persisted: dict[tuple[str, str], str] = {}
+
+    async def fake_get(route: str, sid: str) -> str | None:
+        return persisted.get((route, sid))
+
+    async def fake_set(route: str, sid: str, model: str, _ttl: int) -> None:
+        persisted[(route, sid)] = model
+
+    clock = {"t": 100.0}
+    monkeypatch.setattr("router.switchyard_engine.time.monotonic", lambda: clock["t"])
+
+    engine = SwitchyardEngine(
+        litellm_url="http://127.0.0.1:4000",
+        router_url="http://127.0.0.1:5000",
+        ratchet_ttl_seconds=60,
+        max_ratchet_pins=2,
+        ratchet_get_fn=fake_get,
+        ratchet_set_fn=fake_set,
+    )
+
+    decider_calls = 0
+
+    async def capable_dec(_req: dict) -> dict:
+        nonlocal decider_calls
+        decider_calls += 1
+        return {
+            "answers": {
+                "route": {
+                    "value": {
+                        "type": "choice",
+                        "data": {"selected": "capable", "probabilities": {"capable": 0.95, "efficient": 0.05}},
+                    }
+                }
+            }
+        }
+
+    turn0 = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "Deep VPS audit"}]},
+        session_id="sess-ratchet-1",
+        decision_fn=capable_dec,
+    )
+    assert turn0.selected_model == "openrouter-auto"
+    assert turn0.algorithm == "composite"
+    assert decider_calls == 1
+    assert persisted[("route/auto", "sess-ratchet-1")] == "openrouter-auto"
+
+    # Turn 1 (tool result follow-up that Switchyard capable_first would normally downgrade to local-llm!)
+    clock["t"] = 130.0
+    turn1 = await engine.decide(
+        "route/auto",
+        {
+            "messages": [
+                {"role": "user", "content": "Deep VPS audit"},
+                {"role": "assistant", "content": "Checking logs"},
+                {"role": "tool", "content": "ok"},
+            ]
+        },
+        session_id="sess-ratchet-1",
+        decision_fn=capable_dec,
+    )
+    assert turn1.selected_model == "openrouter-auto"
+    assert turn1.algorithm == "session_ratchet"
+    assert turn1.fallback_models == ("local-llm",)
+    assert decider_calls == 1  # Short-circuited before decider!
+
+    # Fail-closed X-Lan-Only MUST override even a latched session
+    lan_override = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "DIVORCE-IA confidential"}]},
+        headers={"X-Lan-Only": "true"},
+        session_id="sess-ratchet-1",
+        decision_fn=capable_dec,
+    )
+    assert lan_override.selected_model == "local-llm"
+    assert lan_override.algorithm == "lan_privacy_guard"
+    assert lan_override.lan_only is True
+
+    # Local-llm decision does NOT latch
+    async def efficient_dec(_req: dict) -> dict:
+        return {
+            "answers": {
+                "route": {
+                    "value": {
+                        "type": "choice",
+                        "data": {"selected": "efficient", "probabilities": {"capable": 0.10, "efficient": 0.90}},
+                    }
+                }
+            }
+        }
+
+    loc = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "2+2"}]},
+        session_id="sess-local-only",
+        decision_fn=efficient_dec,
+    )
+    assert loc.selected_model == "local-llm"
+    assert ("route/auto", "sess-local-only") not in persisted
+
+    # Sliding TTL refreshed at t=130 (expires at 190); advancing past 190 expires local cache
+    # Clear persisted to test expiry cleanly
+    persisted.clear()
+    clock["t"] = 200.0
+    expired_turn = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "new question"}]},
+        session_id="sess-ratchet-1",
+        decision_fn=efficient_dec,
+    )
+    assert expired_turn.selected_model == "local-llm"
+
+    # Remote Valkey lookup hydrates local cache on cold process start; invalid/local remote ignored
+    engine.reset_ratchet()
+    persisted[("route/auto", "sess-from-valkey")] = "openrouter-auto"
+    hydrated = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "follow-up"}]},
+        session_id="sess-from-valkey",
+    )
+    assert hydrated.selected_model == "openrouter-auto"
+    assert hydrated.algorithm == "session_ratchet"
+
+    persisted[("route/auto", "sess-bad-valkey")] = "local-llm"
+    assert await engine._lookup_ratchet_pin("route/auto", "sess-bad-valkey") is None
+
+    # Max-pin eviction: expired entries pruned first, then oldest entry evicted when full
+    engine.reset_ratchet()
+    clock["t"] = 10.0
+    engine._set_local_ratchet_pin("route/auto", "s1", "openrouter-auto")
+    engine._set_local_ratchet_pin("route/auto", "s2", "openrouter-auto")
+    # Update existing key when at capacity (no eviction)
+    engine._set_local_ratchet_pin("route/auto", "s1", "openrouter-auto")
+    assert len(engine._ratchet_pins) == 2
+    # Insert s3 at capacity while s1/s2 still live -> evicts oldest (s1)
+    engine._set_local_ratchet_pin("route/auto", "s3", "openrouter-auto")
+    assert ("route/auto", "s1") not in engine._ratchet_pins
+    assert len(engine._ratchet_pins) == 2
+    # Advance clock so s2 & s3 expire -> inserting s4 prunes both expired entries without oldest-pop
+    clock["t"] = 500.0
+    engine._set_local_ratchet_pin("route/auto", "s4", "openrouter-auto")
+    assert list(engine._ratchet_pins.keys()) == [("route/auto", "s4")]
+
+    # Fail-open remote lookup & persist errors
+    err_engine = SwitchyardEngine(
+        litellm_url="http://127.0.0.1:4000",
+        router_url="http://127.0.0.1:5000",
+        ratchet_ttl_seconds=60,
+        ratchet_get_fn=AsyncMock(side_effect=RuntimeError("valkey down")),
+        ratchet_set_fn=AsyncMock(side_effect=RuntimeError("valkey down")),
+    )
+    assert await err_engine._lookup_ratchet_pin("route/auto", "s-err") is None
+    await err_engine._latch_ratchet_pin("route/auto", "s-err", "openrouter-auto")
+    assert err_engine._get_local_ratchet_pin("route/auto", "s-err") == "openrouter-auto"
+
+    # Ratchet disabled (ttl=0) skips lookup & latch completely
+    off_engine = SwitchyardEngine(
+        litellm_url="http://127.0.0.1:4000",
+        router_url="http://127.0.0.1:5000",
+        ratchet_ttl_seconds=0,
+        ratchet_get_fn=fake_get,
+        ratchet_set_fn=fake_set,
+    )
+    assert await off_engine._lookup_ratchet_pin("route/auto", "sess-from-valkey") is None
+    await off_engine._latch_ratchet_pin("route/auto", "s-off", "openrouter-auto")
+    assert off_engine._ratchet_pins == {}
+
+    # Step.CallModel branch with session_id latches escalated model
+    call_step = MagicMock(spec=Step.CallModel)
+    call_step.call = MagicMock(models=["capable", "efficient"], algorithm="stage_router")
+
+    async def fake_stream(_ir, task_id=None):
+        yield call_step
+
+    fake_algo = MagicMock()
+    fake_algo.target_models.return_value = {"capable": {"id": "openrouter-auto-code"}, "efficient": {"id": "local-llm"}}
+    fake_algo.run_stream = fake_stream
+    cm_engine = SwitchyardEngine(litellm_url="http://127.0.0.1:4000", router_url="http://127.0.0.1:5000")
+    with patch.object(cm_engine, "_get_algorithms", return_value={"route/stage-coding": fake_algo}):
+        res_cm = await cm_engine.decide(
+            "route/stage-coding",
+            {"messages": [{"role": "user", "content": "hard bug"}]},
+            session_id="sess-cm-1",
+        )
+    assert res_cm.selected_model == "openrouter-auto-code"
+    assert cm_engine._get_local_ratchet_pin("route/stage-coding", "sess-cm-1") == "openrouter-auto-code"
