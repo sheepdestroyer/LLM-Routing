@@ -624,6 +624,7 @@ def test_w3c_traceparent_and_openrouter_extra_body_secret_hygiene():
 
 @pytest.mark.asyncio
 async def test_openrouter_served_model_and_billed_cost_langfuse_telemetry(monkeypatch):
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "test-master-key")
     monkeypatch.setattr(main, "_authenticate_client_request", AsyncMock(return_value=None))
     # Unit coverage for _extract_openrouter_telemetry
     assert main._extract_openrouter_telemetry("not-a-dict") == (None, None)
@@ -926,7 +927,52 @@ async def test_openrouter_generation_id_and_async_backfill(monkeypatch):
             langfuse_trace_id="t1",
             session_id="s1",
         )
-    assert sleep_calls == [2.0]
+    assert sleep_calls == [5.0, 10.0, 15.0, 20.0]
+
+    # Non-404 error breaks on first attempt without retrying
+    sleep_calls.clear()
+    mock_http.get.return_value = MagicMock(status_code=500)
+    with (
+        patch("router.main.asyncio.sleep", side_effect=_fake_sleep),
+        patch("router.main.get_http_client", return_value=mock_http),
+    ):
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-500",
+            model_name="openrouter-auto-code",
+            langfuse_trace_id="t1",
+            session_id="s1",
+        )
+    assert sleep_calls == [5.0]
+
+    # 404 followed by 200 succeeds on retry and flushes Langfuse
+    sleep_calls.clear()
+    retry_lf = MagicMock()
+    mock_http.get.side_effect = [
+        MagicMock(status_code=404),
+        MagicMock(
+            status_code=200,
+            json=MagicMock(
+                return_value={
+                    "data": {"model": "openai/gpt-6.2-sol-20261117", "provider_name": "OpenAI", "total_cost": 0.00012}
+                }
+            ),
+        ),
+    ]
+    with (
+        patch("router.main.asyncio.sleep", side_effect=_fake_sleep),
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.get_langfuse", return_value=retry_lf),
+    ):
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-retry-ok",
+            model_name="openrouter-auto-code",
+            langfuse_trace_id="t-retry",
+            session_id="s-retry",
+        )
+    assert sleep_calls == [5.0, 10.0]
+    assert retry_lf.create_score.call_args.kwargs["score_id"] == "or-cost-gen-retry-ok"
+    assert retry_lf.flush.call_count == 1
+    mock_http.get.side_effect = None
 
     monkeypatch.setenv("OPENROUTER_GENERATION_SETTLE_DELAY_S", "0")
     # Empty data -> no Langfuse call
@@ -1034,6 +1080,7 @@ async def test_openrouter_generation_id_and_async_backfill(monkeypatch):
     assert fake_lf.create_score.call_args.kwargs["score_id"] == "or-cost-gen-spawned"
 
     # Streaming SSE chunk with gen-... ID triggers extraction path
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "test-master-key")
     monkeypatch.setattr(main, "_authenticate_client_request", AsyncMock(return_value=None))
     sse_gen_chunks = [
         b'data: {"id":"gen-sse-1","model":"openrouter-auto-code","choices":[{"delta":{"content":"hi"}}]}\n\n',
