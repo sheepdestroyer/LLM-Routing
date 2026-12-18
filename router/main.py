@@ -1143,23 +1143,27 @@ async def _backfill_openrouter_generation_telemetry(
     if not api_key:
         return
     try:
-        delay_raw = os.getenv("OPENROUTER_GENERATION_SETTLE_DELAY_S", "2.0")
+        delay_raw = os.getenv("OPENROUTER_GENERATION_SETTLE_DELAY_S", "5.0")
         try:
             settle_delay = max(0.0, float(delay_raw))
         except ValueError:
-            settle_delay = 2.0
-        if settle_delay > 0.0:
-            await asyncio.sleep(settle_delay)
+            settle_delay = 5.0
         client = get_http_client()
-        resp = await client.get(
-            OPENROUTER_GENERATION_URL,
-            params={"id": generation_id},
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=8.0,
-        )
-        if resp.status_code != 200:
-            logger.debug("OpenRouter generation lookup %s returned HTTP %s", generation_id, resp.status_code)
-            return
+        for attempt in range(4):
+            wait_s = settle_delay * (attempt + 1)
+            if wait_s > 0.0:
+                await asyncio.sleep(wait_s)
+            resp = await client.get(
+                OPENROUTER_GENERATION_URL,
+                params={"id": generation_id},
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=8.0,
+            )
+            if resp.status_code == 200:
+                break
+            if resp.status_code != 404 or attempt == 3:
+                logger.debug("OpenRouter generation lookup %s returned HTTP %s", generation_id, resp.status_code)
+                return
         served_model, provider_name, billed_cost = _parse_openrouter_generation_record(resp.json())
         if billed_cost is None and served_model is None:
             return
@@ -1192,6 +1196,7 @@ async def _backfill_openrouter_generation_telemetry(
         elif session_id:
             score_kwargs["session_id"] = session_id
         lf.create_score(**score_kwargs)
+        lf.flush()
     except Exception as exc:
         logger.debug("OpenRouter generation telemetry backfill failed for %s (non-fatal): %s", generation_id, exc)
 
