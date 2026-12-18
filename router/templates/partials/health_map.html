@@ -1,0 +1,20 @@
+{% set groups = data.health_groups|default([]) %}
+{% for group in groups %}
+<div class="health-group">
+    <div class="health-group-title">{{ group.title }}</div>
+    {% for svc in group.services %}
+    <div class="service-row">
+        <div class="service-info">
+            <span class="service-name">{{ svc.name }}</span>
+            <span class="service-port">{{ svc.port }}</span>
+            {% if svc.detail %}<span class="service-detail">{{ svc.detail }}</span>{% endif %}
+        </div>
+        <span id="{{ svc.id }}" class="badge {% if svc.online %}badge-online{% else %}badge-offline{% endif %}">
+            <span class="pulse-dot"></span>{% if svc.online %}Online{% else %}Offline{% endif %}
+        </span>
+    </div>
+    {% endfor %}
+</div>
+{% else %}
+<p class="empty-hint">Health probes initializing…</p>
+{% endfor %}

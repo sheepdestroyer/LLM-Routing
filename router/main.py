@@ -36,6 +36,21 @@ try:
 except ImportError:  # pragma: no cover
     from circuit_breaker import get_breaker  # type: ignore[no-redef]
 try:
+    from router.dashboard_telemetry import (
+        MAX_RECENT_ACTIVITY,
+        MAX_RECENT_DECISIONS,
+        build_health_groups,
+        default_switchyard_stats,
+        ensure_switchyard_stats,
+        get_openrouter_spend_snapshot,
+        load_google_ultra_quota,
+        probe_backend_health,
+        record_recent_activity,
+        record_switchyard_decision,
+        resolve_console_links,
+        summarize_switchyard_stats,
+        update_recent_activity_openrouter,
+    )
     from router.model_metadata import OpenRouterMetadataSync
     from router.model_sync import ModelRegistrySync
     from router.sticky_qfn import (
@@ -54,6 +69,7 @@ try:
         attach_openrouter_decision_fields,
         evaluate_decisions,
         evaluate_decisions_system_one,
+        extract_capable_score,
         extract_primary_choice,
         get_decision_backend,
         get_openrouter_decision_config,
@@ -63,6 +79,21 @@ try:
         resolve_switchyard_auto_base_threshold,
     )
 except ImportError:  # pragma: no cover
+    from dashboard_telemetry import (  # type: ignore[no-redef]
+        MAX_RECENT_ACTIVITY,
+        MAX_RECENT_DECISIONS,
+        build_health_groups,
+        default_switchyard_stats,
+        ensure_switchyard_stats,
+        get_openrouter_spend_snapshot,
+        load_google_ultra_quota,
+        probe_backend_health,
+        record_recent_activity,
+        record_switchyard_decision,
+        resolve_console_links,
+        summarize_switchyard_stats,
+        update_recent_activity_openrouter,
+    )
     from model_metadata import OpenRouterMetadataSync  # type: ignore[no-redef]
     from model_sync import ModelRegistrySync  # type: ignore[no-redef]
     from sticky_qfn import (  # type: ignore[no-redef]
@@ -81,6 +112,7 @@ except ImportError:  # pragma: no cover
         attach_openrouter_decision_fields,
         evaluate_decisions,
         evaluate_decisions_system_one,
+        extract_capable_score,
         extract_primary_choice,
         get_decision_backend,
         get_openrouter_decision_config,
@@ -101,10 +133,6 @@ except ImportError:  # pragma: no cover
 LITELLM_URL = (os.getenv("LITELLM_ADMIN_URL") or f"http://127.0.0.1:{os.getenv('LITELLM_PORT') or '4000'}").rstrip("/")
 LANGFUSE_HOST = (os.getenv("LANGFUSE_HOST") or f"http://127.0.0.1:{os.getenv('LANGFUSE_WEB_PORT') or '3001'}").rstrip(
     "/"
-)
-
-GEMINI_OAUTH_TOKEN_PATH = os.getenv(
-    "GEMINI_OAUTH_TOKEN_PATH", "/config/gemini_auth/antigravity-cli/antigravity-oauth-token"
 )
 
 
@@ -652,6 +680,28 @@ async def sync_stats_from_valkey() -> None:
                         for k, v in val[dict_key].items():
                             stats[dict_key][k] = max(stats[dict_key].get(k, 0), v)
 
+                # Merge Switchyard route telemetry and hydrate recent decisions/activity after restarts
+                val_sy = val.get("switchyard")
+                if isinstance(val_sy, dict):
+                    local_sy = ensure_switchyard_stats(stats, SWITCHYARD_ROUTES)
+                    val_routes = val_sy.get("routes")
+                    if isinstance(val_routes, dict):
+                        for r_id, r_bucket in val_routes.items():
+                            if isinstance(r_bucket, dict):
+                                target_bucket = local_sy["routes"].setdefault(
+                                    r_id, {"total": 0, "local": 0, "escalated": 0, "lan_only": 0}
+                                )
+                                for field in ("total", "local", "escalated", "lan_only"):
+                                    if isinstance(r_bucket.get(field), int):
+                                        target_bucket[field] = max(target_bucket.get(field, 0), r_bucket[field])
+                    val_decisions = val_sy.get("recent_decisions")
+                    if isinstance(val_decisions, list) and val_decisions and not local_sy["recent_decisions"]:
+                        local_sy["recent_decisions"] = val_decisions[-MAX_RECENT_DECISIONS:]
+
+                val_activity = val.get("recent_activity")
+                if isinstance(val_activity, list) and val_activity and not stats.get("recent_activity"):
+                    stats["recent_activity"] = val_activity[-MAX_RECENT_ACTIVITY:]
+
         raw_timeline = await redis.get("router:timeline")
         if raw_timeline:
             tl = orjson.loads(raw_timeline)
@@ -687,6 +737,8 @@ async def save_stats_to_valkey() -> None:
             "completion_tokens": stats.get("completion_tokens", 0),
             "tool_tokens": stats.get("tool_tokens", {}),
             "routing_paths": stats.get("routing_paths", {}),
+            "switchyard": stats.get("switchyard", default_switchyard_stats(SWITCHYARD_ROUTES)),
+            "recent_activity": stats.get("recent_activity", []),
         }
         await redis.set("router:stats", orjson.dumps(data_to_store))
         if stats.get("timeline"):
@@ -1172,6 +1224,13 @@ async def _backfill_openrouter_generation_telemetry(
         served_model, provider_name, billed_cost = _parse_openrouter_generation_record(resp_json)
         if billed_cost is None and served_model is None:
             return
+        if update_recent_activity_openrouter(
+            stats,
+            generation_id=generation_id,
+            served_model=served_model,
+            billed_cost_usd=billed_cost,
+        ):
+            await save_persisted_stats()
         lf = get_langfuse()
         if not lf:
             return
@@ -1596,15 +1655,6 @@ router_model_name = router_model_conf.get("model", "local-classifier")
 
 backends = {b["name"]: b for b in config.get("backends", [])}
 
-# Default colors for tool visualization badges and charts
-TOOL_COLORS = {
-    "tree": "#34d399",  # Green
-    "shell": "#fbbf24",  # Amber/Orange
-    "write": "#a78bfa",  # Violet
-    "view": "#60a5fa",  # Blue
-    "other": "#f472b6",  # Pink
-}
-
 # Triage and Performance Metric Trackers
 stats: dict[str, Any] = {
     "total_requests": 0,
@@ -1624,6 +1674,8 @@ stats: dict[str, Any] = {
     "tool_tokens": {"tree": 0, "shell": 0, "write": 0, "view": 0, "other": 0},
     "routing_paths": {"google_oauth_direct": 0, "litellm_fallback": 0},
     "timeline": [],
+    "switchyard": default_switchyard_stats(SWITCHYARD_ROUTES),
+    "recent_activity": [],
 }
 
 sticky_qfn_router = StickyQfnRouter()
@@ -1696,11 +1748,9 @@ async def _atomic_write_json_async(path: str, data) -> None:
     """
     loop = asyncio.get_running_loop()
     if isinstance(data, dict):
-        snapshot: Any = {
-            k: list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v for k, v in data.items()
-        }
+        snapshot: Any = {k: copy.deepcopy(v) if isinstance(v, (dict, list)) else v for k, v in data.items()}
     elif isinstance(data, list):
-        snapshot = list(data)
+        snapshot = copy.deepcopy(data)
     else:
         snapshot = data
 
@@ -2271,97 +2321,6 @@ async def _read_json_file_async(file_path: str) -> dict:
         return orjson.loads(content)
 
 
-def _parse_oauth_token_info(data: dict) -> tuple[str | None, int]:
-    """Helper to extract access token and expiry epoch ms from varied token schemas."""
-    if not isinstance(data, dict):
-        return None, 0
-    token_info = data.get("token")
-    if isinstance(token_info, dict):
-        access_token = token_info.get("access_token")
-        expiry_val = token_info.get("expiry") or token_info.get("expiry_date")
-    else:
-        access_token = data.get("access_token")
-        expiry_val = data.get("expiry_date") or data.get("expiry")
-
-    expiry_ms = 0
-    if isinstance(expiry_val, (int, float)):
-        expiry_ms = int(expiry_val * 1000) if expiry_val < 10000000000 else int(expiry_val)
-    elif isinstance(expiry_val, str) and expiry_val.strip():
-        s = expiry_val.strip()
-        # Truncate fractional seconds to 6 digits (microseconds) for datetime.fromisoformat
-        normalized = re.sub(r"(\.\d{6})\d+", r"\1", s)
-        if normalized.endswith("Z"):
-            normalized = normalized[:-1] + "+00:00"
-        try:
-            from datetime import datetime as dt_cls
-
-            expiry_dt = dt_cls.fromisoformat(normalized)
-            expiry_ms = int(expiry_dt.timestamp() * 1000)
-        except Exception:
-            expiry_ms = 0
-    return access_token, expiry_ms
-
-
-async def get_gemini_oauth_status() -> dict:
-    """Returns structured OAuth status for the dashboard banner."""
-    try:
-        if not await asyncio.to_thread(os.path.exists, GEMINI_OAUTH_TOKEN_PATH):
-            return {
-                "status": "missing",
-                "detail": "No antigravity-oauth-token found",
-                "expiry_ms": 0,
-            }
-
-        data = await _read_json_file_async(GEMINI_OAUTH_TOKEN_PATH)
-        access_token, expiry_ms = _parse_oauth_token_info(data)
-
-        if not access_token:
-            return {
-                "status": "missing",
-                "detail": "No access token in file",
-                "expiry_ms": 0,
-            }
-
-        if expiry_ms == 0:
-            return {
-                "status": "valid",
-                "detail": "OAuth token active",
-                "expiry_ms": 0,
-            }
-
-        current_ms = int(time.time() * 1000)
-        diff_sec = (expiry_ms - current_ms) / 1000.0
-        if diff_sec > 0:
-            # Token is valid — compute human-readable remaining time
-            if diff_sec < 60:
-                remaining = f"{int(diff_sec)}s"
-            elif diff_sec < 3600:
-                remaining = f"{int(diff_sec // 60)}m {int(diff_sec % 60)}s"
-            else:
-                remaining = f"{int(diff_sec // 3600)}h {int((diff_sec % 3600) // 60)}m"
-            return {
-                "status": "valid",
-                "detail": f"Expires in {remaining}",
-                "expiry_ms": expiry_ms,
-            }
-        else:
-            # Token is expired — compute human-readable elapsed time
-            elapsed = abs(diff_sec)
-            if elapsed < 3600:
-                ago = f"{int(elapsed // 60)} minutes ago"
-            elif elapsed < 86400:
-                ago = f"{int(elapsed // 3600)} hours ago"
-            else:
-                ago = f"{int(elapsed // 86400)} days ago"
-            return {
-                "status": "expired",
-                "detail": f"Expired {ago}",
-                "expiry_ms": expiry_ms,
-            }
-    except Exception as e:
-        return {"status": "error", "detail": str(e), "expiry_ms": 0}
-
-
 def map_tool_to_category(tool_name: str) -> str:
     """Groups low-level developer tool names into the five high-level dashboard metrics."""
     name = tool_name.lower().strip()
@@ -2537,141 +2496,12 @@ def record_tool_usage(usage: ToolUsageRecord):
             logger.warning(f"Failed to persist timeline: {e}")
 
 
-_goose_sessions_cache: dict[str, Any] = {"mtime": 0.0, "data": []}
-
-
-def get_goose_sessions() -> list:
-    """Queries the live mounted SQLite goose database to fetch the latest agentic sessions."""
-    global _goose_sessions_cache
-    db_path = "/config/goose_sessions/sessions/sessions.db"
-    if not os.path.exists(db_path):
-        return []
-    try:
-        current_mtime = os.path.getmtime(db_path)
-        if current_mtime == _goose_sessions_cache["mtime"]:
-            return list(_goose_sessions_cache["data"])
-
-        import sqlite3
-
-        conn = sqlite3.connect(db_path, timeout=1.0)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, name, description, created_at, updated_at, accumulated_total_tokens, goose_mode
-            FROM sessions
-            ORDER BY updated_at DESC
-            LIMIT 5
-        """)
-        sessions_list = [dict(row) for row in cursor.fetchall()]
-        conn.close()
-
-        _goose_sessions_cache["mtime"] = current_mtime
-        _goose_sessions_cache["data"] = sessions_list
-        return list(sessions_list)
-    except Exception as e:
-        logger.error(f"Failed to query goose sessions SQLite DB: {e}")
-        return []
-
-
-# In-Memory Cache for llama.cpp metrics (slots, models, build info) to prevent flooding llama-server
-llamacpp_metrics_cache: dict[str, Any] = {"data": None, "last_fetched": 0.0}
-LLAMACPP_METRICS_CACHE_TTL = float(os.getenv("LLAMACPP_METRICS_CACHE_TTL", "10.0"))
-
-
-async def get_llamacpp_metrics(force_refresh: bool = False) -> dict:
-    """Fetches live model inventory and slot statistics from the local llama-server, cached with short TTL."""
-    global llamacpp_metrics_cache
-    now = time.time()
-    if (
-        not force_refresh
-        and llamacpp_metrics_cache["data"] is not None
-        and (now - llamacpp_metrics_cache["last_fetched"] < LLAMACPP_METRICS_CACHE_TTL)
-    ):
-        return llamacpp_metrics_cache["data"]
-
-    result: dict[str, Any] = {"models": [], "slots": [], "build": "unknown"}
-    try:
-        client = get_llama_client()
-        # Fetch model list
-        r = await client.get(f"{LLAMA_SERVER_URL}/v1/models", timeout=3.0)
-        if r.status_code == 200:
-            data = r.json()
-            for m in data.get("data", []):
-                meta = m.get("meta", {})
-                status_obj = m.get("status", {})
-                result["models"].append(
-                    {
-                        "id": m.get("id", "?"),
-                        "status": status_obj.get("value", "unknown"),
-                        "n_params": meta.get("n_params"),
-                        "n_ctx": meta.get("n_ctx"),
-                        "size_bytes": meta.get("size"),
-                        "n_embd": meta.get("n_embd"),
-                    }
-                )
-        # Fetch props for build info
-        r2 = await client.get(f"{LLAMA_SERVER_URL}/props", timeout=3.0)
-        if r2.status_code == 200:
-            props = r2.json()
-            result["build"] = props.get("build_info", "unknown")
-        # Fetch slots only for a loaded model to avoid triggering automatic model loading
-        loaded = [m["id"] for m in result["models"] if m["status"] == "loaded"]
-        if loaded:
-            r3 = await client.get(f"{LLAMA_SERVER_URL}/slots?model={loaded[0]}", timeout=3.0)
-            if r3.status_code == 200:
-                slots_data = r3.json()
-                for s in slots_data:
-                    next_tok = s.get("next_token")
-                    decoded = 0
-                    if isinstance(next_tok, dict):
-                        decoded = next_tok.get("n_decoded", 0)
-                    elif isinstance(next_tok, list) and next_tok:
-                        first_tok = next_tok[0]
-                        if isinstance(first_tok, dict):
-                            decoded = first_tok.get("n_decoded", 0)
-                    result["slots"].append(
-                        {
-                            "id": s.get("id", 0),
-                            "is_processing": s.get("is_processing", False),
-                            "n_ctx": s.get("n_ctx", 0),
-                            "n_prompt_tokens": s.get("n_prompt_tokens", 0),
-                            "n_prompt_processed": s.get("n_prompt_tokens_processed", 0),
-                            "n_decoded": decoded,
-                            "speculative": s.get("speculative", False),
-                        }
-                    )
-        llamacpp_metrics_cache["data"] = result
-        llamacpp_metrics_cache["last_fetched"] = now
-    except Exception as e:
-        logger.warning(f"Failed to fetch llama.cpp metrics: {e}")
-        if llamacpp_metrics_cache["data"] is not None:
-            return llamacpp_metrics_cache["data"]
-    return result
-
-
-# In-Memory Cache for OpenRouter Free Model list, refreshed by a background task (issue #722).
-# The /dashboard path only ever reads this cache — it never blocks on OpenRouter.
-def get_pie_chart_gradient() -> str:
-    """Computes a CSS conic-gradient representing the dynamic token distribution across developer tools."""
-    total_tokens = sum(stats["tool_tokens"].values())
-    if total_tokens == 0:
-        return "background: rgba(255, 255, 255, 0.05);"
-
-    current_angle = 0.0
-    gradient_parts = []
-
-    for tool, tokens in stats["tool_tokens"].items():
-        if tokens > 0:
-            pct = (tokens / total_tokens) * 100.0
-            next_angle = current_angle + pct
-            color = TOOL_COLORS.get(tool, "#94a3b8")
-            gradient_parts.append(f"{color} {current_angle:.1f}% {next_angle:.1f}%")
-            current_angle = next_angle
-
-    if not gradient_parts:
-        return "background: rgba(255, 255, 255, 0.05);"
-
-    return f"background: conic-gradient({', '.join(gradient_parts)});"
+def _resolve_client_label(request: Request) -> str:
+    """Return authenticated virtual key alias for dashboard activity feeds, else 'direct'."""
+    raw_alias = getattr(request.state, "auth_key_alias", None)
+    if isinstance(raw_alias, str) and raw_alias.strip():
+        return raw_alias.strip()
+    return "direct"
 
 
 def _sanitize_proxy_path(path: str, base_prefix: str) -> str:
@@ -3603,21 +3433,29 @@ async def chat_completions(request: Request):
         _non_streaming_finalized = False
         switchyard_headers: dict[str, str] | None = None
         switchyard_meta: dict[str, Any] = {}
+        sw_headers_dict = dict(request.headers)
+        request_lan_only = is_lan_only_request(sw_headers_dict, body)
+        client_label = _resolve_client_label(request)
         if client_model in SWITCHYARD_ROUTES:
             sw_start = time.monotonic()
-            sw_headers_dict = dict(request.headers)
-            sw_lan_only = is_lan_only_request(sw_headers_dict, body)
+            decision_capture: dict[str, float | None] = {}
+
+            async def _decision_with_capture(req_payload: dict[str, Any]) -> dict[str, Any]:
+                res = await _evaluate_switchyard_decision(
+                    req_payload,
+                    lan_only=request_lan_only,
+                    langfuse_trace_id=langfuse_trace_id,
+                    session_id=_trace_session_id,
+                )
+                decision_capture["capable_score"] = extract_capable_score(res.get("answers") or {})
+                return res
+
             sw_decision = await get_switchyard_engine().decide(
                 client_model,
                 body,
                 headers=sw_headers_dict,
                 session_id=_trace_session_id,
-                decision_fn=partial(
-                    _evaluate_switchyard_decision,
-                    lan_only=sw_lan_only,
-                    langfuse_trace_id=langfuse_trace_id,
-                    session_id=_trace_session_id,
-                ),
+                decision_fn=_decision_with_capture,
             )
             target_model = sw_decision.selected_model
             triage_latency = (time.monotonic() - sw_start) * 1000.0
@@ -3629,6 +3467,18 @@ async def chat_completions(request: Request):
                 "switchyard_algorithm": sw_decision.algorithm,
                 "switchyard_lan_only": sw_decision.lan_only,
             }
+            record_switchyard_decision(
+                stats,
+                SWITCHYARD_ROUTES,
+                route=client_model,
+                selected_model=target_model,
+                algorithm=sw_decision.algorithm,
+                lan_only=sw_decision.lan_only,
+                capable_score=decision_capture.get("capable_score"),
+                cutoff=get_switchyard_threshold_state()["auto_base_threshold"],
+                latency_ms=triage_latency,
+                client=client_label,
+            )
             logger.info(
                 f"Switchyard decision ({client_model}): selected='{target_model}' "
                 f"algo={sw_decision.algorithm} lan_only={sw_decision.lan_only}"
@@ -3844,6 +3694,18 @@ async def chat_completions(request: Request):
                                         route="litellm_fallback",
                                     )
                                 )
+                                record_recent_activity(
+                                    stats,
+                                    client=client_label,
+                                    requested_model=client_model,
+                                    routed_model=model_name,
+                                    served_model=or_served_model,
+                                    lan_only=request_lan_only,
+                                    latency_ms=proxy_latency,
+                                    tokens=request_tokens + (completion_chars // 4),
+                                    cost_usd=or_billed_cost_usd,
+                                    generation_id=or_generation_id,
+                                )
                                 stream_span_meta: dict[str, Any] = {
                                     "latency_ms": proxy_latency,
                                     "tokens": completion_chars // 4,
@@ -3975,6 +3837,18 @@ async def chat_completions(request: Request):
                                 proxy_latency,
                                 route="litellm_fallback",
                             )
+                        )
+                        record_recent_activity(
+                            stats,
+                            client=client_label,
+                            requested_model=client_model,
+                            routed_model=model_name,
+                            served_model=or_served_model,
+                            lan_only=request_lan_only,
+                            latency_ms=proxy_latency,
+                            tokens=prompt_tokens + completion_tokens,
+                            cost_usd=or_billed_cost_usd,
+                            generation_id=or_generation_id,
                         )
                         non_stream_span_meta: dict[str, Any] = {"latency_ms": proxy_latency}
                         non_stream_parent_meta: dict[str, Any] = {
@@ -4163,7 +4037,22 @@ def src_badge(label, color):
 
 
 async def get_dashboard_data():
-    """Fetch all metrics and pre-compute HTML snippets for the dashboard."""
+    """Fetch all live gateway, Switchyard, pool, spend, quota, and health metrics for the dashboard."""
+    litellm_port = os.getenv("LITELLM_PORT") or "4000"
+    langfuse_port = os.getenv("LANGFUSE_WEB_PORT") or "3001"
+    router_port = os.getenv("ROUTER_PORT") or "5000"
+    valkey_port = _valkey_port()
+    backend_endpoints = {
+        "x570_llm": X570_LLM_URL,
+        "gx10_llm": GX10_LLM_URL,
+        "local_embed": LLAMA_SERVER_URL,
+        "local_classifier": LLAMA_CLASSIFIER_URL,
+        "local_stt": os.getenv("WHISPER_SERVER_URL") or "http://127.0.0.1:8084",
+        "freellmapi": os.getenv("FREELLMAPI_URL") or "http://127.0.0.1:3015/v1",
+        "hindsight": os.getenv("HINDSIGHT_URL") or "http://127.0.0.1:8888",
+    }
+    allowed_models = resolve_openrouter_auto_allowed_models()
+
     # Run ALL independent I/O concurrently with protective timeouts
     (
         _,  # sync_stats_from_valkey
@@ -4171,22 +4060,26 @@ async def get_dashboard_data():
         _,  # sync_switchyard_config_from_valkey
         valkey_status,
         litellm_status,
-        llama_server_status,
         langfuse_status,
-        oauth_status,
-        goose_sessions,
-        llamacpp,
+        backend_health,
+        openrouter_spend,
+        google_ultra_quota,
     ) = await asyncio.gather(
         asyncio.wait_for(sync_stats_from_valkey(), timeout=2.0),
         asyncio.wait_for(sync_cooldowns_from_valkey(), timeout=2.0),
         asyncio.wait_for(sync_switchyard_config_from_valkey(), timeout=2.0),
-        check_tcp_port("127.0.0.1", _valkey_port()),
-        check_http_endpoint(f"http://127.0.0.1:{os.getenv('LITELLM_PORT') or '4000'}/"),
-        asyncio.wait_for(_check_llama_health(), timeout=3.0),
-        check_http_endpoint(f"http://127.0.0.1:{os.getenv('LANGFUSE_WEB_PORT') or '3001'}"),
-        get_gemini_oauth_status(),
-        asyncio.to_thread(get_goose_sessions),
-        asyncio.wait_for(get_llamacpp_metrics(), timeout=5.0),
+        check_tcp_port("127.0.0.1", valkey_port),
+        check_http_endpoint(f"http://127.0.0.1:{litellm_port}/"),
+        check_http_endpoint(f"http://127.0.0.1:{langfuse_port}"),
+        asyncio.wait_for(
+            probe_backend_health(get_llama_client, get_http_client, endpoints=backend_endpoints),
+            timeout=5.0,
+        ),
+        asyncio.wait_for(
+            get_openrouter_spend_snapshot(get_http_client, allowed_models=allowed_models),
+            timeout=4.0,
+        ),
+        asyncio.wait_for(asyncio.to_thread(load_google_ultra_quota), timeout=2.0),
         return_exceptions=True,
     )
 
@@ -4199,96 +4092,94 @@ async def get_dashboard_data():
         logger.warning(f"LiteLLM health check failed: {litellm_status}")
         litellm_status = False
 
-    if isinstance(llama_server_status, Exception):
-        logger.warning(f"Llama-server health check failed: {llama_server_status}")
-        llama_server_status = False
-
     if isinstance(langfuse_status, Exception):
         logger.warning(f"Langfuse health check failed: {langfuse_status}")
         langfuse_status = False
 
-    if isinstance(oauth_status, Exception):
-        logger.warning(f"Gemini OAuth status check failed: {oauth_status}")
-        oauth_status = {"status": "error", "detail": "Check failed", "expiry_ms": 0}
+    if isinstance(backend_health, Exception):
+        logger.warning(f"Backend health probe failed: {backend_health}")
+        backend_health = {}
 
-    if isinstance(goose_sessions, Exception):
-        logger.error(f"Failed to query goose sessions asynchronously: {goose_sessions}")
-        goose_sessions = []
+    if isinstance(openrouter_spend, Exception):
+        logger.warning(f"OpenRouter spend check failed: {openrouter_spend}")
+        openrouter_spend = {
+            "available": False,
+            "reason": "error",
+            "daily_usd": None,
+            "weekly_usd": None,
+            "monthly_usd": None,
+            "monthly_budget_usd": 10.0,
+            "monthly_pct": 0.0,
+            "limit_remaining_usd": None,
+            "allowed_models": allowed_models,
+            "stale": False,
+        }
 
-    if isinstance(llamacpp, Exception):
-        logger.warning(f"Failed to fetch llama.cpp metrics: {llamacpp}")
-        llamacpp = {"models": [], "slots": [], "build": "unknown"}
+    if isinstance(google_ultra_quota, Exception):
+        logger.warning(f"Google Ultra quota read failed: {google_ultra_quota}")
+        google_ultra_quota = {
+            "available": False,
+            "used_pct": None,
+            "delta_24h_pct": None,
+            "reset_at": None,
+            "reset_label": None,
+            "latest_ts": None,
+            "latest_label": None,
+            "samples": 0,
+        }
 
-    # 3. Generate dynamic conic-gradient CSS background for the Pie Chart
-    pie_gradient = get_pie_chart_gradient()
-    total_tool_tokens = sum(stats["tool_tokens"].values())
-    max_tool_val = (
-        max(stats["tool_tokens"].values()) if stats["tool_tokens"] and max(stats["tool_tokens"].values()) > 0 else 1
+    llama_server_status = bool(backend_health.get("local_embed", {}).get("online", False))
+
+    # Merge live engine probe details into sticky local pool snapshot
+    local_pool = sticky_qfn_router.dashboard_snapshot()
+    for host_row in local_pool["hosts"]:
+        probe_key = "x570_llm" if host_row["host"] == "x570" else "gx10_llm"
+        probe_info = backend_health.get(probe_key) or {}
+        host_row["online"] = bool(probe_info.get("online", False))
+        host_row["port"] = probe_info.get("port") or (":8087" if host_row["host"] == "x570" else "192.168.0.31:8080")
+        host_row["detail"] = probe_info.get("detail") or ("strata" if host_row["host"] == "x570" else "basalt")
+        host_row["slots"] = list(probe_info.get("slots") or [])
+
+    health_groups = build_health_groups(
+        core_statuses={
+            "litellm": bool(litellm_status),
+            "valkey": bool(valkey_status),
+            "langfuse": bool(langfuse_status),
+        },
+        backend_health=backend_health,
+        ports={
+            "router": router_port,
+            "litellm": litellm_port,
+            "valkey": valkey_port,
+            "langfuse": langfuse_port,
+        },
     )
 
-    tool_tokens = []
-    for tool_name, token_count in stats["tool_tokens"].items():
-        pct = (token_count / max_tool_val) * 100.0
-        overall_pct = (token_count / total_tool_tokens * 100.0) if total_tool_tokens > 0 else 0.0
-        color = TOOL_COLORS.get(tool_name, "#94a3b8")
-        tool_tokens.append(
-            {"name": tool_name, "count": token_count, "pct": pct, "overall_pct": overall_pct, "color": color}
-        )
-
-    # 8. Routing Paths pie chart
-    routing_paths = stats.get("routing_paths", {"google_oauth_direct": 0, "litellm_fallback": 0})
-    total_routed = sum(routing_paths.values())
-    routing_pie_gradient = "background: rgba(255, 255, 255, 0.05);"
-    routing_data = []
-    routing_colors = {"google_oauth_direct": "#fbbf24", "litellm_fallback": "#818cf8"}
-    routing_labels = {"google_oauth_direct": "Google OAuth Direct", "litellm_fallback": "LiteLLM Fallback"}
-
-    if total_routed > 0:
-        current_angle = 0.0
-        route_grad_parts = []
-        for rname, rcount in routing_paths.items():
-            rpct = (rcount / total_routed) * 100.0
-            next_angle = current_angle + rpct
-            rcolor = routing_colors.get(rname, "#94a3b8")
-            route_grad_parts.append(f"{rcolor} {current_angle:.1f}% {next_angle:.1f}%")
-            routing_data.append(
-                {
-                    "name": rname,
-                    "label": routing_labels.get(rname, rname),
-                    "count": rcount,
-                    "pct": rpct,
-                    "color": rcolor,
-                }
-            )
-            current_angle = next_angle
-        routing_pie_gradient = f"background: conic-gradient({', '.join(route_grad_parts)});"
-
-    # Persistent aggregated tokens
     p_tokens = stats.get("prompt_tokens", 0)
     c_tokens = stats.get("completion_tokens", 0)
     t_tokens = p_tokens + c_tokens
 
     sy_state = get_switchyard_threshold_state()
     sy_or_cfg = get_openrouter_decision_config()
+    switchyard_summary = summarize_switchyard_stats(stats, SWITCHYARD_ROUTES)
+    raw_activity = stats.get("recent_activity")
+    recent_activity = list(reversed(raw_activity))[:MAX_RECENT_ACTIVITY] if isinstance(raw_activity, list) else []
 
     return {
         "valkey_status": valkey_status,
         "litellm_status": litellm_status,
         "llama_server_status": llama_server_status,
         "langfuse_status": langfuse_status,
-        "oauth_status": oauth_status,
-        "pie_gradient": pie_gradient,
-        "total_tool_tokens": total_tool_tokens,
-        "tool_tokens": tool_tokens,
-        "timeline": stats["timeline"],
-        "goose_sessions": goose_sessions,
-        "routing_pie_gradient": routing_pie_gradient,
-        "routing_data": routing_data,
+        "health_groups": health_groups,
+        "backend_health": backend_health,
+        "switchyard": switchyard_summary,
+        "local_pool": local_pool,
+        "openrouter_spend": openrouter_spend,
+        "google_ultra_quota": google_ultra_quota,
+        "recent_activity": recent_activity,
         "p_tokens": p_tokens,
         "c_tokens": c_tokens,
         "t_tokens": t_tokens,
-        "llamacpp": llamacpp,
-        "llamacpp_build": llamacpp.get("build", "unknown"),
         "avg_triage_latency_ms": stats["avg_triage_latency_ms"],
         "avg_proxy_latency_ms": stats["avg_proxy_latency_ms"],
         "cache_hits": stats["cache_hits"],
@@ -4299,34 +4190,21 @@ async def get_dashboard_data():
         "switchyard_threshold_env_default": sy_state["env_default"],
         "switchyard_decision_backend": get_decision_backend(),
         "switchyard_decision_model": sy_or_cfg["model"],
+        "openrouter_allowed_models": allowed_models,
     }
 
 
 @app.get("/api/dashboard-stats")
 async def get_dashboard_stats(request: Request):
-    """Return dashboard metrics and pre-computed HTML as JSON for asynchronous UI updates."""
+    """Return dashboard metrics and pre-computed HTML partials as JSON for live UI polling."""
     data = await get_dashboard_data()
 
-    # Render partials using Jinja2
     context = {"request": request, "data": data}
-    oauth_banner_html = templates.get_template("partials/oauth_banner.html").render(context)
-    pie_legend_html = templates.get_template("partials/pie_legend.html").render(context)
-    tool_tokens_html = templates.get_template("partials/tool_tokens.html").render(context)
-    routing_legend_html = templates.get_template("partials/routing_legend.html").render(context)
-    timeline_html = templates.get_template("partials/timeline.html").render(context)
-    goose_html = templates.get_template("partials/goose.html").render(context)
-    llamacpp_models_html = templates.get_template("partials/llamacpp_models.html").render(context)
-    llamacpp_slots_html = templates.get_template("partials/llamacpp_slots.html").render(context)
-
-    # Return data with the pre-computed HTML for JS
-    data["oauth_banner_html"] = oauth_banner_html
-    data["pie_legend_html"] = pie_legend_html
-    data["tool_tokens_html"] = tool_tokens_html
-    data["routing_legend_html"] = routing_legend_html
-    data["timeline_html"] = timeline_html
-    data["goose_html"] = goose_html
-    data["llamacpp_models_html"] = llamacpp_models_html
-    data["llamacpp_slots_html"] = llamacpp_slots_html
+    data["switchyard_routes_html"] = templates.get_template("partials/switchyard_routes.html").render(context)
+    data["local_pool_html"] = templates.get_template("partials/local_pool.html").render(context)
+    data["recent_activity_html"] = templates.get_template("partials/recent_activity.html").render(context)
+    data["health_map_html"] = templates.get_template("partials/health_map.html").render(context)
+    data["cost_quota_html"] = templates.get_template("partials/cost_quota.html").render(context)
 
     return data
 
@@ -4436,12 +4314,12 @@ def resolve_external_urls(request: Request) -> tuple[str, str, str]:
 
 @app.get("/dashboard", response_class=HTMLResponse)
 async def get_dashboard(request: Request):
-    """Render the router main dashboard HTML showing system metrics, health checks, and recent token usage."""
+    """Render the LLM-Routing Control Center dashboard HTML."""
     langfuse_url, litellm_url, llama_url = resolve_external_urls(request)
+    console_links = resolve_console_links(request, langfuse_url=langfuse_url, litellm_url=litellm_url)
 
     data = await get_dashboard_data()
 
-    # Expose src_badge to the template context
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",
@@ -4450,6 +4328,7 @@ async def get_dashboard(request: Request):
             "langfuse_url": langfuse_url,
             "litellm_url": litellm_url,
             "llama_url": llama_url,
+            "console_links": console_links,
             "router_port": os.getenv("ROUTER_PORT") or "5000",
             "litellm_port": os.getenv("LITELLM_PORT") or "4000",
             "valkey_port": _valkey_port(),

@@ -146,6 +146,8 @@ spec:
       value: 'ROUTER_PORT_PLACEHOLDER'
     - name: LANGFUSE_WEB_PORT
       value: 'LANGFUSE_WEB_PORT_PLACEHOLDER'
+    - name: GOOGLE_ULTRA_QUOTA_LOG
+      value: /config/google-ultra-quota/quota.jsonl
     - name: LOG_LEVEL
       value: info
     image: ROUTER_IMAGE_PLACEHOLDER
@@ -175,8 +177,9 @@ spec:
       name: litellm-rendered
     - mountPath: /app/data
       name: dataset-data
-    - mountPath: /config/goose_sessions
-      name: goose-sessions
+    - mountPath: /config/google-ultra-quota
+      name: google-ultra-quota
+      readOnly: true
     - mountPath: /config/.env
       name: env-file
       subPath: effective.env
@@ -534,8 +537,9 @@ spec:
       path: DATA_ROOT_PLACEHOLDER/minio-data
     name: minio-storage
   - hostPath:
-      path: HOME_PLACEHOLDER/.local/share/goose
-    name: goose-sessions
+      path: HOME_PLACEHOLDER/.local/state/google-ultra-quota
+      type: DirectoryOrCreate
+    name: google-ultra-quota
   - hostPath:
       path: DATA_ROOT_PLACEHOLDER
     name: env-file

@@ -23,7 +23,6 @@ from router.main import (
     _check_llama_health,
     _close_prop_ctx,
     _make_prop_ctx,
-    _parse_oauth_token_info,
     _periodic_model_sync,
     _read_annotations_async,
     _register_openrouter_models_in_db,
@@ -36,10 +35,7 @@ from router.main import (
     extract_or_synthesize_session_id,
     get_classifier_client,
     get_dashboard_data,
-    get_gemini_oauth_status,
     get_llama_client,
-    get_llamacpp_metrics,
-    get_pie_chart_gradient,
     lifespan,
     map_tool_to_category,
     proxy_audio,
@@ -396,33 +392,6 @@ async def test_health_check_branches():
 
 
 # ---------------------------------------------------------------------------
-# 12. OAuth token info and status
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_oauth_token_info_branches():
-    # Non-dict
-    assert _parse_oauth_token_info("not-a-dict") == (None, 0)
-
-    # Expiry with "Z"
-    tok, exp = _parse_oauth_token_info({"access_token": "abc", "expiry_date": "2030-01-01T00:00:00Z"})
-    assert tok == "abc"
-    assert exp > 0
-
-    # Invalid string expiry
-    tok2, exp2 = _parse_oauth_token_info({"access_token": "abc", "expiry_date": "invalid-date"})
-    assert exp2 == 0
-
-    # get_gemini_oauth_status with expiry_ms == 0
-    with (
-        patch("os.path.exists", return_value=True),
-        patch("router.main._read_json_file_async", return_value={"access_token": "abc", "expiry_date": 0}),
-    ):
-        status = await get_gemini_oauth_status()
-        assert status["status"] == "valid"
-        assert status["detail"] == "OAuth token active"
-
-
-# ---------------------------------------------------------------------------
 # 13. Tool detection branches
 # ---------------------------------------------------------------------------
 def test_tool_detection_branches():
@@ -497,57 +466,6 @@ async def test_record_tool_usage_branches():
         mock_loop_fn.return_value = mock_loop
         record_tool_usage._last_save = 0.0
         record_tool_usage(u)
-
-
-# ---------------------------------------------------------------------------
-# 15. get_llamacpp_metrics branches
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_get_llamacpp_metrics_branches():
-    import router.main as rm
-
-    rm.llamacpp_metrics_cache["last_fetched"] = 0.0
-    mock_client = AsyncMock()
-
-    # Models 500 error
-    mock_client.get.side_effect = [
-        MagicMock(status_code=500),
-        MagicMock(status_code=200, json=lambda: {"build_info": "b1"}),
-    ]
-    with patch("router.main.get_llama_client", return_value=mock_client):
-        res = await get_llamacpp_metrics()
-        assert res["build"] == "b1"
-
-    # Slots with next_token not dict and not list, or list with non-dict
-    rm.llamacpp_metrics_cache["last_fetched"] = 0.0
-    mock_client.get.side_effect = [
-        MagicMock(status_code=200, json=lambda: {"data": [{"id": "m1", "status": {"value": "loaded"}}]}),
-        MagicMock(status_code=200, json=lambda: {"build_info": "b2"}),
-        MagicMock(
-            status_code=200,
-            json=lambda: [
-                {"id": 1, "next_token": 123},
-                {"id": 2, "next_token": ["non-dict-token"]},
-            ],
-        ),
-    ]
-    with patch("router.main.get_llama_client", return_value=mock_client):
-        res2 = await get_llamacpp_metrics()
-        assert len(res2["slots"]) == 2
-        assert res2["slots"][0]["n_decoded"] == 0
-        assert res2["slots"][1]["n_decoded"] == 0
-
-
-# ---------------------------------------------------------------------------
-# 16. Pie chart gradient empty branch
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_pie_chart_gradient_empty_branch():
-    import router.main as rm
-
-    # get_pie_chart_gradient when gradient_parts is empty
-    rm.stats["tool_tokens"] = {"tree": -5}
-    assert get_pie_chart_gradient() == "background: rgba(255, 255, 255, 0.05);"
 
 
 # ---------------------------------------------------------------------------
@@ -978,35 +896,28 @@ async def test_metrics_endpoint():
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_dashboard_and_resolve_external_urls_branches():
-    import router.main as rm
-
-    mock_tasks = [
-        RuntimeError("valkey down"),
-        RuntimeError("litellm down"),
-        RuntimeError("llama down"),
-        RuntimeError("langfuse down"),
-        RuntimeError("oauth down"),
-        RuntimeError("goose down"),
-        RuntimeError("llamacpp down"),
-    ]
-
     with (
         patch("router.main.sync_stats_from_valkey", new=AsyncMock()),
         patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
-        patch("router.main.check_tcp_port", side_effect=mock_tasks[0:1]),
-        patch("router.main.check_http_endpoint", side_effect=mock_tasks[1:3]),
-        patch("router.main._check_llama_health", side_effect=mock_tasks[2:3]),
-        patch("router.main.get_gemini_oauth_status", side_effect=mock_tasks[4:5]),
-        patch("router.main.get_goose_sessions", side_effect=mock_tasks[5:6]),
-        patch("router.main.get_llamacpp_metrics", side_effect=mock_tasks[6:7]),
-        patch("os.path.exists", return_value=False),
+        patch("router.main.sync_switchyard_config_from_valkey", new=AsyncMock()),
+        patch("router.main.check_tcp_port", side_effect=RuntimeError("valkey down")),
+        patch(
+            "router.main.check_http_endpoint",
+            side_effect=[RuntimeError("litellm down"), RuntimeError("langfuse down")],
+        ),
+        patch("router.main.probe_backend_health", side_effect=RuntimeError("probe down")),
+        patch("router.main.get_openrouter_spend_snapshot", side_effect=RuntimeError("spend down")),
+        patch("router.main.load_google_ultra_quota", side_effect=RuntimeError("quota down")),
     ):
         data = await get_dashboard_data()
         assert data["valkey_status"] is False
         assert data["litellm_status"] is False
-        assert data["oauth_status"]["status"] == "error"
+        assert data["langfuse_status"] is False
+        assert data["llama_server_status"] is False
+        assert data["openrouter_spend"]["available"] is False
+        assert data["google_ultra_quota"]["available"] is False
         assert "best_free_model" not in data
-        assert "roster_table_html" not in data
+        assert "oauth_status" not in data
 
     req = MagicMock()
     req.base_url.hostname = "dashboard.vendeuvre.lan"
@@ -1474,16 +1385,16 @@ async def test_coverage_final_gaps():
         assert b"chunk1" in first_chunk
         await s_gen.aclose()
 
-    # 14. get_dashboard_data total_routed == 0 (line 4052->4073)
-    rm.stats["routing_paths"] = {"google_oauth_direct": 0, "litellm_fallback": 0}
-    # sync_stats_from_valkey must be stubbed (same convention as the other
-    # get_dashboard_data tests): a fire-and-forget save_persisted_stats() from an
-    # earlier step in this test writes routing_paths to a real Valkey when one is
-    # listening on 127.0.0.1, and the read-back max()-merge would non-deterministically
-    # flip total_routed > 0 (conic-gradient) under xdist.
-    with patch("router.main.sync_stats_from_valkey", new=AsyncMock()):
+    # 14. get_dashboard_data empty switchyard telemetry
+    with (
+        patch("router.main.sync_stats_from_valkey", new=AsyncMock()),
+        patch("router.main.probe_backend_health", new=AsyncMock(return_value={})),
+        patch("router.main.get_openrouter_spend_snapshot", new=AsyncMock(return_value={"available": False})),
+        patch("router.main.load_google_ultra_quota", return_value={"available": False}),
+    ):
         d_data = await get_dashboard_data()
-        assert d_data["routing_pie_gradient"] == "background: rgba(255, 255, 255, 0.05);"
+        assert "switchyard" in d_data
+        assert "routing_pie_gradient" not in d_data
 
     # 15. resolve_external_urls branches (lines 4216-4221, 4229-4234, 4236-4241)
     req_bad_host = MagicMock()

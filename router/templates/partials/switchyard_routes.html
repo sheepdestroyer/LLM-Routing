@@ -1,0 +1,76 @@
+{% set sy = data.switchyard|default({}) %}
+{% set sy_routes = sy.routes|default([]) %}
+{% set sy_decisions = sy.recent_decisions|default([]) %}
+<div class="sy-summary-strip">
+    <div class="sy-kpi">
+        <span class="sy-kpi-label">Decisions</span>
+        <span class="sy-kpi-val" id="sy-total-decisions">{{ sy.total|default(0) }}</span>
+    </div>
+    <div class="sy-kpi">
+        <span class="sy-kpi-label">Local LAN</span>
+        <span class="sy-kpi-val text-emerald" id="sy-local-pct">{{ "%.1f"|format(sy.local_pct|default(0.0)) }}%</span>
+    </div>
+    <div class="sy-kpi">
+        <span class="sy-kpi-label">Escalated</span>
+        <span class="sy-kpi-val text-violet" id="sy-escalated-pct">{{ "%.1f"|format(sy.escalated_pct|default(0.0)) }}%</span>
+    </div>
+    <div class="sy-kpi">
+        <span class="sy-kpi-label">X-Lan-Only</span>
+        <span class="sy-kpi-val text-cyan" id="sy-lan-only-count">{{ sy.lan_only|default(0) }}</span>
+    </div>
+</div>
+
+<div class="route-list">
+    {% for r in sy_routes %}
+    <div class="route-row">
+        <div class="route-row-head">
+            <code class="route-name">{{ r.route }}</code>
+            <span class="route-counts">
+                <span class="text-emerald">{{ r.local }} local</span>
+                <span class="sep">·</span>
+                <span class="text-violet">{{ r.escalated }} cloud</span>
+                {% if r.lan_only %}
+                <span class="sep">·</span>
+                <span class="text-cyan">{{ r.lan_only }} LAN-only</span>
+                {% endif %}
+                <span class="route-total">({{ r.total }})</span>
+            </span>
+        </div>
+        <div class="split-bar" role="img" aria-label="{{ r.route }}: {{ '%.1f'|format(r.local_pct) }}% local, {{ '%.1f'|format(r.escalated_pct) }}% cloud">
+            {% if r.total > 0 %}
+            <div class="split-bar-local" style="width: {{ '%.1f'|format(r.local_pct) }}%;"></div>
+            <div class="split-bar-cloud" style="width: {{ '%.1f'|format(r.escalated_pct) }}%;"></div>
+            {% endif %}
+        </div>
+    </div>
+    {% else %}
+    <p class="empty-hint">No Switchyard routes configured.</p>
+    {% endfor %}
+</div>
+
+<div class="sub-section-head">Recent Decision Verdicts</div>
+{% if sy_decisions %}
+<ul class="verdict-list">
+    {% for d in sy_decisions[:8] %}
+    <li class="verdict-item">
+        <div class="verdict-left">
+            <span class="mono-dim">{{ d.ts }}</span>
+            <code class="chip chip-route">{{ d.route }}</code>
+            <span class="arrow">→</span>
+            <code class="chip {% if d.escalated %}chip-cloud{% else %}chip-local{% endif %}">{{ d.selected_model }}</code>
+            {% if d.lan_only %}<span class="chip chip-lan">LAN-ONLY</span>{% endif %}
+        </div>
+        <div class="verdict-right">
+            {% if d.capable_score is not none %}
+            <span class="mono-score" title="Capable probability vs cutoff">{{ "%.2f"|format(d.capable_score) }} / {{ "%.2f"|format(d.cutoff) }}</span>
+            {% else %}
+            <span class="mono-dim">{{ d.algorithm }}</span>
+            {% endif %}
+            <span class="mono-dim">{{ d.latency_ms }}ms</span>
+        </div>
+    </li>
+    {% endfor %}
+</ul>
+{% else %}
+<p class="empty-hint">No Switchyard decisions recorded yet in this process window.</p>
+{% endif %}

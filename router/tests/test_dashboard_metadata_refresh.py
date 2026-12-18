@@ -354,3 +354,34 @@ def test_switchyard_threshold_knob_apply_reset_and_transient_key(synthetic_ui):
     assert json.loads(observed[1].post_data) == {"reset": True}
     assert KEY not in page.content()
     assert not any(KEY in message for message in console)
+
+
+def test_control_center_polling_updates_partials_and_kpis(synthetic_ui):
+    page, _, _ = synthetic_ui
+    mock_stats = {
+        "total_requests": 42,
+        "last_triage_decision": "openrouter-auto-code",
+        "avg_triage_latency_ms": 18.4,
+        "avg_proxy_latency_ms": 215.7,
+        "p_tokens": 5000,
+        "c_tokens": 1200,
+        "t_tokens": 6200,
+        "switchyard": {"local_pct": 88.5},
+        "switchyard_auto_base_threshold": 0.72,
+        "switchyard_threshold_source": "valkey",
+        "switchyard_routes_html": "<div class='sy-polled'>route/auto 88.5%</div>",
+        "local_pool_html": "<div class='pool-polled'>x570-llm online</div>",
+        "recent_activity_html": "<div class='act-polled'>meta/muse-ember-1.1</div>",
+        "health_map_html": "<div class='health-polled'>11/11 online</div>",
+        "cost_quota_html": "<div class='cost-polled'>$3.40 / $15</div>",
+    }
+    page.route("**/api/dashboard-stats", lambda route: route.fulfill(json=mock_stats))
+    page.goto(ORIGIN + "/dashboard")
+    expect(page.locator("#total-requests")).to_have_text("42")
+    expect(page.locator("#local-share-pct")).to_have_text("88.5%")
+    expect(page.locator("#switchyard-routes-container")).to_contain_text("route/auto 88.5%")
+    expect(page.locator("#local-pool-container")).to_contain_text("x570-llm online")
+    expect(page.locator("#recent-activity-container")).to_contain_text("meta/muse-ember-1.1")
+    expect(page.locator("#health-map-container")).to_contain_text("11/11 online")
+    expect(page.locator("#cost-quota-container")).to_contain_text("$3.40 / $15")
+    expect(page.locator("#switchyard-threshold-current")).to_have_text("0.72")

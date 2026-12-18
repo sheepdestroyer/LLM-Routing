@@ -200,6 +200,25 @@ def extract_primary_choice(answers: Mapping[str, Any]) -> tuple[str | None, floa
     return None, None
 
 
+def extract_capable_score(answers: Mapping[str, Any]) -> float | None:
+    """Return the 'capable' probability from Switchyard decision answers when present."""
+    for ans in answers.values():
+        if not isinstance(ans, Mapping):
+            continue
+        val = ans.get("value")
+        if not isinstance(val, Mapping) or val.get("type") != "choice":
+            continue
+        data = val.get("data")
+        if not isinstance(data, Mapping):
+            continue
+        probs = data.get("probabilities")
+        if isinstance(probs, Mapping) and "capable" in probs:
+            parsed = _parse_optional_float(str(probs["capable"]))
+            if parsed is not None:
+                return round(_clamp_score(parsed), 4)
+    return None
+
+
 @dataclass(frozen=True)
 class SwitchyardDecision:
     """Resolved routing outcome from Switchyard (or LAN fail-closed privacy guard)."""

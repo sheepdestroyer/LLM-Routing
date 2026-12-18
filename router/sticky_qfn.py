@@ -12,6 +12,7 @@ and fail over strictly within the LAN to x570 (``x570-llm-hass``).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections.abc import Callable
@@ -335,6 +336,35 @@ class StickyQfnRouter:
     def record_hass_failover(self) -> None:
         """Increment HASS failover counter after runtime fallback succeeds."""
         self.metrics["hass_failover"] += 1
+
+    def dashboard_snapshot(self) -> dict[str, Any]:
+        """Return live local-LLM pool status, active pins, cooldowns, and routing counters."""
+        now = time.monotonic()
+        pin_counts: dict[str, int] = {h: 0 for h in HOSTS}
+        for host, exp in list(self._local_pins.values()):
+            if exp > now:
+                pin_counts[host] += 1
+        hosts_info: list[dict[str, Any]] = []
+        for host in HOSTS:
+            remaining = max(0, math.ceil(self._cooldown_until[host] - now))
+            hosts_info.append(
+                {
+                    "host": host,
+                    "model": CHAT_TARGETS[host],
+                    "inflight": self._inflight[host],
+                    "max_slots": self.host_max_slots(host),
+                    "cooldown_remaining_s": remaining,
+                    "active_pins": pin_counts[host],
+                }
+            )
+        return {
+            "enabled": self.enabled,
+            "sticky_ttl_seconds": self.sticky_ttl_seconds(),
+            "cooldown_seconds": self.cooldown_seconds(),
+            "hass_primary": self.hass_primary(),
+            "hosts": hosts_info,
+            "metrics": dict(self.metrics),
+        }
 
     def prometheus_lines(self) -> list[str]:
         """Format sticky QFN inflight and route counters in Prometheus text format."""

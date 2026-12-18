@@ -1,0 +1,65 @@
+{% set pool = data.local_pool|default({}) %}
+{% set hosts = pool.hosts|default([]) %}
+{% set metrics = pool.metrics|default({}) %}
+<div class="pool-meta-strip">
+    <span class="meta-pill">Sticky: <strong>{% if pool.enabled|default(true) %}ON{% else %}OFF{% endif %}</strong></span>
+    <span class="meta-pill">Pin TTL: <strong>{{ pool.sticky_ttl_seconds|default(1800) }}s</strong></span>
+    <span class="meta-pill">HASS Primary: <strong>{{ pool.hass_primary|default('gx10') }}</strong></span>
+</div>
+
+<div class="pool-hosts-grid">
+    {% for h in hosts %}
+    {% set util_pct = ((h.inflight / h.max_slots) * 100.0) if h.max_slots > 0 else 0.0 %}
+    <article class="pool-host-card">
+        <div class="pool-host-head">
+            <div>
+                <div class="pool-host-title">{{ h.model }}</div>
+                <div class="pool-host-sub">{{ h.detail }} · <span class="mono-dim">{{ h.port }}</span></div>
+            </div>
+            <span class="badge {% if h.online %}badge-online{% else %}badge-offline{% endif %}">
+                <span class="pulse-dot"></span>{% if h.online %}Online{% else %}Offline{% endif %}
+            </span>
+        </div>
+
+        <div class="pool-stat-row">
+            <span>In-flight slots</span>
+            <strong class="mono-val">{{ h.inflight }} / {{ h.max_slots }}</strong>
+        </div>
+        <div class="meter-track">
+            <div class="meter-fill {% if h.inflight >= h.max_slots and h.max_slots > 0 %}meter-amber{% else %}meter-emerald{% endif %}" style="width: {{ '%.0f'|format([util_pct, 100.0]|min) }}%;"></div>
+        </div>
+
+        <div class="pool-badges-row">
+            <span class="mini-stat">Pins: <strong>{{ h.active_pins }}</strong></span>
+            {% if h.cooldown_remaining_s > 0 %}
+            <span class="mini-stat mini-warn">Cooldown: <strong>{{ h.cooldown_remaining_s }}s</strong></span>
+            {% else %}
+            <span class="mini-stat mini-ok">Cooldown: <strong>Ready</strong></span>
+            {% endif %}
+        </div>
+
+        {% if h.slots %}
+        <div class="slot-pills">
+            {% for s in h.slots %}
+            <span class="slot-pill {% if s.is_processing %}slot-busy{% else %}slot-idle{% endif %}">
+                Slot {{ s.id }}: {% if s.is_processing %}Busy{% else %}Idle{% endif %}{% if s.n_prompt_tokens %} · {{ "{:,}".format(s.n_prompt_tokens) }} tok{% endif %}
+            </span>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </article>
+    {% else %}
+    <p class="empty-hint">Local LLM pool snapshot unavailable.</p>
+    {% endfor %}
+</div>
+
+<div class="sub-section-head">Sticky Pool Counters</div>
+<div class="counter-grid">
+    <div class="counter-cell"><span class="counter-k">pinned</span><span class="counter-v">{{ metrics.pinned|default(0) }}</span></div>
+    <div class="counter-cell"><span class="counter-k">primary</span><span class="counter-v">{{ metrics.primary|default(0) }}</span></div>
+    <div class="counter-cell"><span class="counter-k">overflow</span><span class="counter-v">{{ metrics.overflow|default(0) }}</span></div>
+    <div class="counter-cell"><span class="counter-k">cooldown</span><span class="counter-v">{{ metrics.failover_cooldown|default(0) }}</span></div>
+    <div class="counter-cell"><span class="counter-k">failover</span><span class="counter-v">{{ metrics.failover|default(0) }}</span></div>
+    <div class="counter-cell"><span class="counter-k">hass_pri</span><span class="counter-v">{{ metrics.hass_primary|default(0) }}</span></div>
+    <div class="counter-cell"><span class="counter-k">hass_fb</span><span class="counter-v">{{ metrics.hass_failover|default(0) }}</span></div>
+</div>
