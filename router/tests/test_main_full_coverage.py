@@ -15,35 +15,25 @@ from httpx import ASGITransport
 
 from router.main import (
     CONFIG_PATH,
-    MAX_TRIAGE_CACHE_SIZE,
     AnnotationPayload,
     ToolUsageRecord,
-    _atomic_save_json,
     _atomic_write_json_async,
     _atomic_write_json_sync,
     _authenticate_client_request,
     _check_llama_health,
     _close_prop_ctx,
-    _get_router_output_dir,
     _make_prop_ctx,
     _parse_oauth_token_info,
-    _periodic_best_free_model_refresh,
     _periodic_model_sync,
-    _periodic_triage_cache_cleanup,
-    _refresh_best_free_model,
     _read_annotations_async,
+    _register_openrouter_models_in_db,
     _resolve_llama_endpoints,
-    _save_best_model_to_disk,
-    _save_free_models_roster,
     _validate_litellm_virtual_key,
     app,
     chat_completions,
     check_http_endpoint,
-    resolve_external_urls,
-    classify_request,
     detect_active_tool,
     extract_or_synthesize_session_id,
-    get_best_free_model,
     get_classifier_client,
     get_dashboard_data,
     get_gemini_oauth_status,
@@ -52,19 +42,15 @@ from router.main import (
     get_pie_chart_gradient,
     lifespan,
     map_tool_to_category,
-    maybe_trigger_roster_sync,
     proxy_audio,
     proxy_memory,
     proxy_models,
     record_tool_usage,
-    _register_openrouter_models_in_db,
     resolve_external_urls,
     responses_api,
     save_annotations,
     save_persisted_stats,
-    sync_adaptive_router_roster,
     sync_stats_from_valkey,
-    triage_cache,
 )
 
 
@@ -277,31 +263,6 @@ async def test_atomic_write_json_branches():
 
 
 # ---------------------------------------------------------------------------
-# 7. _periodic_triage_cache_cleanup
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_periodic_triage_cache_cleanup_branches():
-    call_count = 0
-
-    def mock_cleanup():
-        nonlocal call_count
-        call_count += 1
-        if call_count == 2:
-            raise RuntimeError("cleanup error")
-
-    async def fake_sleep(sec):
-        if call_count >= 2:
-            raise asyncio.CancelledError()
-
-    with (
-        patch("router.main.cleanup_triage_cache", side_effect=mock_cleanup),
-        patch("asyncio.sleep", side_effect=fake_sleep),
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            await _periodic_triage_cache_cleanup()
-
-
-# ---------------------------------------------------------------------------
 # 8. OpenRouter / Ollama model DB registration
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
@@ -340,62 +301,6 @@ async def test_model_db_registration_branches():
             os.unlink(tmp_cfg)
         if "tmp_cfg2" in locals() and os.path.exists(tmp_cfg2):
             os.unlink(tmp_cfg2)
-
-
-@pytest.mark.asyncio
-async def test_sync_adaptive_router_roster_cascade_branch():
-    mock_client = AsyncMock()
-    mock_client.post.return_value = MagicMock(status_code=200)
-
-    fake_models_data = [
-        {
-            "id": "model-adv",
-            "score": 90.0,
-            "has_tools": True,
-            "context_length": 128000,
-            "supported_parameters": ["tools"],
-        },
-        {
-            "id": "model-adv",
-            "score": 90.0,
-            "has_tools": True,
-            "context_length": 128000,
-            "supported_parameters": ["tools"],
-        },
-        {
-            "id": "model-reasoning",
-            "score": 76.0,
-            "has_tools": True,
-            "context_length": 128000,
-            "supported_parameters": ["tools"],
-        },
-        {
-            "id": "model-reasoning",
-            "score": 76.0,
-            "has_tools": True,
-            "context_length": 128000,
-            "supported_parameters": ["tools"],
-        },
-        {
-            "id": "model-complex",
-            "score": 69.0,
-            "has_tools": True,
-            "context_length": 128000,
-            "supported_parameters": ["tools"],
-        },
-        {
-            "id": "model-complex",
-            "score": 69.0,
-            "has_tools": True,
-            "context_length": 128000,
-            "supported_parameters": ["tools"],
-        },
-    ]
-    with (
-        patch("router.main.get_http_client", return_value=mock_client),
-        patch("router.main._fetch_openrouter_free_models", return_value=fake_models_data),
-    ):
-        await sync_adaptive_router_roster("test-key")
 
 
 # ---------------------------------------------------------------------------
@@ -447,13 +352,10 @@ async def test_lifespan_error_branches():
         patch("router.main.sync_stats_from_valkey", new=AsyncMock()),
         patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
         patch("router.main.push_aggregate_scores", new=AsyncMock()),
-        patch("router.main._periodic_triage_cache_cleanup", new=AsyncMock()),
         patch("router.main._periodic_model_metadata_sync", new=AsyncMock()),
         patch("router.main._periodic_model_sync", new=AsyncMock()),
-        patch("router.main._periodic_best_free_model_refresh", new=AsyncMock()),
         patch("router.main._get_metadata_sync", return_value=AsyncMock()),
         patch("router.main.ModelRegistrySync.sync_all_models", side_effect=RuntimeError("sync fail")),
-        patch("router.main.sync_adaptive_router_roster", side_effect=RuntimeError("roster fail")),
         patch("router.main._register_langfuse_models_in_db", side_effect=RuntimeError("langfuse fail")),
         patch("router.main._atomic_write_json_async", side_effect=RuntimeError("timeline fail")),
         patch("router.main._classifier_client", mock_classifier),
@@ -491,58 +393,6 @@ async def test_health_check_branches():
         assert await _check_llama_health() is True
         mock_llama.get.return_value = MagicMock(status_code=503)
         assert await _check_llama_health() is False
-
-
-# ---------------------------------------------------------------------------
-# 11. classify_request branches
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_classify_request_branches():
-    import router.main as rm
-
-    # 1. Outer cache hit
-    rm.triage_cache["hit-outer"] = ("agent-simple-core", time.time())
-    dec, lat, hit, _ = await classify_request("hit-outer", bypass_cache=False)
-    assert dec == "agent-simple-core"
-    assert hit is True
-
-    # 2. Inner cache hit (simulate concurrent populate while waiting for lock)
-    rm.triage_cache.pop("hit-inner", None)
-    orig_acquire = rm.classification_lock.acquire
-
-    async def fake_acquire():
-        res = await orig_acquire()
-        rm.triage_cache["hit-inner"] = ("agent-medium-core", time.time())
-        return res
-
-    with patch.object(rm.classification_lock, "acquire", side_effect=fake_acquire):
-        dec, lat, hit, _ = await classify_request("hit-inner", bypass_cache=False)
-        assert dec == "agent-medium-core"
-        assert hit is True
-
-    # 3. Langfuse trace ID provided but get_langfuse() is None, and content not in valid_tiers
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"choices": [{"message": {"content": "unknown-tier"}}]}
-    mock_client = AsyncMock()
-    mock_client.post.return_value = mock_resp
-
-    with (
-        patch("router.main.get_classifier_client", return_value=mock_client),
-        patch("router.main.get_langfuse", return_value=None),
-        patch.dict("os.environ", {"CLASSIFIER_PROTOCOL": "chat_logprobs"}),
-    ):
-        dec, lat, hit, _ = await classify_request("test invalid tier", bypass_cache=True, langfuse_trace_id="tr-123")
-        assert dec == "agent-advanced-core"
-
-    # 4. Cache cap eviction
-    for i in range(MAX_TRIAGE_CACHE_SIZE + 5):
-        rm.triage_cache[f"prompt-{i}"] = ("agent-simple-core", time.time())
-    with (
-        patch("router.main.get_classifier_client", return_value=mock_client),
-        patch.dict("os.environ", {"CLASSIFIER_PROTOCOL": "chat_logprobs"}),
-    ):
-        await classify_request("new prompt to trigger evict", bypass_cache=True)
 
 
 # ---------------------------------------------------------------------------
@@ -689,74 +539,11 @@ async def test_get_llamacpp_metrics_branches():
 
 
 # ---------------------------------------------------------------------------
-# 16. get_best_free_model branches & pie chart
+# 16. Pie chart gradient empty branch
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_get_best_free_model_branches():
+async def test_pie_chart_gradient_empty_branch():
     import router.main as rm
-
-    # _get_router_output_dir when CONFIG_PATH is empty
-    with patch("router.main.CONFIG_PATH", ""):
-        assert _get_router_output_dir() == "/config/router_dir"
-
-    # _atomic_save_json call
-    with tempfile.NamedTemporaryFile("w", delete=False) as f:
-        tmp_name = f.name
-    try:
-        _atomic_save_json(tmp_name, {"test": 1})
-        with open(tmp_name) as f:
-            assert json.load(f) == {"test": 1}
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-
-    # get_best_free_model serves last-known-good cache without any OpenRouter call (issue #722)
-    rm.free_model_cache["data"] = {"id": "cached-model", "score": 90.0}
-    rm.free_model_cache["last_fetched"] = time.time()
-    with patch("router.main._fetch_openrouter_free_models") as mock_no_fetch:
-        best = await get_best_free_model()
-        assert best["id"] == "cached-model"
-        mock_no_fetch.assert_not_called()
-
-    # get_best_free_model returns hardcoded fallback only when cache is empty
-    rm.free_model_cache["data"] = None
-    best_empty = await get_best_free_model()
-    assert best_empty["is_fallback"] is True
-    assert best_empty["id"] == "moonshotai/kimi-k2.6:free"
-
-    # _refresh_best_free_model fresh fetch success populates cache
-    rm.free_model_cache["data"] = None
-    mock_models = [
-        {"id": "fresh-1", "name": "Fresh 1", "score": 85.0, "context_length": 100000, "has_tools": True},
-    ]
-    with (
-        patch("router.main._fetch_openrouter_free_models", return_value=mock_models),
-        patch("router.main._save_free_models_roster"),
-        patch("router.main._save_best_model_to_disk"),
-    ):
-        best_fresh = await _refresh_best_free_model()
-        assert best_fresh["id"] == "fresh-1"
-        assert rm.free_model_cache["data"]["id"] == "fresh-1"
-
-    # _refresh_best_free_model empty fetch + empty cache -> hardcoded fallback
-    rm.free_model_cache["data"] = None
-    with (
-        patch("router.main._fetch_openrouter_free_models", return_value=[]),
-        patch("router.main._save_best_model_to_disk") as mock_disk_fb,
-    ):
-        best_fallback = await _refresh_best_free_model()
-        assert best_fallback["is_fallback"] is True
-        mock_disk_fb.assert_called_once()
-
-    # _refresh_best_free_model empty fetch + populated cache -> keep last-known-good, no disk write
-    rm.free_model_cache["data"] = {"id": "lkg-model", "score": 77.0, "is_fallback": False}
-    with (
-        patch("router.main._fetch_openrouter_free_models", return_value=[]),
-        patch("router.main._save_best_model_to_disk") as mock_disk_lkg,
-    ):
-        best_lkg = await _refresh_best_free_model()
-        assert best_lkg["id"] == "lkg-model"
-        mock_disk_lkg.assert_not_called()
 
     # get_pie_chart_gradient when gradient_parts is empty
     rm.stats["tool_tokens"] = {"tree": -5}
@@ -985,25 +772,6 @@ async def _run_responses_api_full_branches():
 
 
 # ---------------------------------------------------------------------------
-# 19. maybe_trigger_roster_sync branch
-# ---------------------------------------------------------------------------
-@pytest.mark.asyncio
-async def test_maybe_trigger_roster_sync_branches():
-    import router.main as rm
-
-    rm._last_roster_sync = time.monotonic() - 400.0
-
-    async def fake_sync(key):
-        pass
-
-    with (
-        patch("router.main.sync_adaptive_router_roster", side_effect=fake_sync),
-        patch("time.monotonic", side_effect=[0.0, 1000.0, 50.0]),
-    ):
-        await maybe_trigger_roster_sync(force=False)
-
-
-# ---------------------------------------------------------------------------
 # 20. chat_completions full coverage
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
@@ -1073,7 +841,7 @@ async def _run_chat_completions_error_and_routing_branches():
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "agent-simple-core",
+                    "model": "local-classifier",
                     "messages": [{"role": "user", "content": "test context window"}],
                 },
                 headers={"Authorization": "Bearer test-key"},
@@ -1089,7 +857,7 @@ async def _run_chat_completions_error_and_routing_branches():
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "agent-simple-core",
+                    "model": "local-classifier",
                     "max_tokens": 100000,
                     "messages": [{"role": "user", "content": "clamp tokens"}],
                 },
@@ -1104,53 +872,27 @@ async def _run_chat_completions_error_and_routing_branches():
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "agent-simple-core",
+                    "model": "local-classifier",
                     "messages": [{"role": "user", "content": "prescreen error"}],
                 },
                 headers={"Authorization": "Bearer test-key"},
             )
             assert r.status_code == 200
 
-        # 6. Auto model routing to all 4 other tiers
-        tiers = [
-            "agent-medium-core",
-            "agent-complex-core",
-            "agent-reasoning-core",
-            "agent-advanced-core",
-        ]
-        for t in tiers:
-            with (
-                patch("router.main.classify_request", return_value=(t, 10.0, False, t)),
-                patch("router.main.get_http_client", return_value=mock_http),
-            ):
-                r = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": "llm-routing-auto-free",
-                        "messages": [{"role": "user", "content": f"test {t}"}],
-                    },
-                    headers={"Authorization": "Bearer test-key"},
-                )
-                assert r.status_code == 200
-
-        # 7. Non-streaming LiteLLM 429 status (triggers roster sync) and generic exception
+        # 7. Non-streaming LiteLLM 429 status and generic exception
         resp_429 = MagicMock(status_code=429, text="Rate limit")
         mock_http_429 = AsyncMock()
         mock_http_429.post.return_value = resp_429
-        with (
-            patch("router.main.get_http_client", return_value=mock_http_429),
-            patch("router.main.maybe_trigger_roster_sync", new=AsyncMock()) as mock_sync,
-        ):
+        with patch("router.main.get_http_client", return_value=mock_http_429):
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "agent-simple-core",
+                    "model": "x570-llm",
                     "messages": [{"role": "user", "content": "test 429"}],
                 },
                 headers={"Authorization": "Bearer test-key"},
             )
             assert r.status_code == 429
-            mock_sync.assert_called_once()
 
         mock_http_err = AsyncMock()
         mock_http_err.post.side_effect = RuntimeError("httpx fail")
@@ -1158,7 +900,7 @@ async def _run_chat_completions_error_and_routing_branches():
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "agent-simple-core",
+                    "model": "x570-llm",
                     "messages": [{"role": "user", "content": "test err"}],
                 },
                 headers={"Authorization": "Bearer test-key"},
@@ -1172,21 +914,17 @@ async def _run_chat_completions_error_and_routing_branches():
         mock_http_stream = AsyncMock()
         mock_http_stream.send.return_value = mock_stream_429
 
-        with (
-            patch("router.main.get_http_client", return_value=mock_http_stream),
-            patch("router.main.maybe_trigger_roster_sync", new=AsyncMock()) as mock_stream_sync,
-        ):
+        with patch("router.main.get_http_client", return_value=mock_http_stream):
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "agent-simple-core",
+                    "model": "x570-llm",
                     "stream": True,
                     "messages": [{"role": "user", "content": "stream 429"}],
                 },
                 headers={"Authorization": "Bearer test-key"},
             )
             assert r.status_code == 429
-            mock_stream_sync.assert_called_once()
 
         class ErrorStreamIter:
             def __aiter__(self):
@@ -1200,10 +938,7 @@ async def _run_chat_completions_error_and_routing_branches():
         mock_stream_ok.aclose = AsyncMock()
         mock_http_stream.send.return_value = mock_stream_ok
 
-        with (
-            patch("router.main.classify_request", return_value=("agent-advanced-core", 5.0, False, "adv")),
-            patch("router.main.get_http_client", return_value=mock_http_stream),
-        ):
+        with patch("router.main.get_http_client", return_value=mock_http_stream):
             r = await client.post(
                 "/v1/chat/completions",
                 json={
@@ -1255,8 +990,6 @@ async def test_dashboard_and_resolve_external_urls_branches():
         RuntimeError("llamacpp down"),
     ]
 
-    # Issue #722: dashboard serves best_free_model from the background cache
-    rm.free_model_cache["data"] = {"id": "bg-cached-model", "score": 91.0, "is_fallback": False}
     with (
         patch("router.main.sync_stats_from_valkey", new=AsyncMock()),
         patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
@@ -1264,7 +997,6 @@ async def test_dashboard_and_resolve_external_urls_branches():
         patch("router.main.check_http_endpoint", side_effect=mock_tasks[1:3]),
         patch("router.main._check_llama_health", side_effect=mock_tasks[2:3]),
         patch("router.main.get_gemini_oauth_status", side_effect=mock_tasks[4:5]),
-        patch("router.main._fetch_openrouter_free_models") as mock_no_or,
         patch("router.main.get_goose_sessions", side_effect=mock_tasks[5:6]),
         patch("router.main.get_llamacpp_metrics", side_effect=mock_tasks[6:7]),
         patch("os.path.exists", return_value=False),
@@ -1273,42 +1005,8 @@ async def test_dashboard_and_resolve_external_urls_branches():
         assert data["valkey_status"] is False
         assert data["litellm_status"] is False
         assert data["oauth_status"]["status"] == "error"
-        assert data["best_free_model"]["id"] == "bg-cached-model"
-        mock_no_or.assert_not_called()
-
-    roster_json = json.dumps(
-        {
-            "models": [
-                {"id": "m-active", "name": "Active Model", "score": 88.0, "context_length": 128000, "has_tools": True},
-                {
-                    "id": "m-excluded",
-                    "name": "Excluded Model",
-                    "score": 50.0,
-                    "context_length": 32000,
-                    "has_tools": False,
-                },
-            ]
-        }
-    )
-    with (
-        patch("os.path.exists", return_value=True),
-        patch("aiofiles.open") as mock_open,
-        patch("router.main._registered_free_models", {"agent-advanced-core": ["m-active"]}),
-    ):
-        mock_file = AsyncMock()
-        mock_file.read.return_value = roster_json
-        mock_open.return_value.__aenter__.return_value = mock_file
-
-        data2 = await get_dashboard_data()
-        assert "Active (advanced)" in data2["roster_table_html"]
-        assert "Excluded" in data2["roster_table_html"]
-
-    with (
-        patch("os.path.exists", return_value=True),
-        patch("aiofiles.open", side_effect=RuntimeError("disk error")),
-    ):
-        data3 = await get_dashboard_data()
-        assert "Error loading roster" in data3["roster_table_html"]
+        assert "best_free_model" not in data
+        assert "roster_table_html" not in data
 
     req = MagicMock()
     req.base_url.hostname = "dashboard.vendeuvre.lan"
@@ -1332,7 +1030,7 @@ async def test_dashboard_and_resolve_external_urls_branches():
     transport = ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         with (
-            patch("router.main.get_dashboard_data", return_value=data2),
+            patch("router.main.get_dashboard_data", return_value=data),
             patch("router.main.resolve_external_urls", return_value=("http://lf", "http://ll", "http://lm")),
         ):
             r = await client.get("/dashboard")
@@ -1432,29 +1130,17 @@ async def test_coverage_final_gaps():
         patch("router.main.sync_stats_from_valkey", new=AsyncMock()),
         patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
         patch("router.main.push_aggregate_scores", new=AsyncMock()),
-        patch("router.main._periodic_triage_cache_cleanup", new=AsyncMock()),
         patch("router.main._periodic_model_metadata_sync", new=AsyncMock()),
         patch("router.main._periodic_model_sync", new=AsyncMock()),
-        patch("router.main._periodic_best_free_model_refresh", new=AsyncMock()),
         patch("asyncio.sleep", new=AsyncMock()),
         patch("router.main._get_metadata_sync", return_value=AsyncMock()),
         patch("router.main.ModelRegistrySync.sync_all_models", new=AsyncMock()),
-        patch("router.main.sync_adaptive_router_roster", new=AsyncMock()),
         patch("router.main._register_langfuse_models_in_db", new=AsyncMock()),
     ):
         rm._http_client = mock_http_ls
         rm._llama_client = AsyncMock()
         async with lifespan(app):
             pass
-
-    # 6. classify_request expired cache check (lines 1825->1833, 1840->1848)
-    rm.triage_cache["expired prompt"] = ("agent-simple-core", time.time() - 100000)
-    mock_class_client = AsyncMock()
-    mock_class_client.post.return_value = MagicMock(
-        status_code=200, json=lambda: {"choices": [{"message": {"content": "agent-simple-core"}}]}
-    )
-    with patch("router.main.get_classifier_client", return_value=mock_class_client):
-        await classify_request("expired prompt")
 
     # 7. detect_active_tool assistant non-dict tool_call (line 2096->2064)
     b_tc = {"messages": [{"role": "assistant", "tool_calls": ["not-dict"]}]}
@@ -1478,10 +1164,6 @@ async def test_coverage_final_gaps():
         record_tool_usage(u_rec)
         # Call immediately again to hit throttle branch (2178->2185)
         record_tool_usage(u_rec)
-
-    # 9. _get_router_output_dir (2424->2426)
-    with patch("router.main.CONFIG_PATH", "config.yaml"):
-        assert _get_router_output_dir() == "/config/router_dir"
 
     # 10. proxy_models non-200 (2712->2766) and 200 without data key (2715->2766)
     mock_m_client = AsyncMock()
@@ -1571,14 +1253,6 @@ async def test_coverage_final_gaps():
             async for _ in res.body_iterator:
                 pass
 
-    # 12. maybe_trigger_roster_sync monotonic check inside lock (line 3090)
-    rm._last_roster_sync = 0.0
-    with (
-        patch("router.main._roster_sync_lock.locked", return_value=False),
-        patch("time.monotonic", side_effect=[1000.0, 50.0]),
-    ):
-        await maybe_trigger_roster_sync(force=False)
-
     # 13. chat_completions additional branches
     mock_lite_success = MagicMock(status_code=200)
     mock_lite_success.json.return_value = {
@@ -1647,7 +1321,7 @@ async def test_coverage_final_gaps():
                 patch("router.main._authenticate_client_request", side_effect=fake_auth_with_alias),
                 patch(
                     "router.main.get_langfuse",
-                    side_effect=[mock_fresh_lf, mock_fresh_lf, None, mock_fresh_lf, mock_fresh_lf, None],
+                    side_effect=[mock_fresh_lf, None, mock_fresh_lf, None],
                 ),
             ):
                 mock_http_chat.post.side_effect = None
@@ -1655,7 +1329,7 @@ async def test_coverage_final_gaps():
                 r = await client.post(
                     "/v1/chat/completions",
                     json={
-                        "model": "llm-routing-auto-free",
+                        "model": "x570-llm",
                         "messages": [{"role": "user", "content": "metadata test"}],
                         "metadata": {"existing": True},
                     },
@@ -1668,7 +1342,7 @@ async def test_coverage_final_gaps():
                 r = await client.post(
                     "/v1/chat/completions",
                     json={
-                        "model": "llm-routing-auto-free",
+                        "model": "x570-llm",
                         "stream": True,
                         "messages": [{"role": "user", "content": "stream no sess"}],
                     },
@@ -1703,7 +1377,7 @@ async def test_coverage_final_gaps():
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "agent-simple-core",
+                    "model": "x570-llm",
                     "stream": True,
                     "messages": [{"role": "user", "content": "stream all"}],
                 },
@@ -1717,7 +1391,7 @@ async def test_coverage_final_gaps():
             r = await client.post(
                 "/v1/chat/completions",
                 json={
-                    "model": "agent-simple-core",
+                    "model": "x570-llm",
                     "stream": True,
                     "messages": [{"role": "user", "content": "stream close"}],
                 },
@@ -1739,42 +1413,15 @@ async def test_coverage_final_gaps():
             )
             assert r.status_code == 429
 
-            # chat with stream 429 on agent- model (3569-3570)
-            class Stream429Iter:
-                def __aiter__(self):
-                    return self
-
-                async def __anext__(self):
-                    err = RuntimeError("429 rate limit")
-                    err.status_code = 429
-                    raise err
-
-            stream_429 = MagicMock(status_code=200)
-            stream_429.aiter_bytes = lambda: Stream429Iter()
-            stream_429.aclose = AsyncMock()
-            mock_http_chat.send.return_value = stream_429
-            with patch("router.main.maybe_trigger_roster_sync", new=AsyncMock()) as mock_s_sync:
-                r = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": "agent-simple-core",
-                        "stream": True,
-                        "messages": [{"role": "user", "content": "stream 429"}],
-                    },
-                    headers={"Authorization": "Bearer test-key"},
-                )
-                await r.aread()
-                mock_s_sync.assert_called_once()
-
             # Non-streaming outer cancelled cleanup (3838-3839)
             with (
-                patch("router.main.classify_request", side_effect=KeyboardInterrupt("cancelled request")),
+                patch("router.main._execute_with_sticky_qfn", side_effect=KeyboardInterrupt("cancelled request")),
             ):
                 with pytest.raises(KeyboardInterrupt):
                     await client.post(
                         "/v1/chat/completions",
                         json={
-                            "model": "llm-routing-auto-free",
+                            "model": "x570-llm",
                             "messages": [{"role": "user", "content": "interrupt"}],
                         },
                         headers={"Authorization": "Bearer test-key"},
@@ -1808,7 +1455,7 @@ async def test_coverage_final_gaps():
     req_stream_direct.state = MagicMock(auth_key_alias="test-alias")
     req_stream_direct.json = AsyncMock(
         return_value={
-            "model": "agent-simple-core",
+            "model": "x570-llm",
             "stream": True,
             "messages": [{"role": "user", "content": "direct stream cancel"}],
         }
@@ -1834,10 +1481,7 @@ async def test_coverage_final_gaps():
     # earlier step in this test writes routing_paths to a real Valkey when one is
     # listening on 127.0.0.1, and the read-back max()-merge would non-deterministically
     # flip total_routed > 0 (conic-gradient) under xdist.
-    with (
-        patch("router.main.get_best_free_model", new=AsyncMock(return_value={"id": "m1"})),
-        patch("router.main.sync_stats_from_valkey", new=AsyncMock()),
-    ):
+    with patch("router.main.sync_stats_from_valkey", new=AsyncMock()):
         d_data = await get_dashboard_data()
         assert d_data["routing_pie_gradient"] == "background: rgba(255, 255, 255, 0.05);"
 

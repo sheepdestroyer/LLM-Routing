@@ -49,7 +49,6 @@ try:
     from router.switchyard_engine import (
         SWITCHYARD_ROUTES,
         SwitchyardEngine,
-        _nfc_normalize,
         attach_openrouter_decision_fields,
         evaluate_decisions,
         evaluate_decisions_system_one,
@@ -58,7 +57,6 @@ try:
         get_openrouter_decision_config,
         is_lan_only_request,
         resolve_openrouter_auto_allowed_models,
-        resolve_pareto_config_from_env,
     )
 except ImportError:  # pragma: no cover
     from model_metadata import OpenRouterMetadataSync  # type: ignore[no-redef]
@@ -74,7 +72,6 @@ except ImportError:  # pragma: no cover
     from switchyard_engine import (  # type: ignore[no-redef]
         SWITCHYARD_ROUTES,
         SwitchyardEngine,
-        _nfc_normalize,
         attach_openrouter_decision_fields,
         evaluate_decisions,
         evaluate_decisions_system_one,
@@ -83,7 +80,6 @@ except ImportError:  # pragma: no cover
         get_openrouter_decision_config,
         is_lan_only_request,
         resolve_openrouter_auto_allowed_models,
-        resolve_pareto_config_from_env,
     )
 from typing import Any, Literal
 
@@ -832,10 +828,8 @@ _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 OPENROUTER_EXTRA_BODY_MODELS: frozenset[str] = frozenset(
     {
         "openrouter-auto",
-        "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-flash-latest",
         "openrouter-gpt-6.2-sol",
     }
 )
@@ -883,7 +877,6 @@ def _apply_openrouter_extra_body(
     model_name: str,
     session_id: str | None,
     user_id: str | None,
-    pareto_min_coding_score: float | None = None,
     auto_allowed_models: list[str] | None = None,
     proxy_headers: dict[str, str] | None = None,
 ) -> None:
@@ -910,13 +903,6 @@ def _apply_openrouter_extra_body(
         [dict(p) for p in existing_plugins if isinstance(p, dict)] if isinstance(existing_plugins, list) else []
     )
     plugins_modified = False
-
-    if pareto_min_coding_score is not None:
-        plugins = [p for p in plugins if p.get("id") != "pareto-router"]
-        plugins.append({"id": "pareto-router", "min_coding_score": pareto_min_coding_score})
-        plugins_modified = True
-        if proxy_headers is not None:
-            proxy_headers["X-Pareto-Min-Coding-Score"] = str(pareto_min_coding_score)
 
     if model_name in OPENROUTER_AUTO_ROUTER_MODELS:
         allowed_list = (
@@ -1350,7 +1336,6 @@ if router_api_key.startswith("os.environ/"):  # pragma: no cover
             raise RuntimeError(f"Configuration error: Environment variable '{env_var}' is missing or empty.")
 router_model_name = router_model_conf.get("model", "local-classifier")
 
-system_prompt = config.get("classification_rules", {}).get("system_prompt", "")
 backends = {b["name"]: b for b in config.get("backends", [])}
 
 # Default colors for tool visualization badges and charts
@@ -1495,41 +1480,6 @@ async def save_persisted_stats(force=False):
 # Load initial stats from persistent storage
 load_persisted_stats()
 
-# Triage Decision Cache (In-Memory dictionary mapping normalized prompt -> (classification, timestamp))
-triage_cache: dict[str, Any] = {}
-CACHE_TTL_SECONDS = 86400  # Decisions cached for 24 hours
-MAX_TRIAGE_CACHE_SIZE = 10000
-classification_lock = asyncio.Lock()
-
-
-def cleanup_triage_cache(max_size: int = MAX_TRIAGE_CACHE_SIZE) -> None:
-    """Purge expired items from triage_cache and cap size to max_size.
-
-    Optimized: Uses Python 3.7+ dictionary insertion order to avoid O(N log N) sorting.
-    Since cache hits don't update timestamps, the dict is naturally ordered by time.
-    """
-    now = time.time()
-
-    # Test cases may insert items out of order, so we check all for expiration
-    expired_keys = [k for k, (_, t) in triage_cache.items() if now - t >= CACHE_TTL_SECONDS]
-    for k in expired_keys:
-        triage_cache.pop(k, None)
-
-    excess = len(triage_cache) - max_size
-    if excess > 0:
-        for k in list(triage_cache.keys())[:excess]:
-            triage_cache.pop(k, None)
-
-
-async def _periodic_triage_cache_cleanup():
-    """Periodically clean up expired and excess entries in triage_cache."""
-    while True:
-        await asyncio.sleep(300)
-        try:
-            cleanup_triage_cache()
-        except Exception as e:
-            logger.warning(f"Error during triage cache cleanup: {e}")
-
 
 _INVALID_MASTER_KEYS = {
     "",
@@ -1558,145 +1508,6 @@ def _validate_litellm_master_key() -> str:
             detail="LiteLLM master key is missing, empty, or unconfigured placeholder",
         )
     return key
-
-
-async def _purge_stale_deployments(db_url: str, pattern: str):
-    """Purge stale deployments matching the pattern from LiteLLM's DB."""
-    import asyncpg
-
-    conn = await asyncpg.connect(db_url)
-    try:
-        await conn.execute('DELETE FROM "LiteLLM_ProxyModelTable" WHERE model_name LIKE $1', pattern)
-    finally:
-        await conn.close()
-
-
-async def sync_adaptive_router_roster(master_key: str):
-    """Fetch free OpenRouter models and register them as deployments in LiteLLM."""
-    if not master_key:
-        logger.warning("No LITELLM_MASTER_KEY — skipping roster sync")
-        return
-
-    global _last_roster_sync
-    _last_roster_sync = time.monotonic()
-
-    free_models_data = await _fetch_openrouter_free_models()
-    if not free_models_data:
-        return
-
-    tool_capable_models = []
-    for m in free_models_data:
-        if not m.get("has_tools"):
-            logger.info(f"Skipping free model {m['id']}: does not support tool calling")
-        else:
-            tool_capable_models.append(m)
-
-    if not tool_capable_models:
-        logger.warning("No free models found — skipping roster sync")
-        return
-
-    free_models = [(m["score"], m["id"]) for m in tool_capable_models]
-
-    tier_assignments: dict[str, Any] = {
-        "agent-simple-core": [],
-        "agent-medium-core": [],
-        "agent-complex-core": [],
-        "agent-reasoning-core": [],
-        "agent-advanced-core": [],
-    }
-    # Normalize scores to 0-100 scale based on the actual max score in this roster.
-    raw_scores = [s for s, _ in free_models]
-    max_score = max(raw_scores) if raw_scores else 55.0
-    if max_score < 1.0:
-        max_score = 55.0  # safety floor
-
-    def norm(s: float) -> float:
-        """Helper to scale raw model index score against max score in roster to 0-100 range."""
-        return (s / max_score) * 100.0
-
-    for score, mid in free_models:
-        n = norm(score)
-        if n >= 80:
-            tier_assignments["agent-advanced-core"].append(mid)
-        elif n >= 75:
-            tier_assignments["agent-reasoning-core"].append(mid)
-        elif n >= 68:
-            tier_assignments["agent-complex-core"].append(mid)
-        elif n >= 60:
-            tier_assignments["agent-medium-core"].append(mid)
-        else:
-            tier_assignments["agent-simple-core"].append(mid)
-
-    # Cascading logic...
-    for mid in tier_assignments["agent-advanced-core"]:
-        for t in ["agent-reasoning-core", "agent-complex-core", "agent-medium-core"]:
-            if mid not in tier_assignments[t]:
-                tier_assignments[t].append(mid)
-    for mid in tier_assignments["agent-reasoning-core"]:
-        for t in ["agent-complex-core", "agent-medium-core"]:
-            if mid not in tier_assignments[t]:
-                tier_assignments[t].append(mid)
-    for mid in tier_assignments["agent-complex-core"]:
-        if mid not in tier_assignments["agent-medium-core"]:
-            tier_assignments["agent-medium-core"].append(mid)
-
-    top_two = [mid for _, mid in free_models[:2]]
-    for tier_name, models in tier_assignments.items():
-        if not models:
-            tier_assignments[tier_name] = top_two[:]
-
-    try:
-        db_url = os.getenv("DATABASE_URL")
-        if not db_url:
-            logger.warning("DATABASE_URL is not set; skipping purge of stale agent-* deployments")
-        else:
-            await _purge_stale_deployments(db_url, "agent-%")
-            logger.info("🧹 Purged stale agent-* deployments before roster sync")
-    except Exception as e:
-        logger.warning(f"Failed to purge stale deployments (non-fatal): {e}")
-
-    global _registered_free_models
-    staged_models: dict[str, set[str]] = {k: set() for k in tier_assignments}
-
-    headers = {"Authorization": f"Bearer {master_key}", "Content-Type": "application/json"}
-    admin_url = LITELLM_URL
-    client = get_http_client()
-    sem = asyncio.Semaphore(10)
-
-    async def _register_tier_deployment(tier_name: str, mid: str) -> bool:
-        payload = {
-            "model_name": tier_name,
-            "litellm_params": {"model": f"openrouter/{mid}", "request_timeout": 20},
-            "model_info": {"is_public_model_group": True},
-        }
-        async with sem:
-            try:
-                r = await client.post(f"{admin_url}/model/new", headers=headers, json=payload, timeout=10.0)
-                if r.status_code in (200, 201):
-                    staged_models[tier_name].add(mid)
-                    return True
-                logger.warning(f"model/new {mid} → {tier_name}: HTTP {r.status_code} — {r.text[:200]}")
-            except Exception as e:
-                logger.warning(f"Failed to register {mid} under {tier_name}: {e}")
-            return False
-
-    tasks = [
-        _register_tier_deployment(tier_name, mid)
-        for tier_name, model_ids in tier_assignments.items()
-        for mid in model_ids
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-    registered = 0
-    failed = 0
-    for res in results:
-        if isinstance(res, (KeyboardInterrupt, SystemExit)):  # pragma: no cover
-            raise res
-        if res is True:
-            registered += 1
-        else:
-            failed += 1
-    _registered_free_models = staged_models
-    logger.info(f"📊 Roster sync: registered {registered} deployments ({failed} failed) across 5 tiers")
 
 
 async def _register_openrouter_models_in_db(master_key: str):
@@ -1759,16 +1570,6 @@ async def _register_openrouter_models_in_db(master_key: str):
                 "model_info": {"is_public_model_group": True},
             },
             {
-                "model_name": "openrouter-pareto-code",
-                "litellm_params": {
-                    "model": "openrouter/openrouter/pareto-code",
-                    "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "drop_params": True,
-                    "request_timeout": 120,
-                },
-                "model_info": {"is_public_model_group": True},
-            },
-            {
                 "model_name": "openrouter-auto-code",
                 "litellm_params": {
                     "model": "openrouter/openrouter/auto-code",
@@ -1782,16 +1583,6 @@ async def _register_openrouter_models_in_db(master_key: str):
                 "model_name": "openrouter-muse-ember",
                 "litellm_params": {
                     "model": "openrouter/meta/muse-ember-1.1",
-                    "api_key": "os.environ/OPENROUTER_API_KEY",
-                    "drop_params": True,
-                    "request_timeout": 120,
-                },
-                "model_info": {"is_public_model_group": True},
-            },
-            {
-                "model_name": "openrouter-deepseek-flash-latest",
-                "litellm_params": {
-                    "model": "openrouter/~deepseek/deepseek-flash-latest",
                     "api_key": "os.environ/OPENROUTER_API_KEY",
                     "drop_params": True,
                     "request_timeout": 120,
@@ -1885,15 +1676,6 @@ LANGFUSE_MANAGED_MODELS = [
         0.0,
     ),
     (
-        "openrouter-pareto-code-def",
-        "openrouter-pareto-code",
-        "(?i)^(openrouter/)?(openrouter/pareto-code|openrouter-pareto-code)$",
-        "TOKENS",
-        0.0,
-        0.0,
-        0.0,
-    ),
-    (
         "openrouter-auto-code-def",
         "openrouter-auto-code",
         "(?i)^(openrouter/)?(openrouter/auto-code|openrouter-auto-code)$",
@@ -1906,15 +1688,6 @@ LANGFUSE_MANAGED_MODELS = [
         "openrouter-muse-ember-def",
         "openrouter-muse-ember",
         "(?i)^(openrouter/)?(meta/muse-ember-1\\.1|openrouter-muse-ember)$",
-        "TOKENS",
-        0.0,
-        0.0,
-        0.0,
-    ),
-    (
-        "openrouter-deepseek-flash-latest-def",
-        "openrouter-deepseek-flash-latest",
-        "(?i)^(openrouter/)?(~deepseek/deepseek-flash-latest|openrouter-deepseek-flash-latest)$",
         "TOKENS",
         0.0,
         0.0,
@@ -2076,7 +1849,7 @@ async def lifespan(app: FastAPI):
 
     is_ready = False
     if max_wait <= 0:
-        logger.info("ℹ️  LiteLLM readiness wait disabled (timeout <= 0) — skipping roster sync")
+        logger.info("ℹ️  LiteLLM readiness wait disabled (timeout <= 0) — skipping model sync")
     else:
         logger.info(f"⏳ Waiting for LiteLLM on {LITELLM_URL} (max {max_wait}s)...")
         client = get_http_client()
@@ -2092,7 +1865,7 @@ async def lifespan(app: FastAPI):
             if i < max_wait - 1:
                 await asyncio.sleep(1)
         else:
-            logger.warning("⚠️  LiteLLM not ready within timeout — proceeding without roster sync")
+            logger.warning("⚠️  LiteLLM not ready within timeout — proceeding without model sync")
 
     # Sync model registry into LiteLLM only when ready (non-fatal if it fails)
     if is_ready and litellm_master_key:
@@ -2114,11 +1887,6 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.error(f"Model registry sync failed: {e}")
 
-        try:
-            await sync_adaptive_router_roster(litellm_master_key)
-        except Exception as e:
-            logger.error(f"Roster sync failed: {e}")
-
     try:
         await _register_langfuse_models_in_db()
     except Exception as e:
@@ -2133,35 +1901,22 @@ async def lifespan(app: FastAPI):
 
     # Start background tasks before yield so they run during app lifetime
     task = asyncio.create_task(push_aggregate_scores())
-    cache_cleanup_task = asyncio.create_task(_periodic_triage_cache_cleanup())
     model_sync_task = asyncio.create_task(_periodic_model_sync())
     metadata_sync_task = asyncio.create_task(_periodic_model_metadata_sync())
-    # Issue #722: refresh best free model off the request path (every 15 minutes)
-    best_free_task = asyncio.create_task(_periodic_best_free_model_refresh())
 
     try:
         yield
     finally:
         # Cancel background tasks
         task.cancel()
-        cache_cleanup_task.cancel()
         model_sync_task.cancel()
         metadata_sync_task.cancel()
-        best_free_task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
         try:
-            await cache_cleanup_task
-        except asyncio.CancelledError:
-            pass
-        try:
             await model_sync_task
-        except asyncio.CancelledError:
-            pass
-        try:
-            await best_free_task
         except asyncio.CancelledError:
             pass
 
@@ -2248,176 +2003,6 @@ async def _check_llama_health() -> bool:
         return r.status_code < 500
     except Exception:
         return False
-
-
-async def classify_request(
-    prompt: str, bypass_cache: bool = False, langfuse_trace_id: str | None = None
-) -> tuple[str, float, bool, str]:
-    """Queries the local fast Qwen instance to classify request complexity with TTL caching.
-
-    When langfuse_trace_id is provided, the classifier HTTP call is wrapped in a child
-    observation (span) so latency and output appear as a nested span in Langfuse traces.
-
-    Args:
-        prompt: The user prompt to classify.
-        bypass_cache: If True, skip the in-memory TTL cache.
-        langfuse_trace_id: Optional trace ID to associate with the classification span.
-
-    Returns:
-        A tuple containing (decision, latency_ms, cache_hit, raw_output).
-    """
-    global triage_cache, stats
-
-    # Normalize the prompt text for cache mapping
-    normalized_prompt = prompt.strip().lower()
-
-    # 1. Check in-memory TTL cache (outside lock)
-    if not bypass_cache and normalized_prompt in triage_cache:
-        cached_decision, cached_time = triage_cache[normalized_prompt]
-        if time.time() - cached_time < CACHE_TTL_SECONDS:
-            logger.info(
-                f"⚡ Triage Cache Hit for prompt: '{normalized_prompt[:50]}...' -> routed to '{cached_decision}'"
-            )
-            stats["cache_hits"] = stats.get("cache_hits", 0) + 1
-            await save_persisted_stats()
-            return cached_decision, 0.0, True, cached_decision  # was_cache_hit=True
-
-    start_time = time.time()
-
-    # 2. Query llama-server sequentially using a lock to prevent concurrent slot conflicts
-    async with classification_lock:
-        # Check cache again just in case a concurrent request finished and cached it while we waited
-        if not bypass_cache and normalized_prompt in triage_cache:
-            cached_decision, cached_time = triage_cache[normalized_prompt]
-            if time.time() - cached_time < CACHE_TTL_SECONDS:
-                logger.info(
-                    f"⚡ Triage Cache Hit (post-queue) for prompt: '{normalized_prompt[:50]}...' -> routed to '{cached_decision}'"
-                )
-                stats["cache_hits"] = stats.get("cache_hits", 0) + 1
-                await save_persisted_stats()
-                return cached_decision, 0.0, True, cached_decision
-
-        try:
-            client = get_classifier_client()
-            try:
-                max_chars = max(0, int(os.getenv("CLASSIFIER_INPUT_MAX_CHARS", "300")))
-            except ValueError:
-                max_chars = 300
-            truncated_prompt = prompt[:max_chars] if len(prompt) > max_chars else prompt
-            protocol = get_classifier_protocol()
-            if protocol == "system_one":
-                post_url = _resolve_system_one_url()
-                payload = _nfc_normalize(
-                    {
-                        "state": truncated_prompt,
-                        "questions": {
-                            "tier": {
-                                "type": "choice",
-                                "instructions": system_prompt.strip()
-                                or "Select the minimum capability tier required for the request.",
-                                "criteria": {
-                                    "agent-simple-core": "Trivial greetings, single-line boilerplate, syntax lookup, or direct Q&A.",
-                                    "agent-medium-core": "Moderate single-file logic, light refactoring, or straightforward bug fix.",
-                                    "agent-complex-core": "Multi-file tracing, algorithmic design, or non-trivial debugging.",
-                                    "agent-reasoning-core": "Heavy multi-step logical deduction or subtle edge-case analysis.",
-                                    "agent-advanced-core": "System architecture, deep concurrency/security audit, or open-ended design.",
-                                },
-                            }
-                        },
-                    }
-                )
-            else:
-                post_url = f"{router_api_base}/chat/completions"
-                payload = {
-                    "model": router_model_name,
-                    "messages": [{"role": "user", "content": system_prompt + truncated_prompt}],
-                    "temperature": 0.0,
-                    "max_tokens": 15,
-                }
-            headers = {"Authorization": f"Bearer {router_api_key}"}
-
-            logger.info(f"Classifying intent via {post_url} (protocol={protocol}, model={router_model_name})...")
-
-            # --- Langfuse child span: classifier call ---
-            class_span_obj = None
-            if langfuse_trace_id:
-                lf_cls = get_langfuse()
-                if lf_cls:
-                    try:
-                        class_span_obj = lf_cls.start_observation(
-                            trace_context={"trace_id": langfuse_trace_id},
-                            name="classifier-qwen",
-                            input=prompt[:200],
-                            metadata={"model": router_model_name, "protocol": protocol},
-                            level="DEFAULT",
-                        )
-                    except Exception:
-                        pass
-
-            response = await client.post(
-                post_url,
-                json=payload,
-                headers=headers,
-                timeout=120.0,
-            )
-
-            latency = (time.time() - start_time) * 1000.0
-
-            if response.status_code != 200:
-                _end_child_span(
-                    class_span_obj,
-                    output={
-                        "status": response.status_code,
-                        "error": "classification_failed",
-                    },
-                    metadata={"latency_ms": latency},
-                )
-                logger.error(f"Classification failed with status {response.status_code}: {response.text}")
-                return "agent-advanced-core", latency, False, "advanced (fallback)"
-
-            result = response.json()
-            if protocol == "system_one":
-                tier_ans = (result.get("answers") or {}).get("tier") or {}
-                content = tier_ans.get("choice") or ""
-            else:
-                message_obj = result["choices"][0]["message"]
-                content = message_obj.get("content") or ""
-            content_clean = str(content).strip()
-            raw_result = content_clean if content_clean else "advanced (empty)"
-            logger.info(f"Raw classifier response: '{raw_result}'")
-
-            # 5-tier grammar parsing (was 3-tier, missed medium + advanced)
-            valid_tiers = {
-                "agent-simple-core",
-                "agent-medium-core",
-                "agent-complex-core",
-                "agent-reasoning-core",
-                "agent-advanced-core",
-            }
-            if content_clean in valid_tiers:
-                decision = content_clean
-            else:
-                decision = "agent-advanced-core"
-
-            # Finalize classifier child span
-            _end_child_span(
-                class_span_obj,
-                output={"tier": decision, "raw": raw_result},
-                metadata={"latency_ms": latency},
-            )
-
-            # Store in cache
-            if len(triage_cache) >= MAX_TRIAGE_CACHE_SIZE:
-                # Batch evict 10% of the cache to avoid O(N log N) sorting cost per insertion
-                cleanup_triage_cache(int(MAX_TRIAGE_CACHE_SIZE * 0.9))
-            triage_cache.pop(normalized_prompt, None)
-            triage_cache[normalized_prompt] = (decision, time.time())
-            return decision, latency, False, raw_result
-
-        except Exception as e:
-            latency = (time.time() - start_time) * 1000.0
-            logger.error(f"Exception during classification: {e}")
-            return "agent-advanced-core", latency, False, "advanced (exception)"
 
 
 async def _read_json_file_async(file_path: str) -> dict:
@@ -2807,232 +2392,6 @@ async def get_llamacpp_metrics(force_refresh: bool = False) -> dict:
 
 # In-Memory Cache for OpenRouter Free Model list, refreshed by a background task (issue #722).
 # The /dashboard path only ever reads this cache — it never blocks on OpenRouter.
-free_model_cache: dict[str, Any] = {"data": None, "last_fetched": 0.0}
-FREE_MODEL_REFRESH_INTERVAL = 900  # Background refresh every 15 minutes
-OPENROUTER_MODELS_TIMEOUT = 15.0  # Realistic budget for the ~775 KB OpenRouter models payload
-
-# Hardcoded fallback used ONLY while the cache is empty (e.g. first run before the
-# background refresh task's first completion) — never while last-known-good data exists.
-_FALLBACK_BEST_FREE_MODEL: dict[str, Any] = {
-    "id": "moonshotai/kimi-k2.6:free",
-    "name": "MoonshotAI: Kimi K2.6 (free)",
-    "score": 82.5,
-    "context_length": 131072,
-    "is_fallback": True,
-}
-
-_registered_free_models: dict[str, set[str]] = {}
-_last_roster_sync: float = 0.0
-
-# Free OpenRouter models (id prefixes) never put in the agent-*-core tiers, the free roster or
-# best_free_model.json, although the catalog lists them as free with tool calling.
-FREE_MODEL_DENYLIST: tuple[str, ...] = (
-    "meta-llama/",  # stale entries / wrong context_length
-    "nousresearch/hermes-3-llama",
-    # Upstream 403 "This model is not available in your region." (provider Stealth) for this
-    # account, while the public catalog still lists it (free, tools, 1,048,576 context), checked
-    # 2026-11-08; prod v0.1.93 had it as an agent-simple-core deployment.
-    "stealth/crouton-alpha",
-)
-
-# --- Artificial Analysis Agentic Index scores cache ---
-_AA_SCORES_CACHE: dict[str, float] = {}
-_AA_SCORES_LOADED = False
-
-
-def _load_aa_scores():
-    """Load the Artificial Analysis agentic scores cache from local config."""
-    global _AA_SCORES_CACHE, _AA_SCORES_LOADED
-    if _AA_SCORES_LOADED:
-        return
-    try:
-        scores_path = os.path.join(os.path.dirname(__file__), "aa_scores.json")
-        with open(scores_path) as f:
-            data = orjson.loads(f.read())
-            _AA_SCORES_CACHE = data.get("scores", {})
-            _AA_SCORES_LOADED = True
-            logger.info(f"📊 Loaded {len(_AA_SCORES_CACHE)} AA agentic index scores from {scores_path}")
-    except Exception as e:
-        logger.warning(f"Could not load AA scores cache: {e}")
-        _AA_SCORES_LOADED = True  # don't retry
-
-
-def compute_free_model_score(m: dict) -> float:
-    """Return AA agentic index score, or a low default for unknown models."""
-    mid = m.get("id", "")
-    return _AA_SCORES_CACHE.get(mid, 25.0)
-
-
-async def _fetch_openrouter_free_models() -> list[dict]:
-    """Internal helper to fetch and score free models from OpenRouter."""
-    if not _AA_SCORES_LOADED:
-        await asyncio.to_thread(_load_aa_scores)
-    try:
-        client = get_http_client()
-        r = await client.get("https://openrouter.ai/api/v1/models", timeout=OPENROUTER_MODELS_TIMEOUT)
-        if r.status_code != 200:
-            logger.warning(f"OpenRouter models API returned {r.status_code}")
-            return []
-        data = r.json().get("data", [])
-        free_models = []
-        for m in data:
-            mid = m.get("id", "")
-            if not mid or (len(mid) > 64 and "/" not in mid):
-                continue
-
-            # 1. Enforce Tool/Function Calling Support
-            supported_params = m.get("supported_parameters") or []
-            has_tools = "tools" in supported_params
-
-            # 2. Denylist: skip models known to be problematic (FREE_MODEL_DENYLIST)
-            if any(mid.startswith(p) for p in FREE_MODEL_DENYLIST):
-                logger.info(f"Skipping free model {mid}: denylisted")
-                continue
-
-            pricing = m.get("pricing", {})
-            if pricing.get("prompt") in ("0", 0, "0.0", 0.0) and pricing.get("completion") in ("0", 0, "0.0", 0.0):
-                try:
-                    score = compute_free_model_score(m)
-                except Exception as score_err:
-                    logger.warning(f"Failed to compute score for model {mid}: {score_err}")
-                    score = 25.0
-                free_models.append(
-                    {
-                        "id": mid,
-                        "name": m.get("name", mid),
-                        "score": score,
-                        "context_length": m.get("context_length") or 0,
-                        "has_tools": has_tools,
-                        "supported_parameters": supported_params,
-                    }
-                )
-        free_models.sort(key=lambda x: x["score"], reverse=True)
-        if not free_models:
-            logger.warning("No free models found — skipping roster sync")
-        return free_models
-    except Exception as e:
-        logger.warning(f"Failed to fetch OpenRouter models: {e}")
-        return []
-
-
-def _get_router_output_dir() -> str:
-    """Helper to derive router working directory for JSON state files."""
-    if CONFIG_PATH:
-        d = os.path.dirname(CONFIG_PATH)
-        if d:
-            return d
-    return "/config/router_dir"
-
-
-def _atomic_save_json(path: str, data: dict) -> None:
-    """Helper for atomic JSON file writes to prevent race conditions during reads."""
-    _atomic_write_json_sync(path, data)
-
-
-def _save_free_models_roster(free_models: list[dict]) -> None:
-    """Persist the full sorted free model list so Ralph can try alternatives."""
-    import datetime as _dt
-
-    payload = {
-        "models": free_models,
-        "updated_at": _dt.datetime.now(_dt.UTC).isoformat().replace("+00:00", "Z"),
-        "count": len(free_models),
-    }
-    try:
-        path = os.path.join(_get_router_output_dir(), "free_models_roster.json")
-        _atomic_save_json(path, payload)
-    except Exception:
-        pass
-
-
-def _save_best_model_to_disk(best_model: dict) -> None:
-    """Persist the best free model to a JSON file Ralph can read."""
-    import datetime as _dt
-
-    payload = {**best_model, "updated_at": _dt.datetime.now(_dt.UTC).isoformat().replace("+00:00", "Z")}
-    try:
-        path = os.path.join(_get_router_output_dir(), "best_free_model.json")
-        _atomic_save_json(path, payload)
-    except Exception:
-        pass  # Non-critical — Ralph falls back gracefully
-
-
-async def get_best_free_model() -> dict:
-    """Return the best free model from the background-refreshed cache (issue #722).
-
-    Pure cache read — never calls OpenRouter, so the /dashboard gather can never
-    block on it. Serves last-known-good data; the hardcoded fallback is returned
-    only while the cache is still empty (first run before the background refresh
-    task's first completion).
-    """
-    if free_model_cache["data"]:
-        return free_model_cache["data"]
-    return dict(_FALLBACK_BEST_FREE_MODEL)
-
-
-async def _refresh_best_free_model() -> dict:
-    """Fetch free models from OpenRouter and update the cache + disk files (issue #722).
-
-    On timeout/error the last-known-good cache is kept and only ONE warning is
-    logged for the whole cycle (no per-dashboard-poll spam). The hardcoded
-    fallback is persisted to disk only when the cache is empty (e.g. first run).
-    """
-    free_models_data = await _fetch_openrouter_free_models()
-    if free_models_data:
-        all_free = [
-            {
-                "id": m["id"],
-                "name": m["name"],
-                "score": m["score"],
-                "context_length": m["context_length"],
-                "has_tools": m["has_tools"],
-            }
-            for m in free_models_data
-        ]
-        await asyncio.to_thread(_save_free_models_roster, all_free)
-
-        top = free_models_data[0]
-        best_model = {
-            "id": top["id"],
-            "name": top["name"],
-            "score": top["score"],
-            "context_length": top["context_length"],
-            "is_fallback": False,
-        }
-        free_model_cache["data"] = best_model
-        free_model_cache["last_fetched"] = time.time()
-        logger.info(f"🏆 Top free agentic model resolved: {best_model['id']} with score {best_model['score']}")
-        await asyncio.to_thread(_save_best_model_to_disk, best_model)
-        return best_model
-
-    if free_model_cache["data"]:
-        # The fetch failure itself was already logged once by _fetch_openrouter_free_models
-        logger.debug("Best free model refresh returned no models — serving last-known-good cache")
-        return free_model_cache["data"]
-
-    logger.warning("Best free model refresh returned no models and cache is empty — using hardcoded fallback")
-    await asyncio.to_thread(_save_best_model_to_disk, dict(_FALLBACK_BEST_FREE_MODEL))
-    return dict(_FALLBACK_BEST_FREE_MODEL)
-
-
-async def _periodic_best_free_model_refresh():
-    """Background task refreshing the best free model cache every 15 minutes (issue #722).
-
-    Fetches immediately at startup so /dashboard and Ralph get real data as soon
-    as possible, then repeats on the interval. Failures are logged at most once
-    per cycle by _refresh_best_free_model — never per dashboard poll.
-    """
-    while True:
-        try:
-            await _refresh_best_free_model()
-            await asyncio.sleep(FREE_MODEL_REFRESH_INTERVAL)
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logger.warning(f"Best free model refresh cycle error: {e}")
-            await asyncio.sleep(FREE_MODEL_REFRESH_INTERVAL)
-
-
 def get_pie_chart_gradient() -> str:
     """Computes a CSS conic-gradient representing the dynamic token distribution across developer tools."""
     total_tokens = sum(stats["tool_tokens"].values())
@@ -3221,12 +2580,7 @@ async def health():
 # Context windows the router accepts per model: the completion pre-screen in chat_completions
 # rejects a prompt whose estimate plus a 2048-token margin does not fit (HTTP 400) and clamps
 # max_tokens to what is left. Unlisted models get DEFAULT_ROUTER_CONTEXT_LIMIT. /v1/models never
-# advertises more than these: each agent-*-core group mixes the config.yaml bootstrap deployment
-# (local Qwen, 240,896) with the free OpenRouter roster (65,536 to 1,000,000 tokens), and LiteLLM
-# lists the widest *configured* max_input_tokens of a group, so the window it reports depends on
-# which deployment carries an explicit limit, not on what a request routed through here can use:
-# up to 1,048,576 (stealth/crouton-alpha's catalog window) while the roster sync wrote catalog
-# limits, 240,896 (the bootstrap) since #738 stopped that.
+# advertises more than these configured router limits.
 ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "local-llm": 262144,
     "local-llm-x570": 262144,
@@ -3242,17 +2596,9 @@ ROUTER_CONTEXT_LIMITS: dict[str, int] = {
     "local-classifier": 8192,
     "local-embed": 8192,
     "local-stt": 32768,
-    # agent-simple-core held 32K models when this was set; the smallest now is 65,536 (liquid/lfm-2.5).
-    "agent-simple-core": 32768,
-    "agent-medium-core": 262144,
-    "agent-complex-core": 262144,
-    "agent-reasoning-core": 262144,
-    "agent-advanced-core": 262144,
     "openrouter-auto": 2000000,
-    "openrouter-pareto-code": 2000000,
     "openrouter-auto-code": 2000000,
     "openrouter-muse-ember": 2000000,
-    "openrouter-deepseek-flash-latest": 2000000,
     "openrouter-gpt-6.2-sol": 1050000,
     "free-cloud-auto": 131072,
 }
@@ -3319,36 +2665,25 @@ async def proxy_models(request: Request = None):  # type: ignore[assignment]
                                 if isinstance(m_id, str):
                                     model_contexts[m_id] = ctx
 
-                    # Dynamic context discovery for routing models based on backend roster targets:
-                    auto_free_ctx = (
+                    # Dynamic context discovery for Switchyard routes based on local backend targets:
+                    switchyard_ctx = (
                         model_contexts.get("local-llm")
                         or model_contexts.get("x570-llm")
                         or model_contexts.get("gx10-llm")
                         or 262144
                     )
-                    # Inject llm-routing-* models at the top of the list.
+                    # Inject Switchyard routes at the top of the list.
                     routing_models = [
                         {
-                            "id": "llm-routing-auto-free",
+                            "id": route_id,
                             "object": "model",
                             "created": 0,
-                            "owned_by": "llm-routing",
-                            "context_length": auto_free_ctx,
-                            "max_input_tokens": auto_free_ctx,
-                            "max_tokens": auto_free_ctx,
-                        },
-                        *[
-                            {
-                                "id": route_id,
-                                "object": "model",
-                                "created": 0,
-                                "owned_by": "switchyard",
-                                "context_length": auto_free_ctx,
-                                "max_input_tokens": auto_free_ctx,
-                                "max_tokens": auto_free_ctx,
-                            }
-                            for route_id in SWITCHYARD_ROUTES
-                        ],
+                            "owned_by": "switchyard",
+                            "context_length": switchyard_ctx,
+                            "max_input_tokens": switchyard_ctx,
+                            "max_tokens": switchyard_ctx,
+                        }
+                        for route_id in SWITCHYARD_ROUTES
                     ]
                     for entry in reversed(routing_models):
                         data["data"].insert(0, entry)
@@ -3593,9 +2928,8 @@ def _resolve_key_alias(request: Request, model: Any) -> Any:
 async def responses_api(request: Request):
     """Handle incoming OpenAI Responses API requests (/v1/responses and /responses).
 
-    Proxies requests to LiteLLM's /v1/responses endpoint, performing triage classification
-    when an auto model (e.g. llm-routing-auto-free) is requested, while supporting direct models
-    (such as local-llm, local-llm-hass) with sticky QFN routing and tool/streaming executions.
+    Proxies requests to LiteLLM's /v1/responses endpoint for direct models
+    (defaulting to local-llm when omitted) with sticky QFN routing and tool/streaming executions.
     """
     # Enforce client authentication
     await _authenticate_client_request(request)
@@ -3607,12 +2941,8 @@ async def responses_api(request: Request):
 
     await sync_cooldowns_from_valkey()
 
-    client_model = _resolve_key_alias(request, body.get("model", "llm-routing-auto-free"))
+    client_model = _resolve_key_alias(request, body.get("model", "local-llm"))
     _enforce_key_model_access(request, client_model)
-
-    AUTO_MODELS = {
-        "llm-routing-auto-free",
-    }
 
     last_user_message = ""
     input_field = body.get("input")
@@ -3671,19 +3001,6 @@ async def responses_api(request: Request):
         triage_latency = 0.0
         was_cache_hit = False
         raw_classification = f"direct ({client_model})"
-        if client_model in AUTO_MODELS:
-            bypass_cache = request.headers.get("x-bypass-cache") == "true"
-            (
-                target_model,
-                triage_latency,
-                was_cache_hit,
-                raw_classification,
-            ) = await classify_request(
-                last_user_message,
-                bypass_cache=bypass_cache,
-                langfuse_trace_id=langfuse_trace_id,
-            )
-            logger.info(f"Responses API Triage decision: Routing to -> '{target_model}'")
 
         if parent_obs:
             try:
@@ -3958,32 +3275,6 @@ async def responses_api(request: Request):
             _prop_ctx = _close_prop_ctx(_prop_ctx)
 
 
-_last_roster_sync = 0.0
-_roster_sync_lock = asyncio.Lock()
-
-
-async def maybe_trigger_roster_sync(force: bool = False):
-    """Opportunistically refresh the OpenRouter roster if ratelimited or after TTL."""
-    global _last_roster_sync, free_model_cache
-    now = time.monotonic()
-    min_interval = 60.0 if force else 300.0
-    if now - _last_roster_sync < min_interval:
-        return
-
-    if _roster_sync_lock.locked():
-        return
-
-    async with _roster_sync_lock:
-        if time.monotonic() - _last_roster_sync < min_interval:
-            return
-        master_key = os.getenv("LITELLM_MASTER_KEY")
-        if master_key:
-            logger.info(f"Triggering opportunistic roster sync (force={force})")
-            _last_roster_sync = time.monotonic()
-            await sync_adaptive_router_roster(master_key)
-            free_model_cache["data"] = None
-
-
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     """Handle incoming OpenAI-compatible chat completions requests.
@@ -4031,11 +3322,7 @@ async def chat_completions(request: Request):
             last_user_message = str(content)
             break
 
-    AUTO_MODELS = {
-        "llm-routing-auto-free",
-    }
-
-    client_model = _resolve_key_alias(request, body.get("model", "llm-routing-auto-free"))
+    client_model = _resolve_key_alias(request, body.get("model", "route/auto"))
     _enforce_key_model_access(request, client_model)
 
     # Extract or synthesize session_id and user_id for Langfuse tracing
@@ -4057,21 +3344,7 @@ async def chat_completions(request: Request):
         _non_streaming_finalized = False
         switchyard_headers: dict[str, str] | None = None
         switchyard_meta: dict[str, Any] = {}
-        if client_model in AUTO_MODELS:
-            # Full pipeline: classify → route to best tier
-            bypass_cache = request.headers.get("x-bypass-cache") == "true"
-            (
-                target_model,
-                triage_latency,
-                was_cache_hit,
-                raw_classification,
-            ) = await classify_request(
-                last_user_message,
-                bypass_cache=bypass_cache,
-                langfuse_trace_id=langfuse_trace_id,
-            )
-            logger.info(f"Triage decision (auto/gated): Routing to -> '{target_model}'")
-        elif client_model in SWITCHYARD_ROUTES:
+        if client_model in SWITCHYARD_ROUTES:
             sw_start = time.monotonic()
             sw_headers_dict = dict(request.headers)
             sw_lan_only = is_lan_only_request(sw_headers_dict, body)
@@ -4102,29 +3375,18 @@ async def chat_completions(request: Request):
                 f"algo={sw_decision.algorithm} lan_only={sw_decision.lan_only}"
             )
         else:
-            # Direct routing: client requested a specific model (DB model, alias, or tier), forward directly to LiteLLM
+            # Direct routing: client requested a specific model (DB model or alias), forward directly to LiteLLM
             target_model = client_model
             triage_latency = 0.0
             was_cache_hit = False
             raw_classification = f"direct ({client_model})"
-            logger.info(f"Direct routing: Client requested '{client_model}', skipping classifier")
+            logger.info(f"Direct routing: Client requested '{client_model}', skipping Switchyard")
 
         # Update in-memory statistics
         stats["total_requests"] += 1
         stats["last_triage_decision"] = target_model
         stats["total_triage_time_ms"] += triage_latency
         stats["avg_triage_latency_ms"] = stats["total_triage_time_ms"] / stats["total_requests"]
-
-        if target_model == "agent-simple-core":
-            stats["simple_requests"] = stats.get("simple_requests", 0) + 1
-        elif target_model == "agent-medium-core":
-            stats["medium_requests"] = stats.get("medium_requests", 0) + 1
-        elif target_model == "agent-complex-core":
-            stats["complex_requests"] = stats.get("complex_requests", 0) + 1
-        elif target_model == "agent-reasoning-core":
-            stats["reasoning_requests"] = stats.get("reasoning_requests", 0) + 1
-        elif target_model == "agent-advanced-core":
-            stats["advanced_requests"] = stats.get("advanced_requests", 0) + 1
         await save_persisted_stats()
 
         # Update the parent Langfuse observation with classification results
@@ -4141,8 +3403,6 @@ async def chat_completions(request: Request):
                     update_meta["user_id"] = _trace_user_id
                 if switchyard_meta:
                     update_meta.update(switchyard_meta)
-                if target_model == "openrouter-pareto-code":
-                    update_meta["pareto_min_coding_score"] = resolve_pareto_config_from_env()["min_coding_score"]
                 parent_obs.update(
                     output={"tier": target_model, "raw": raw_classification},
                     metadata=update_meta,
@@ -4186,22 +3446,15 @@ async def chat_completions(request: Request):
                 logger.info(f"Proxying to LiteLLM as model={model_name}")
 
                 # --- Langfuse child span: LiteLLM proxy ---
-                pareto_min_coding_score: float | None = None
-                if model_name == "openrouter-pareto-code":
-                    pareto_min_coding_score = resolve_pareto_config_from_env()["min_coding_score"]
-
                 if langfuse_trace_id:
                     lf_litellm = get_langfuse()
                     if lf_litellm:
                         try:
-                            span_meta: dict[str, Any] = {"model": model_name}
-                            if pareto_min_coding_score is not None:
-                                span_meta["pareto_min_coding_score"] = pareto_min_coding_score
                             litellm_span_obj = lf_litellm.start_observation(
                                 trace_context={"trace_id": langfuse_trace_id},
                                 name="litellm-proxy",
                                 input=model_name,
-                                metadata=span_meta,
+                                metadata={"model": model_name},
                                 level="DEFAULT",
                             )
                         except Exception:
@@ -4261,7 +3514,6 @@ async def chat_completions(request: Request):
                     model_name=model_name,
                     session_id=_trace_session_id,
                     user_id=_trace_user_id,
-                    pareto_min_coding_score=pareto_min_coding_score,
                     proxy_headers=proxy_headers,
                 )
 
@@ -4365,10 +3617,6 @@ async def chat_completions(request: Request):
                                 )
                                 finalized = True
                             except Exception as ex:
-                                if hasattr(ex, "status_code") and ex.status_code == 429:
-                                    if model_name.startswith("agent-"):
-                                        await maybe_trigger_roster_sync(force=True)
-
                                 logger.error(f"Stream error: {ex}")
                                 if on_stream_error is not None:
                                     on_stream_error()
@@ -4419,8 +3667,6 @@ async def chat_completions(request: Request):
                             output={"status": r.status_code, "error": "litellm_stream_failed"},
                             metadata={"status": "failed"},
                         )
-                        if r.status_code == 429 and model_name.startswith("agent-"):
-                            await maybe_trigger_roster_sync(force=True)
                         raise HTTPException(
                             status_code=r.status_code,
                             detail="LiteLLM upstream request failed",
@@ -4506,8 +3752,6 @@ async def chat_completions(request: Request):
                             output={"status": response.status_code, "error": "litellm_upstream_failed"},
                             metadata={"status": "failed"},
                         )
-                        if response.status_code == 429 and model_name.startswith("agent-"):
-                            await maybe_trigger_roster_sync(force=True)
                         raise HTTPException(
                             status_code=response.status_code,
                             detail="LiteLLM upstream request failed",
@@ -4662,10 +3906,6 @@ async def get_dashboard_data():
         return_exceptions=True,
     )
 
-    # Issue #722: serve the best free model from the background-refreshed cache —
-    # never fetched inline, so /dashboard can never block on OpenRouter.
-    best_free_model = await get_best_free_model()
-
     # Coerce exceptions to safe defaults if any task failed/timed out, and log failures
     if isinstance(valkey_status, Exception):
         logger.warning(f"Valkey health check failed: {valkey_status}")
@@ -4695,39 +3935,7 @@ async def get_dashboard_data():
         logger.warning(f"Failed to fetch llama.cpp metrics: {llamacpp}")
         llamacpp = {"models": [], "slots": [], "build": "unknown"}
 
-    # 3. Calculative metrics — 5-tier triage table
-    tier_data = [
-        {
-            "tier": "agent-simple-core",
-            "count": stats.get("simple_requests", 0),
-            "color": "#34d399",
-        },
-        {
-            "tier": "agent-medium-core",
-            "count": stats.get("medium_requests", 0),
-            "color": "#fbbf24",
-        },
-        {
-            "tier": "agent-complex-core",
-            "count": stats.get("complex_requests", 0),
-            "color": "#a78bfa",
-        },
-        {
-            "tier": "agent-reasoning-core",
-            "count": stats.get("reasoning_requests", 0),
-            "color": "#60a5fa",
-        },
-        {
-            "tier": "agent-advanced-core",
-            "count": stats.get("advanced_requests", 0),
-            "color": "#f472b6",
-        },
-    ]
-    total_tier = sum(t["count"] for t in tier_data)
-    for t in tier_data:
-        t["ratio"] = (t["count"] / total_tier * 100.0) if total_tier > 0 else 0.0
-
-    # 4. Generate dynamic conic-gradient CSS background for the Pie Chart
+    # 3. Generate dynamic conic-gradient CSS background for the Pie Chart
     pie_gradient = get_pie_chart_gradient()
     total_tool_tokens = sum(stats["tool_tokens"].values())
     max_tool_val = (
@@ -4776,72 +3984,12 @@ async def get_dashboard_data():
     c_tokens = stats.get("completion_tokens", 0)
     t_tokens = p_tokens + c_tokens
 
-    # 11. Free Model Roster Table
-    roster_path = "/config/router_dir/free_models_roster.json"
-    roster_table_html = ""
-    try:
-        if os.path.exists(roster_path):
-            async with aiofiles.open(roster_path, "r", encoding="utf-8") as f:
-                roster_content = await f.read()
-                roster_data = orjson.loads(roster_content)
-
-            import html as html_lib
-
-            rows = ""
-            for m in roster_data.get("models", []):
-                mid = m.get("id", "")
-                mname = m.get("name", mid)
-                escaped_name = html_lib.escape(str(mname))
-                escaped_id = html_lib.escape(str(mid))
-
-                active_tiers = []
-                for tier, models in _registered_free_models.items():
-                    if mid in models:
-                        active_tiers.append(tier.replace("agent-", "").replace("-core", ""))
-
-                status_label = (
-                    f"<span style='color:#34d399;'>Active ({', '.join(active_tiers)})</span>"
-                    if active_tiers
-                    else "<span style='opacity:0.5;'>Excluded</span>"
-                )
-                tool_icon = "🛠️" if m.get("has_tools", True) else "❌"
-                score_val = m.get("score", 0.0)
-                ctx_val = m.get("context_length", 0) // 1000
-
-                rows += f"""
-                <tr style="border-bottom:1px solid rgba(255,255,255,0.04);">
-                    <td style="padding:10px 8px;font-size:12px;font-weight:600;">{escaped_name}<br><span style="font-size:10px;opacity:0.4;font-family:monospace;">{escaped_id}</span></td>
-                    <td style="padding:10px 8px;text-align:center;font-weight:bold;color:#fbbf24;">{score_val:.1f}</td>
-                    <td style="padding:10px 8px;text-align:center;opacity:0.7;font-size:11px;">{ctx_val}k</td>
-                    <td style="padding:10px 8px;text-align:center;">{tool_icon}</td>
-                    <td style="padding:10px 8px;text-align:right;font-size:11px;">{status_label}</td>
-                </tr>
-                """
-            roster_table_html = f"""
-            <table style="width:100%;border-collapse:collapse;">
-                <thead>
-                    <tr style="opacity:0.5;font-size:10px;text-transform:uppercase;border-bottom:1px solid rgba(255,255,255,0.1);">
-                        <th style="padding:8px;text-align:left;">Model</th>
-                        <th style="padding:8px;">Score</th>
-                        <th style="padding:8px;">Ctx</th>
-                        <th style="padding:8px;">Tools</th>
-                        <th style="padding:8px;text-align:right;">Status</th>
-                    </tr>
-                </thead>
-                <tbody>{rows}</tbody>
-            </table>
-            """
-    except Exception as e:
-        roster_table_html = f"<div style='opacity:0.5;padding:10px;'>Error loading roster: {e}</div>"
     return {
-        "roster_table_html": roster_table_html,
         "valkey_status": valkey_status,
         "litellm_status": litellm_status,
         "llama_server_status": llama_server_status,
         "langfuse_status": langfuse_status,
         "oauth_status": oauth_status,
-        "best_free_model": best_free_model,
-        "tier_data": tier_data,
         "pie_gradient": pie_gradient,
         "total_tool_tokens": total_tool_tokens,
         "tool_tokens": tool_tokens,
@@ -4870,7 +4018,6 @@ async def get_dashboard_stats(request: Request):
     # Render partials using Jinja2
     context = {"request": request, "data": data}
     oauth_banner_html = templates.get_template("partials/oauth_banner.html").render(context)
-    tier_table_html = templates.get_template("partials/tier_table.html").render(context)
     pie_legend_html = templates.get_template("partials/pie_legend.html").render(context)
     tool_tokens_html = templates.get_template("partials/tool_tokens.html").render(context)
     routing_legend_html = templates.get_template("partials/routing_legend.html").render(context)
@@ -4881,7 +4028,6 @@ async def get_dashboard_stats(request: Request):
 
     # Return data with the pre-computed HTML for JS
     data["oauth_banner_html"] = oauth_banner_html
-    data["tier_table_html"] = tier_table_html
     data["pie_legend_html"] = pie_legend_html
     data["tool_tokens_html"] = tool_tokens_html
     data["routing_legend_html"] = routing_legend_html

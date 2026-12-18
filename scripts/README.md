@@ -73,9 +73,8 @@ The test suite lives under `tests/` and `router/tests/`. Key suites include:
 - **`tests/test_classifier_accuracy.py`**: Accuracy evaluation suite covering 25 system prompts.
 - **`router/tests/test_switchyard_engine.py`**: Unit tests for Switchyard `v0.4.0` routes (`route/stage-coding`, `route/plan-execute`, `route/auto`, `route/free-overflow`), `POST /v1/decisions`, and fail-closed `X-Lan-Only` / `metadata.lan_only` enforcement.
 - **`tests/test_sticky_qfn.py`**: Validates Sticky QFN Valkey session pinning, overflow to `gx10-llm`, failover cooldowns, and `/v1/responses` coverage.
-- **`tests/test_agy_fallback_policy.py`**: Enforces zero cloud fallback on `local-llm*` / `x570-llm*` / `gx10-llm*`, absence of retired `agy*` routes, and absence of static `x570-llm` inside `agent-*-core` cascades.
-- **`router/tests/test_routing_behavior.py`**: Validates classifier truncation, Switchyard headers, and routing fallback behavior.
-- **`scripts/verification/verify_reasoning_tiers.py`**: Sends prompts across all 5 triage tiers and validates routing to the expected model.
+- **`tests/test_agy_fallback_policy.py`**: Enforces zero cloud fallback on `local-llm*` / `x570-llm*` / `gx10-llm*` and absence of retired `agy*` / `agent-*-core` / legacy OpenRouter routes.
+- **`router/tests/test_routing_behavior.py`**: Validates Switchyard headers, model catalog normalization, and routing fallback behavior.
 
 ### Performance & Monitoring Tests
 - **`tests/test_stream_latency.py`**: Measures Time-To-First-Token (TTFT) and token generation speed.

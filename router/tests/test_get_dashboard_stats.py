@@ -32,7 +32,6 @@ async def test_get_dashboard_stats():
         # Assert templates.get_template was called for each partial
         expected_partials = [
             "partials/oauth_banner.html",
-            "partials/tier_table.html",
             "partials/pie_legend.html",
             "partials/tool_tokens.html",
             "partials/routing_legend.html",
@@ -54,7 +53,7 @@ async def test_get_dashboard_stats():
         # Assert result contains the original data and the HTML keys
         assert result["key"] == "value"
         assert result["oauth_banner_html"] == "<div>Mocked HTML</div>"
-        assert result["tier_table_html"] == "<div>Mocked HTML</div>"
+        assert "tier_table_html" not in result
         assert result["pie_legend_html"] == "<div>Mocked HTML</div>"
         assert result["tool_tokens_html"] == "<div>Mocked HTML</div>"
         assert result["routing_legend_html"] == "<div>Mocked HTML</div>"

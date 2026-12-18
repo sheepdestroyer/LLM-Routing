@@ -174,6 +174,20 @@ def test_deprecated_model_names_include_retired_agy_models():
     assert expected_retired <= set(DEPRECATED_MODEL_NAMES)
 
 
+def test_deprecated_model_names_include_retired_legacy_tier_and_openrouter_models():
+    expected_retired = {
+        "agent-simple-core",
+        "agent-medium-core",
+        "agent-complex-core",
+        "agent-reasoning-core",
+        "agent-advanced-core",
+        "llm-routing-auto-free",
+        "openrouter-pareto-code",
+        "openrouter-deepseek-flash-latest",
+    }
+    assert expected_retired <= set(DEPRECATED_MODEL_NAMES)
+
+
 def test_build_model_suites(sync_engine):
     x570 = sync_engine.build_x570_models()
     assert {m["model_name"] for m in x570} == {
@@ -238,14 +252,12 @@ def test_build_model_suites(sync_engine):
 
     openrouter = sync_engine.build_openrouter_models()
     openrouter_names = {m["model_name"] for m in openrouter}
-    assert {
+    assert openrouter_names == {
         "openrouter-auto",
-        "openrouter-pareto-code",
         "openrouter-auto-code",
         "openrouter-muse-ember",
-        "openrouter-deepseek-flash-latest",
         "openrouter-gpt-6.2-sol",
-    } <= openrouter_names
+    }
 
     aliases = sync_engine.build_legacy_aliases()
     assert aliases == []
