@@ -1149,6 +1149,7 @@ async def _backfill_openrouter_generation_telemetry(
         except ValueError:
             settle_delay = 5.0
         client = get_http_client()
+        resp_json: Any = None
         for attempt in range(4):
             wait_s = settle_delay * (attempt + 1)
             if wait_s > 0.0:
@@ -1160,11 +1161,15 @@ async def _backfill_openrouter_generation_telemetry(
                 timeout=8.0,
             )
             if resp.status_code == 200:
+                resp_json = resp.json()
                 break
-            if resp.status_code != 404 or attempt == 3:
+            if resp.status_code != 404:
                 logger.debug("OpenRouter generation lookup %s returned HTTP %s", generation_id, resp.status_code)
                 return
-        served_model, provider_name, billed_cost = _parse_openrouter_generation_record(resp.json())
+        if resp_json is None:
+            logger.debug("OpenRouter generation lookup %s still HTTP 404 after retries", generation_id)
+            return
+        served_model, provider_name, billed_cost = _parse_openrouter_generation_record(resp_json)
         if billed_cost is None and served_model is None:
             return
         lf = get_langfuse()
