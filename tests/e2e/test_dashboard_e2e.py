@@ -5,21 +5,19 @@ from playwright.async_api import Page, expect
 
 @pytest.mark.anyio
 async def test_dashboard_title_and_layout(page: Page, base_url: str):
-    """Verify that the dashboard loads successfully with proper title, structure, and widgets."""
+    """Verify that the revamped Control Center loads with title, structure, and widgets."""
     await page.goto(f"{base_url}/dashboard")
 
     # Title check
-    await expect(page).to_have_title("LLM Triage Gateway - Control Center")
+    await expect(page).to_have_title("LLM-Routing — Control Center")
 
     # Header check
     header = page.locator("header")
-    await expect(header.locator(".logo-text")).to_contain_text("Antigravity Gateway")
-    await expect(header.locator(".dashboard-title")).to_contain_text("System Control Center")
+    await expect(header.locator(".logo-text")).to_contain_text("LLM-Routing")
+    await expect(header.locator(".dashboard-title")).to_contain_text("Control Center")
 
-    # Dataset Visualizer navigation link check
-    vis_link = page.locator("#visualizer-link")
-    await expect(vis_link).to_be_visible()
-    await expect(vis_link).to_contain_text("Dataset Visualizer")
+    # Dead visualizer header link should not be shown on /dashboard
+    assert await page.locator("#visualizer-link").count() == 0
 
     # System Health Map services check
     service_names = await page.locator(".service-name").all_text_contents()
@@ -27,8 +25,14 @@ async def test_dashboard_title_and_layout(page: Page, base_url: str):
         "Triage Router",
         "LiteLLM Proxy",
         "Valkey Cache",
-        "Llama-Server",
         "Langfuse Traces",
+        "x570-llm",
+        "gx10-llm",
+        "local-embed",
+        "local-classifier",
+        "local-stt",
+        "FreeLLMAPI",
+        "Hindsight",
     ]
     for s in expected_services:
         assert any(s in name for name in service_names), f"Missing service {s} in health map"
@@ -36,112 +40,99 @@ async def test_dashboard_title_and_layout(page: Page, base_url: str):
     # Metric card labels
     metric_labels = await page.locator(".metric-label").all_text_contents()
     assert any("Total API Calls" in label for label in metric_labels)
-    assert any("Last Triage Split" in label for label in metric_labels)
-    assert any("Avg Triage Time" in label for label in metric_labels)
+    assert any("Last Selected Target" in label for label in metric_labels)
+    assert any("Avg Decision Time" in label for label in metric_labels)
     assert any("Avg Proxy Time" in label for label in metric_labels)
-    assert any("Triage Cache Hits" in label for label in metric_labels)
+    assert any("Local Route Share" in label for label in metric_labels)
 
-    # Token usage tracker card
+    # Token usage strip
     await expect(page.locator("#p-tokens")).to_be_visible()
     await expect(page.locator("#c-tokens")).to_be_visible()
     await expect(page.locator("#t-tokens")).to_be_visible()
 
+    # Core telemetry cards
+    await expect(page.locator("#switchyard-routes-container")).to_be_visible()
+    await expect(page.locator("#local-pool-container")).to_be_visible()
+    await expect(page.locator("#recent-activity-container")).to_be_visible()
+    await expect(page.locator("#cost-quota-container")).to_be_visible()
+
     # Footer verification
     footer = page.locator("footer")
-    await expect(footer).to_contain_text("LLM Triage Gateway Control Center")
+    await expect(footer).to_contain_text("LLM-Routing Control Center")
 
 
 @pytest.mark.anyio
 async def test_dashboard_live_polling_dom_updates(page: Page, base_url: str):
-    """Test that periodic stats polling dynamically updates DOM metrics and status badges."""
+    """Test that periodic stats polling dynamically updates DOM metrics and rendered partials."""
     mock_stats = {
         "litellm_status": True,
         "valkey_status": True,
         "llama_server_status": True,
         "langfuse_status": True,
         "total_requests": 8844,
-        "last_triage_decision": "local-llm",
+        "last_triage_decision": "openrouter-auto-code",
         "avg_triage_latency_ms": 14.2,
         "avg_proxy_latency_ms": 38.5,
-        "cache_hits": 512,
         "p_tokens": 120500,
         "c_tokens": 84200,
         "t_tokens": 204700,
-        "oauth_banner_html": "<div class='oauth-banner-valid'>OAuth Token Active</div>",
-        "pie_legend_html": "<div class='mock-legend'>Legend Data</div>",
-        "routing_legend_html": "<div class='mock-routing'>Routing Data</div>",
-        "tool_tokens_html": "<div class='mock-tools'>Tool Tokens</div>",
-        "timeline_html": "<div class='mock-timeline'>Timeline Activity</div>",
-        "goose_html": "<div class='mock-goose'>Active Goose Session #1</div>",
-        "llamacpp_models_html": "<div class='mock-models'>Model: gemma-4b</div>",
-        "llamacpp_slots_html": "<div class='mock-slots'>Slot: Idle</div>",
-        "llamacpp_build": "3499",
-        "pie_gradient": "background: conic-gradient(#34d399 0% 100%);",
-        "routing_gradient": "background: conic-gradient(#818cf8 0% 100%);",
+        "switchyard": {"local_pct": 82.5},
+        "switchyard_auto_base_threshold": 0.72,
+        "switchyard_threshold_source": "valkey",
+        "switchyard_routes_html": "<div class='mock-sy'>Switchyard Updated</div>",
+        "local_pool_html": "<div class='mock-pool'>Pool Updated</div>",
+        "recent_activity_html": "<div class='mock-activity'>Activity Updated</div>",
+        "health_map_html": (
+            "<span id='litellm-status' class='badge badge-online'>Online</span>"
+            "<span id='valkey-status' class='badge badge-online'>Online</span>"
+            "<span id='x570-llm-status' class='badge badge-online'>Online</span>"
+        ),
+        "cost_quota_html": "<div class='mock-cost'>Spend Updated</div>",
     }
 
-    async def handle_stats_route(route):
-        await route.fulfill(
-            status=200,
-            content_type="application/json",
-            json=mock_stats,
-        )
-
-    await page.route("**/api/dashboard-stats*", handle_stats_route)
+    await page.route(
+        "**/api/dashboard-stats*",
+        lambda route: route.fulfill(status=200, content_type="application/json", json=mock_stats),
+    )
 
     await page.goto(f"{base_url}/dashboard")
-
-    # Manually invoke refreshStats() or wait for DOM population
     await page.evaluate("refreshStats()")
 
-    # Verify updated values in DOM
     await expect(page.locator("#total-requests")).to_have_text("8844")
-    await expect(page.locator("#last-triage-decision")).to_have_text("local-llm")
+    await expect(page.locator("#last-triage-decision")).to_have_text("openrouter-auto-code")
     await expect(page.locator("#avg-triage-latency")).to_have_text("14.2 ms")
     await expect(page.locator("#avg-proxy-latency")).to_have_text("38.5 ms")
-    await expect(page.locator("#cache-hits")).to_have_text("512")
+    await expect(page.locator("#local-share-pct")).to_have_text("82.5%")
 
     await expect(page.locator("#p-tokens")).to_have_text("120,500")
     await expect(page.locator("#c-tokens")).to_have_text("84,200")
     await expect(page.locator("#t-tokens")).to_have_text("204,700")
 
-    # Status badges
+    await expect(page.locator("#switchyard-routes-container")).to_contain_text("Switchyard Updated")
+    await expect(page.locator("#local-pool-container")).to_contain_text("Pool Updated")
+    await expect(page.locator("#recent-activity-container")).to_contain_text("Activity Updated")
+    await expect(page.locator("#cost-quota-container")).to_contain_text("Spend Updated")
     await expect(page.locator("#litellm-status")).to_have_class(re.compile(r"badge-online"))
-    await expect(page.locator("#valkey-status")).to_have_class(re.compile(r"badge-online"))
-    await expect(page.locator("#llama-server-status")).to_have_class(re.compile(r"badge-online"))
-    await expect(page.locator("#langfuse-status")).to_have_class(re.compile(r"badge-online"))
-
-    # Llama build
-    await expect(page.locator("#llamacpp-build")).to_have_text("build 3499")
+    await expect(page.locator("#x570-llm-status")).to_have_class(re.compile(r"badge-online"))
 
 
 @pytest.mark.anyio
 async def test_dashboard_offline_service_status_badges(page: Page, base_url: str):
-    """Test that offline services reflect badge-offline classes and Offline text."""
+    """Test that offline services render badge-offline classes and Offline text."""
     mock_stats = {
-        "litellm_status": False,
-        "valkey_status": False,
-        "llama_server_status": False,
-        "langfuse_status": False,
         "total_requests": 0,
         "last_triage_decision": "None",
         "avg_triage_latency_ms": 0.0,
         "avg_proxy_latency_ms": 0.0,
-        "cache_hits": 0,
         "p_tokens": 0,
         "c_tokens": 0,
         "t_tokens": 0,
-        "oauth_banner_html": "",
-        "pie_legend_html": "",
-        "routing_legend_html": "",
-        "tool_tokens_html": "",
-        "timeline_html": "",
-        "goose_html": "",
-        "llamacpp_models_html": "",
-        "llamacpp_slots_html": "",
-        "llamacpp_build": "unknown",
-        "pie_gradient": "",
-        "routing_gradient": "",
+        "health_map_html": (
+            "<span id='litellm-status' class='badge badge-offline'>Offline</span>"
+            "<span id='valkey-status' class='badge badge-offline'>Offline</span>"
+            "<span id='x570-llm-status' class='badge badge-offline'>Offline</span>"
+            "<span id='langfuse-status' class='badge badge-offline'>Offline</span>"
+        ),
     }
 
     await page.route(
@@ -152,60 +143,9 @@ async def test_dashboard_offline_service_status_badges(page: Page, base_url: str
     await page.goto(f"{base_url}/dashboard")
     await page.evaluate("refreshStats()")
 
-    await expect(page.locator("#litellm-status")).to_have_class(re.compile(r"badge-offline"))
-    await expect(page.locator("#litellm-status")).to_contain_text("Offline")
-
-    await expect(page.locator("#valkey-status")).to_have_class(re.compile(r"badge-offline"))
-    await expect(page.locator("#valkey-status")).to_contain_text("Offline")
-
-    await expect(page.locator("#llama-server-status")).to_have_class(re.compile(r"badge-offline"))
-    await expect(page.locator("#llama-server-status")).to_contain_text("Offline")
-
-    await expect(page.locator("#langfuse-status")).to_have_class(re.compile(r"badge-offline"))
-    await expect(page.locator("#langfuse-status")).to_contain_text("Offline")
-
-
-@pytest.mark.anyio
-async def test_dashboard_pie_chart_gradients(page: Page, base_url: str):
-    """Test that pie charts update their styles when gradients are received."""
-    mock_stats = {
-        "litellm_status": True,
-        "valkey_status": True,
-        "llama_server_status": True,
-        "langfuse_status": True,
-        "total_requests": 10,
-        "last_triage_decision": "local-llm",
-        "avg_triage_latency_ms": 5.0,
-        "avg_proxy_latency_ms": 10.0,
-        "cache_hits": 2,
-        "p_tokens": 100,
-        "c_tokens": 50,
-        "t_tokens": 150,
-        "oauth_banner_html": "",
-        "pie_legend_html": "",
-        "routing_legend_html": "",
-        "tool_tokens_html": "",
-        "timeline_html": "",
-        "goose_html": "",
-        "llamacpp_models_html": "",
-        "llamacpp_slots_html": "",
-        "llamacpp_build": "3500",
-        "pie_gradient": "background: conic-gradient(rgb(52, 211, 153) 0%, rgb(52, 211, 153) 100%);",
-        "routing_gradient": "background: conic-gradient(rgb(129, 140, 248) 0%, rgb(129, 140, 248) 100%);",
-    }
-
-    await page.route(
-        "**/api/dashboard-stats*",
-        lambda route: route.fulfill(status=200, content_type="application/json", json=mock_stats),
-    )
-
-    await page.goto(f"{base_url}/dashboard")
-    await page.evaluate("refreshStats()")
-
-    tool_pie = page.locator("#tool-token-pie-chart")
-    await expect(tool_pie).to_be_visible()
-    style = (await tool_pie.get_attribute("style")) or ""
-    assert "conic-gradient" in style
+    for badge_id in ("#litellm-status", "#valkey-status", "#x570-llm-status", "#langfuse-status"):
+        await expect(page.locator(badge_id)).to_have_class(re.compile(r"badge-offline"))
+        await expect(page.locator(badge_id)).to_contain_text("Offline")
 
 
 @pytest.mark.anyio
@@ -214,7 +154,7 @@ async def test_dashboard_quick_links_accessibility_and_security(page: Page, base
     await page.goto(f"{base_url}/dashboard")
 
     links = await page.locator(".status-container .btn-group a").all()
-    assert len(links) >= 3, "Expected at least 3 console quick links"
+    assert len(links) >= 6, "Expected 6 active console quick links"
 
     for link in links:
         target = await link.get_attribute("target")
@@ -231,11 +171,11 @@ async def test_dashboard_quick_links_accessibility_and_security(page: Page, base
 
 @pytest.mark.anyio
 async def test_dashboard_responsive_mobile_viewport(page: Page, base_url: str):
-    """Verify that the dashboard renders without critical errors on mobile screens."""
+    """Verify that the dashboard renders cleanly on narrow mobile viewports."""
     await page.set_viewport_size({"width": 375, "height": 667})
     await page.goto(f"{base_url}/dashboard")
 
-    # Ensure main container and metrics are still visible
     await expect(page.locator("header")).to_be_visible()
     await expect(page.locator(".metrics-grid")).to_be_visible()
+    await expect(page.locator(".table-wrapper")).to_be_visible()
     await expect(page.locator("footer")).to_be_visible()

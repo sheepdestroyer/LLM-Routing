@@ -1,0 +1,51 @@
+{% set rows = data.recent_activity|default([]) %}
+<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="recent-activity-title">
+    <table class="activity-table">
+        <thead>
+            <tr>
+                <th scope="col">Time</th>
+                <th scope="col">Client</th>
+                <th scope="col">Route → Served Model</th>
+                <th scope="col" class="num">Latency</th>
+                <th scope="col" class="num">Tokens</th>
+                <th scope="col" class="num">Cost</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for item in rows %}
+            <tr>
+                <td data-label="Time" class="mono-dim">{{ item.ts }}</td>
+                <td data-label="Client"><span class="client-tag">{{ item.client }}</span></td>
+                <td data-label="Route → Served">
+                    <div class="route-flow">
+                        <code class="chip chip-route">{{ item.requested_model }}</code>
+                        <span class="arrow">→</span>
+                        <code class="chip {% if item.served_model.startswith(('local-', 'x570-', 'gx10-')) %}chip-local{% else %}chip-cloud{% endif %}">{{ item.served_model }}</code>
+                        {% if item.routed_model and item.routed_model != item.served_model and item.routed_model != item.requested_model %}
+                        <span class="mono-dim">via {{ item.routed_model }}</span>
+                        {% endif %}
+                        {% if item.lan_only %}
+                        <span class="chip chip-lan">LAN</span>
+                        {% endif %}
+                    </div>
+                </td>
+                <td data-label="Latency" class="num mono-val">{{ "{:,}".format(item.latency_ms) }} ms</td>
+                <td data-label="Tokens" class="num mono-val">{{ "{:,}".format(item.tokens) }}</td>
+                <td data-label="Cost" class="num mono-val">
+                    {% if item.cost_usd is not none and item.cost_usd > 0 %}
+                    <span class="text-amber">${{ "%.4f"|format(item.cost_usd) }}</span>
+                    {% elif item.cost_usd == 0 %}
+                    <span class="text-emerald">$0.00</span>
+                    {% else %}
+                    <span class="mono-dim">—</span>
+                    {% endif %}
+                </td>
+            </tr>
+            {% else %}
+            <tr class="empty-row">
+                <td colspan="6">No completed requests recorded yet in this window.</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>

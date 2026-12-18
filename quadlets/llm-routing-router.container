@@ -44,11 +44,12 @@ Environment=LITELLM_PORT=LITELLM_PORT_PLACEHOLDER
 Environment=VALKEY_CACHE_PORT=VALKEY_CACHE_PORT_PLACEHOLDER
 Environment=ROUTER_PORT=ROUTER_PORT_PLACEHOLDER
 Environment=LANGFUSE_WEB_PORT=LANGFUSE_WEB_PORT_PLACEHOLDER
+Environment=GOOGLE_ULTRA_QUOTA_LOG=/config/google-ultra-quota/quota.jsonl
 Environment=LOG_LEVEL=info
 Volume=DATA_ROOT_PLACEHOLDER/router-rendered:/config/router_dir
 Volume=DATA_ROOT_PLACEHOLDER/litellm-rendered:/config/litellm_dir
 Volume=DATA_ROOT_PLACEHOLDER/datasets:/app/data
-Volume=HOME_PLACEHOLDER/.local/share/goose:/config/goose_sessions
+Volume=HOME_PLACEHOLDER/.local/state/google-ultra-quota:/config/google-ultra-quota:ro,z
 Volume=EFFECTIVE_ENV_FILE_PLACEHOLDER:/config/.env
 HealthCmd=python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:ROUTER_PORT_PLACEHOLDER/metrics', timeout=3)"
 HealthInterval=15s

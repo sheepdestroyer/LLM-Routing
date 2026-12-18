@@ -1,0 +1,68 @@
+{% set spend = data.openrouter_spend|default({}) %}
+{% set quota = data.google_ultra_quota|default({}) %}
+{% set allowed = spend.allowed_models|default(data.openrouter_allowed_models|default([])) %}
+
+<div class="quota-block">
+    <div class="quota-head">
+        <span class="quota-title">OpenRouter Monthly Guardrail</span>
+        {% if spend.available %}
+        <span class="mono-val">
+            ${{ "%.2f"|format(spend.monthly_usd|default(0.0)) }} / ${{ "%.0f"|format(spend.monthly_budget_usd|default(10.0)) }}
+            {% if spend.stale %}<span class="mono-dim">(cached)</span>{% endif %}
+        </span>
+        {% else %}
+        <span class="mono-dim">Cap ${{ "%.0f"|format(spend.monthly_budget_usd|default(10.0)) }}/mo</span>
+        {% endif %}
+    </div>
+    {% set pct = spend.monthly_pct|default(0.0) %}
+    <div class="meter-track">
+        <div class="meter-fill {% if pct >= 90 %}meter-rose{% elif pct >= 70 %}meter-amber{% else %}meter-emerald{% endif %}" style="width: {{ '%.1f'|format([pct, 100.0]|min) }}%;"></div>
+    </div>
+    {% if spend.available %}
+    <div class="quota-sub-grid">
+        <div><span class="quota-k">Today</span><span class="mono-val">${{ "%.4f"|format(spend.daily_usd|default(0.0)) }}</span></div>
+        <div><span class="quota-k">7d</span><span class="mono-val">${{ "%.4f"|format(spend.weekly_usd|default(0.0)) }}</span></div>
+        <div><span class="quota-k">Used</span><span class="mono-val">{{ "%.1f"|format(pct) }}%</span></div>
+        {% if spend.limit_remaining_usd is not none %}
+        <div><span class="quota-k">Key Rem.</span><span class="mono-val">${{ "%.2f"|format(spend.limit_remaining_usd) }}</span></div>
+        {% endif %}
+    </div>
+    {% else %}
+    <p class="empty-hint compact">Live spend unavailable ({{ spend.reason|default('unconfigured') }}).</p>
+    {% endif %}
+
+    <div class="allowlist-wrap">
+        <span class="quota-k">Pareto Allowlist:</span>
+        {% for model_id in allowed %}
+        <code class="chip chip-cloud">{{ model_id }}</code>
+        {% else %}
+        <span class="mono-dim">none</span>
+        {% endfor %}
+    </div>
+</div>
+
+<div class="quota-divider"></div>
+
+<div class="quota-block">
+    <div class="quota-head">
+        <span class="quota-title">Google AI Ultra Quota</span>
+        {% if quota.available %}
+        <span class="mono-val">{{ "%.1f"|format(quota.used_pct) }}% used</span>
+        {% else %}
+        <span class="mono-dim">Unavailable</span>
+        {% endif %}
+    </div>
+    {% if quota.available %}
+    {% set qpct = quota.used_pct|default(0.0) %}
+    <div class="meter-track">
+        <div class="meter-fill {% if qpct >= 85 %}meter-rose{% elif qpct >= 60 %}meter-amber{% else %}meter-cyan{% endif %}" style="width: {{ '%.1f'|format([qpct, 100.0]|min) }}%;"></div>
+    </div>
+    <div class="quota-sub-grid">
+        <div><span class="quota-k">24h Delta</span><span class="mono-val">{% if quota.delta_24h_pct >= 0 %}+{% endif %}{{ "%.2f"|format(quota.delta_24h_pct) }}%</span></div>
+        <div><span class="quota-k">Resets</span><span class="mono-dim">{{ quota.reset_label|default('—') }}</span></div>
+        <div><span class="quota-k">Sampled</span><span class="mono-dim">{{ quota.latest_label|default('—') }}</span></div>
+    </div>
+    {% else %}
+    <p class="empty-hint compact">No Google AI Ultra quota snapshots found at mounted state log.</p>
+    {% endif %}
+</div>

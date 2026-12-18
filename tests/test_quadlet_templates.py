@@ -585,10 +585,18 @@ def test_langfuse_otel_and_retired_agy_mounts():
     )
     assert 'LANGFUSE_TRACING_ENVIRONMENT="development"' in (ROOT / ".env.dev").read_text()
 
-    for forbidden in (".gemini", "/usr/local/bin/agy", "DBUS_SESSION_BUS_ADDRESS", "keyrings"):
+    for forbidden in (".gemini", "/usr/local/bin/agy", "DBUS_SESSION_BUS_ADDRESS", "keyrings", "goose_sessions"):
         assert forbidden not in litellm, forbidden
         assert forbidden not in router, forbidden
         assert forbidden not in pod_yaml, forbidden
+
+    assert "Volume=HOME_PLACEHOLDER/.local/state/google-ultra-quota:/config/google-ultra-quota:ro,z" in router
+    assert "Environment=GOOGLE_ULTRA_QUOTA_LOG=/config/google-ultra-quota/quota.jsonl" in router
+    assert "path: HOME_PLACEHOLDER/.local/state/google-ultra-quota" in pod_yaml
+
+    langfuse_web = (QUADLETS / "llm-routing-langfuse-web.container").read_text()
+    assert "StartLimitIntervalSec=0" in langfuse_web
+    assert "RestartSec=5s" in langfuse_web
 
 
 def test_pod_uses_host_systemd_resolved_dns():
