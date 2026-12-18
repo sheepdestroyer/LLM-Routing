@@ -399,6 +399,86 @@ def build_scorecard(observations: Sequence[Mapping[str, Any]], *, source: str = 
     }
 
 
+def fetch_openrouter_billed_costs(
+    *,
+    base_url: str,
+    auth_b64: str,
+    from_timestamp: str,
+    limit: int = 200,
+    max_pages: int = 20,
+) -> dict[str, tuple[float, str | None]]:
+    """Fetch ``openrouter_billed_cost_usd`` Langfuse scores keyed by ``traceId`` (fail-open).
+
+    Returns ``{trace_id: (billed_cost_usd, served_model_or_none)}`` so zero-cost LiteLLM
+    observations on OpenRouter auto/streaming routes reflect exact billed OpenRouter spend.
+    """
+    cost_by_trace: dict[str, tuple[float, str | None]] = {}
+    bounded_limit = max(1, min(100, limit))
+    try:
+        for page in range(1, max_pages + 1):
+            params = {
+                "name": "openrouter_billed_cost_usd",
+                "fromTimestamp": from_timestamp,
+                "limit": str(bounded_limit),
+                "page": str(page),
+            }
+            url = f"{base_url.rstrip('/')}/api/public/scores?{urllib.parse.urlencode(params)}"
+            req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth_b64}"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            items = payload.get("data") or []
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                trace_id = str(item.get("traceId") or "").strip()
+                val = _as_float(item.get("value"))
+                if not trace_id or val is None or val <= 0.0:
+                    continue
+                md = item.get("metadata")
+                served: str | None = None
+                if isinstance(md, Mapping):
+                    raw_served = md.get("openrouter_served_model")
+                    if isinstance(raw_served, str) and raw_served.strip():
+                        served = raw_served.strip()
+                prev_cost, prev_served = cost_by_trace.get(trace_id, (0.0, None))
+                cost_by_trace[trace_id] = (max(prev_cost, val), served or prev_served)
+            meta = payload.get("meta") or {}
+            total_pages = _as_int(meta.get("totalPages")) if isinstance(meta, Mapping) else 0
+            if not items or (total_pages > 0 and page >= total_pages) or len(items) < bounded_limit:
+                break
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return cost_by_trace
+    return cost_by_trace
+
+
+def enrich_observations_with_openrouter_costs(
+    observations: Sequence[Mapping[str, Any]],
+    cost_by_trace: Mapping[str, tuple[float, str | None]],
+) -> list[dict[str, Any]]:
+    """Attach exact ``openrouter_billed_cost_usd`` trace scores onto matching zero-cost observations."""
+    if not cost_by_trace:
+        return [dict(obs) for obs in observations]
+    attributed: set[tuple[str, str]] = set()
+    enriched: list[dict[str, Any]] = []
+    for raw_obs in observations:
+        obs = dict(raw_obs)
+        trace_id = str(obs.get("traceId") or "").strip()
+        if trace_id and trace_id in cost_by_trace and extract_cost_usd(obs) <= 0.0:
+            src_bucket = classify_observation_source(obs)
+            bucket_key = (trace_id, src_bucket)
+            if bucket_key not in attributed:
+                cost_usd, served_model = cost_by_trace[trace_id]
+                obs["totalCost"] = cost_usd
+                md = dict(obs.get("metadata") or {}) if isinstance(obs.get("metadata"), Mapping) else {}
+                md["openrouter_billed_cost_usd"] = cost_usd
+                if served_model:
+                    md.setdefault("openrouter_served_model", served_model)
+                obs["metadata"] = md
+                attributed.add(bucket_key)
+        enriched.append(obs)
+    return enriched
+
+
 def fetch_observations(
     *,
     base_url: str,
@@ -580,6 +660,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         session_id=args.session_id,
         limit=args.limit,
     )
+    or_costs = fetch_openrouter_billed_costs(
+        base_url=base_url,
+        auth_b64=auth_b64,
+        from_timestamp=from_start_time,
+    )
+    observations = enrich_observations_with_openrouter_costs(observations, or_costs)
     scorecard: dict[str, Any] = {
         "window_hours": args.hours,
         "from_start_time": from_start_time,

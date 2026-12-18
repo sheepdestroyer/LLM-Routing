@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -824,3 +825,364 @@ async def test_chat_completions_omitted_model_defaults_to_route_auto(monkeypatch
             assert resp.headers["X-Switchyard-Route"] == "route/auto"
             assert resp.headers["X-Switchyard-Selected"] == "local-llm"
             assert resp.headers["X-Switchyard-Lan-Only"] == "true"
+
+
+def test_metadata_session_and_user_id_extraction():
+    from starlette.requests import Request as StarletteRequest
+
+    def _req(headers: list[tuple[bytes, bytes]] | None = None, auth_user: str | None = None):
+        r = StarletteRequest(
+            {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": headers or []}
+        )
+        if auth_user is not None:
+            r.state.auth_user_id = auth_user
+        return r
+
+    # Pi sends metadata.session_id and metadata.trace_user_id
+    r_plain = _req(auth_user="fallback-user")
+    assert main.extract_or_synthesize_session_id({"metadata": {"session_id": "  pi-sess-1  "}}, r_plain) == "pi-sess-1"
+    assert main.extract_or_synthesize_session_id({"metadata": {"session": "pi-sess-2"}}, r_plain) == "pi-sess-2"
+    assert (
+        main.extract_or_synthesize_session_id({"metadata": {"trace_session_id": "pi-sess-3"}}, r_plain) == "pi-sess-3"
+    )
+    # Explicit x-session-id header takes precedence over metadata.session_id
+    r_hdr = _req(headers=[(b"x-session-id", b"hdr-sess")])
+    assert main.extract_or_synthesize_session_id({"metadata": {"session_id": "pi-sess-1"}}, r_hdr) == "hdr-sess"
+    # Blank metadata falls through to synthesized session
+    r_blank = _req()
+    assert main.extract_or_synthesize_session_id({"metadata": {"session_id": "   "}}, r_blank).startswith("sess-")
+
+    # User ID extraction from metadata
+    assert main._extract_trace_user_id({"metadata": {"trace_user_id": "boy-pi"}}, r_plain) == "boy-pi"
+    assert main._extract_trace_user_id({"metadata": {"user_id": "boy-meta"}}, r_plain) == "boy-meta"
+    assert main._extract_trace_user_id({"metadata": {"trace_user_id": "  "}}, _req()) is None
+
+
+@pytest.mark.asyncio
+async def test_openrouter_generation_id_and_async_backfill(monkeypatch):
+    assert main._extract_openrouter_generation_id("bad") is None
+    assert main._extract_openrouter_generation_id({"id": 123}) is None
+    assert main._extract_openrouter_generation_id({"id": "chatcmpl-123"}) is None
+    assert main._extract_openrouter_generation_id({"id": "gen-bad id"}) is None
+    assert main._extract_openrouter_generation_id({"id": "gen-12345-abc"}) == "gen-12345-abc"
+
+    assert main._parse_openrouter_generation_record("bad") == (None, None, None)
+    assert main._parse_openrouter_generation_record({"data": "bad"}) == (None, None, None)
+    assert main._parse_openrouter_generation_record(
+        {"data": {"model": "openai/gpt-6.2-sol-20261117", "provider_name": "OpenAI", "total_cost": 0.00065}}
+    ) == ("openai/gpt-6.2-sol-20261117", "OpenAI", 0.00065)
+    assert main._parse_openrouter_generation_record(
+        {"data": {"model": "meta/muse-ember-1.1", "total_cost": True, "usage": 0.00012}}
+    ) == ("meta/muse-ember-1.1", None, 0.00012)
+    assert main._parse_openrouter_generation_record({"data": {"total_cost": -1.0, "usage": float("nan")}}) == (
+        None,
+        None,
+        None,
+    )
+
+    # _record_openrouter_telemetry with generation_id emits deterministic score_id
+    mock_lf = MagicMock()
+    span_m: dict = {}
+    parent_m: dict = {}
+    with patch("router.main.get_langfuse", return_value=mock_lf):
+        main._record_openrouter_telemetry(
+            model_name="openrouter-auto-code",
+            served_model="openrouter-auto-code",
+            billed_cost_usd=0.0002,
+            span_meta=span_m,
+            parent_meta=parent_m,
+            langfuse_trace_id="t-gen-1",
+            session_id="s-gen-1",
+            generation_id="gen-abc",
+        )
+    assert span_m["openrouter_generation_id"] == "gen-abc"
+    assert mock_lf.create_score.call_args.kwargs["score_id"] == "or-cost-gen-abc"
+
+    # _backfill_openrouter_generation_telemetry branches
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    await main._backfill_openrouter_generation_telemetry(
+        generation_id="gen-nokey",
+        model_name="openrouter-auto-code",
+        langfuse_trace_id="t1",
+        session_id="s1",
+    )
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("OPENROUTER_GENERATION_SETTLE_DELAY_S", "bad-delay")
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(sec: float) -> None:
+        sleep_calls.append(sec)
+
+    mock_http = AsyncMock()
+    mock_http.get.return_value = MagicMock(status_code=404)
+    with (
+        patch("router.main.asyncio.sleep", side_effect=_fake_sleep),
+        patch("router.main.get_http_client", return_value=mock_http),
+    ):
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-404",
+            model_name="openrouter-auto-code",
+            langfuse_trace_id="t1",
+            session_id="s1",
+        )
+    assert sleep_calls == [2.0]
+
+    monkeypatch.setenv("OPENROUTER_GENERATION_SETTLE_DELAY_S", "0")
+    # Empty data -> no Langfuse call
+    mock_http.get.return_value = MagicMock(status_code=200, json=MagicMock(return_value={"data": {}}))
+    with patch("router.main.get_http_client", return_value=mock_http), patch("router.main.get_langfuse") as lf_fn:
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-empty", model_name="openrouter-auto-code", langfuse_trace_id="t1", session_id="s1"
+        )
+        assert lf_fn.call_count == 0
+
+    # Valid data, Langfuse disabled
+    valid_payload = {"data": {"model": "openai/gpt-6.2-sol-20261117", "provider_name": "OpenAI", "total_cost": 0.00051}}
+    mock_http.get.return_value = MagicMock(status_code=200, json=MagicMock(return_value=valid_payload))
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.get_langfuse", return_value=None),
+    ):
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-nolf", model_name="openrouter-auto-code", langfuse_trace_id="t1", session_id="s1"
+        )
+
+    # Valid data -> trace_id, session_id fallback, and neither + no-comment branch
+    fake_lf = MagicMock()
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.get_langfuse", return_value=fake_lf),
+    ):
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-ok-trace", model_name="openrouter-auto-code", langfuse_trace_id="t-1", session_id="s-1"
+        )
+        assert fake_lf.create_score.call_args.kwargs["score_id"] == "or-cost-gen-ok-trace"
+        assert fake_lf.create_score.call_args.kwargs["value"] == 0.00051
+        assert fake_lf.create_score.call_args.kwargs["trace_id"] == "t-1"
+        assert "openai/gpt-6.2-sol-20261117" in fake_lf.create_score.call_args.kwargs["comment"]
+
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-ok-sess", model_name="openrouter-auto-code", langfuse_trace_id=None, session_id="s-only"
+        )
+        assert fake_lf.create_score.call_args.kwargs["session_id"] == "s-only"
+
+        mock_http.get.return_value = MagicMock(
+            status_code=200, json=MagicMock(return_value={"data": {"total_cost": 0.0001}})
+        )
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-no-ids", model_name="openrouter-auto-code", langfuse_trace_id=None, session_id=None
+        )
+        assert "comment" not in fake_lf.create_score.call_args.kwargs
+        assert "trace_id" not in fake_lf.create_score.call_args.kwargs
+        assert "session_id" not in fake_lf.create_score.call_args.kwargs
+
+        # Non-fatal exception path
+        mock_http.get.side_effect = RuntimeError("network down")
+        await main._backfill_openrouter_generation_telemetry(
+            generation_id="gen-exc", model_name="openrouter-auto-code", langfuse_trace_id="t-1", session_id="s-1"
+        )
+
+    # _schedule_openrouter_generation_backfill guard + spawn branches
+    main._schedule_openrouter_generation_backfill(
+        model_name="local-llm",
+        generation_id="gen-1",
+        served_model="x570-llm",
+        billed_cost_usd=0.0,
+        langfuse_trace_id="t1",
+        session_id="s1",
+    )
+    main._schedule_openrouter_generation_backfill(
+        model_name="openrouter-auto-code",
+        generation_id="gen-1",
+        served_model="openai/gpt-6.2-sol",
+        billed_cost_usd=0.001,
+        langfuse_trace_id="t1",
+        session_id="s1",
+    )
+    assert len(main._OPENROUTER_TELEMETRY_TASKS) == 0
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    main._schedule_openrouter_generation_backfill(
+        model_name="openrouter-auto-code",
+        generation_id="gen-1",
+        served_model="openrouter-auto-code",
+        billed_cost_usd=0.0,
+        langfuse_trace_id="t1",
+        session_id="s1",
+    )
+    assert len(main._OPENROUTER_TELEMETRY_TASKS) == 0
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    mock_http.get.side_effect = None
+    mock_http.get.return_value = MagicMock(status_code=200, json=MagicMock(return_value=valid_payload))
+    fake_lf.reset_mock()
+    with (
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.get_langfuse", return_value=fake_lf),
+    ):
+        main._schedule_openrouter_generation_backfill(
+            model_name="openrouter-auto-code",
+            generation_id="gen-spawned",
+            served_model="openrouter-auto-code",
+            billed_cost_usd=0.0,
+            langfuse_trace_id="t-spawn",
+            session_id="s-spawn",
+        )
+        assert len(main._OPENROUTER_TELEMETRY_TASKS) == 1
+        await asyncio.gather(*list(main._OPENROUTER_TELEMETRY_TASKS))
+    assert fake_lf.create_score.call_args.kwargs["score_id"] == "or-cost-gen-spawned"
+
+    # Streaming SSE chunk with gen-... ID triggers extraction path
+    monkeypatch.setattr(main, "_authenticate_client_request", AsyncMock(return_value=None))
+    sse_gen_chunks = [
+        b'data: {"id":"gen-sse-1","model":"openrouter-auto-code","choices":[{"delta":{"content":"hi"}}]}\n\n',
+        b'data: {"id":"gen-sse-1","model":"openrouter-auto-code","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"cost":0.0}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    class _GenStream:
+        status_code = 200
+
+        async def aiter_bytes(self):
+            for c in sse_gen_chunks:
+                yield c
+
+        async def aclose(self):
+            return None
+
+    stream_http = AsyncMock()
+    stream_http.build_request = MagicMock(return_value="req")
+    stream_http.send.return_value = _GenStream()
+    stream_http.get.return_value = MagicMock(status_code=200, json=MagicMock(return_value=valid_payload))
+    fake_lf.reset_mock()
+    fake_lf.create_trace_id.return_value = "b" * 32
+    fake_lf.start_observation.side_effect = [MagicMock(), MagicMock()]
+    transport = httpx.ASGITransport(app=main.app)
+    with (
+        patch("router.main.get_http_client", return_value=stream_http),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_langfuse", return_value=fake_lf),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "openrouter-auto-code", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert resp.status_code == 200
+        if main._OPENROUTER_TELEMETRY_TASKS:
+            await asyncio.gather(*list(main._OPENROUTER_TELEMETRY_TASKS))
+    assert fake_lf.create_score.call_args.kwargs["score_id"] == "or-cost-gen-sse-1"
+
+
+@pytest.mark.asyncio
+async def test_switchyard_threshold_valkey_sync_and_admin_endpoints(monkeypatch):
+    monkeypatch.delenv("SWITCHYARD_AUTO_BASE_THRESHOLD", raising=False)
+    monkeypatch.setenv("ROUTER_API_KEY", "admin-secret")
+    monkeypatch.setattr(main, "_switchyard_engine", None)
+    monkeypatch.setattr(main, "_switchyard_threshold_override", None)
+
+    assert main.get_switchyard_threshold_state()["source"] == "default"
+    assert main.get_switchyard_threshold_state()["auto_base_threshold"] == 0.75
+
+    monkeypatch.setenv("SWITCHYARD_AUTO_BASE_THRESHOLD", "0.82")
+    assert main.get_switchyard_threshold_state()["source"] == "env"
+    assert main.get_switchyard_threshold_state()["auto_base_threshold"] == 0.82
+
+    # Valkey unavailable
+    with patch("router.main.get_redis", return_value=None):
+        await main.sync_switchyard_config_from_valkey()
+
+    # Valkey get raises
+    bad_redis = AsyncMock()
+    bad_redis.get.side_effect = RuntimeError("redis down")
+    bad_redis.set.side_effect = RuntimeError("redis down")
+    bad_redis.delete.side_effect = RuntimeError("redis down")
+    with patch("router.main.get_redis", return_value=bad_redis):
+        await main.sync_switchyard_config_from_valkey()
+
+    # Valkey returns invalid value, valid bytes, and None (with engine initialized vs None)
+    fake_redis = AsyncMock()
+    fake_redis.get.return_value = b"not-a-number"
+    with patch("router.main.get_redis", return_value=fake_redis):
+        await main.sync_switchyard_config_from_valkey()
+        assert main._switchyard_threshold_override is None
+
+        fake_redis.get.return_value = b"0.68"
+        await main.sync_switchyard_config_from_valkey()
+        assert main._switchyard_threshold_override == 0.68
+        assert main.get_switchyard_threshold_state()["source"] == "valkey"
+
+        # Now instantiate engine and verify sync updates engine in-place
+        eng = main.get_switchyard_engine()
+        assert eng.auto_base_threshold == 0.68
+        fake_redis.get.return_value = "0.72"
+        await main.sync_switchyard_config_from_valkey()
+        assert eng.auto_base_threshold == 0.72
+
+        fake_redis.get.return_value = None
+        await main.sync_switchyard_config_from_valkey()
+        assert main._switchyard_threshold_override is None
+        assert eng.auto_base_threshold == 0.82
+
+        # None when engine is None
+        monkeypatch.setattr(main, "_switchyard_engine", None)
+        await main.sync_switchyard_config_from_valkey()
+
+    # Admin API endpoints + Valkey error non-fatal branches + 422 validation
+    transport = httpx.ASGITransport(app=main.app)
+    with patch("router.main.get_redis", return_value=fake_redis):
+        fake_redis.get.return_value = None
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_unauth = await client.get("/admin/switchyard-config")
+            assert r_unauth.status_code in (401, 403)
+
+            r_get = await client.get(
+                "/admin/switchyard-config",
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_get.status_code == 200
+            assert r_get.json()["switchyard"]["auto_base_threshold"] == 0.82
+
+            r_bad = await client.post(
+                "/admin/switchyard-config",
+                json={"auto_base_threshold": 1.25},
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_bad.status_code == 422
+
+            r_set = await client.post(
+                "/admin/switchyard-config",
+                json={"auto_base_threshold": 0.70},
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_set.status_code == 200
+            assert r_set.json()["switchyard"]["auto_base_threshold"] == 0.70
+            assert r_set.json()["switchyard"]["source"] == "valkey"
+            fake_redis.set.assert_awaited_with(main.VALKEY_SWITCHYARD_THRESHOLD_KEY, "0.70")
+
+            r_reset = await client.post(
+                "/admin/switchyard-config",
+                json={"reset": True},
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_reset.status_code == 200
+            assert r_reset.json()["switchyard"]["auto_base_threshold"] == 0.82
+            assert r_reset.json()["switchyard"]["source"] == "env"
+            fake_redis.delete.assert_awaited_with(main.VALKEY_SWITCHYARD_THRESHOLD_KEY)
+
+    # Redis error & Redis None on update/reset remain non-fatal
+    with patch("router.main.get_redis", return_value=bad_redis):
+        st1 = await main.update_switchyard_auto_base_threshold(threshold=0.73)
+        assert st1["auto_base_threshold"] == 0.73
+        st2 = await main.update_switchyard_auto_base_threshold(reset=True)
+        assert st2["auto_base_threshold"] == 0.82
+
+    with patch("router.main.get_redis", return_value=None):
+        st3 = await main.update_switchyard_auto_base_threshold(threshold=0.74)
+        assert st3["auto_base_threshold"] == 0.74
+        st4 = await main.update_switchyard_auto_base_threshold(reset=True)
+        assert st4["auto_base_threshold"] == 0.82
+
+    monkeypatch.setattr(main, "_switchyard_engine", None)
+    monkeypatch.setattr(main, "_switchyard_threshold_override", None)

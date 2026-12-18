@@ -47,6 +47,8 @@ try:
         make_pin_session_key,
     )
     from router.switchyard_engine import (
+        MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        MIN_SWITCHYARD_AUTO_BASE_THRESHOLD,
         SWITCHYARD_ROUTES,
         SwitchyardEngine,
         attach_openrouter_decision_fields,
@@ -56,7 +58,9 @@ try:
         get_decision_backend,
         get_openrouter_decision_config,
         is_lan_only_request,
+        parse_switchyard_auto_base_threshold,
         resolve_openrouter_auto_allowed_models,
+        resolve_switchyard_auto_base_threshold,
     )
 except ImportError:  # pragma: no cover
     from model_metadata import OpenRouterMetadataSync  # type: ignore[no-redef]
@@ -70,6 +74,8 @@ except ImportError:  # pragma: no cover
         make_pin_session_key,
     )
     from switchyard_engine import (  # type: ignore[no-redef]
+        MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        MIN_SWITCHYARD_AUTO_BASE_THRESHOLD,
         SWITCHYARD_ROUTES,
         SwitchyardEngine,
         attach_openrouter_decision_fields,
@@ -79,7 +85,9 @@ except ImportError:  # pragma: no cover
         get_decision_backend,
         get_openrouter_decision_config,
         is_lan_only_request,
+        parse_switchyard_auto_base_threshold,
         resolve_openrouter_auto_allowed_models,
+        resolve_switchyard_auto_base_threshold,
     )
 from typing import Any, Literal
 
@@ -204,7 +212,31 @@ def get_classifier_client():
     return _classifier_client
 
 
+VALKEY_SWITCHYARD_THRESHOLD_KEY = "router:switchyard_auto_base_threshold"
 _switchyard_engine: SwitchyardEngine | None = None
+_switchyard_threshold_override: float | None = None
+
+
+def get_switchyard_threshold_state() -> dict[str, Any]:
+    """Return active Switchyard route/auto cutoff, its source, and valid bounds."""
+    env_parsed = parse_switchyard_auto_base_threshold(os.getenv("SWITCHYARD_AUTO_BASE_THRESHOLD"))
+    env_default = resolve_switchyard_auto_base_threshold()
+    if _switchyard_threshold_override is not None:
+        active = _switchyard_threshold_override
+        source = "valkey"
+    elif env_parsed is not None:
+        active = env_parsed
+        source = "env"
+    else:
+        active = env_default
+        source = "default"
+    return {
+        "auto_base_threshold": active,
+        "source": source,
+        "env_default": env_default,
+        "min": MIN_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        "max": MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
+    }
 
 
 def get_switchyard_engine() -> SwitchyardEngine:
@@ -215,8 +247,70 @@ def get_switchyard_engine() -> SwitchyardEngine:
         _switchyard_engine = SwitchyardEngine(
             litellm_url=LITELLM_URL,
             router_url=f"http://127.0.0.1:{router_port}",
+            auto_base_threshold=_switchyard_threshold_override,
         )
     return _switchyard_engine
+
+
+async def sync_switchyard_config_from_valkey() -> None:
+    """Synchronize persisted Switchyard route/auto decision cutoff from Valkey."""
+    global _switchyard_threshold_override
+    redis = get_redis()
+    if not redis:
+        return
+    try:
+        raw = await redis.get(VALKEY_SWITCHYARD_THRESHOLD_KEY)
+    except Exception as exc:
+        logger.warning("Failed to sync Switchyard threshold from Valkey: %s", exc)
+        return
+    if raw is None:
+        _switchyard_threshold_override = None
+        if _switchyard_engine is not None:
+            _switchyard_engine.set_auto_base_threshold(resolve_switchyard_auto_base_threshold())
+        return
+    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+    parsed = parse_switchyard_auto_base_threshold(text)
+    if parsed is None:
+        logger.warning("Ignoring invalid Valkey Switchyard threshold %r", text)
+        return
+    _switchyard_threshold_override = parsed
+    if _switchyard_engine is not None:
+        _switchyard_engine.set_auto_base_threshold(parsed)
+
+
+async def update_switchyard_auto_base_threshold(
+    *, threshold: float | None = None, reset: bool = False
+) -> dict[str, Any]:
+    """Update or reset Switchyard route/auto decision cutoff, persisting override in Valkey."""
+    global _switchyard_threshold_override
+    redis = get_redis()
+    if reset:
+        _switchyard_threshold_override = None
+        if redis:
+            try:
+                await redis.delete(VALKEY_SWITCHYARD_THRESHOLD_KEY)
+            except Exception as exc:
+                logger.warning("Failed to clear Switchyard threshold in Valkey: %s", exc)
+        get_switchyard_engine().set_auto_base_threshold(resolve_switchyard_auto_base_threshold())
+        return get_switchyard_threshold_state()
+
+    parsed = parse_switchyard_auto_base_threshold(threshold)
+    if parsed is None:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"auto_base_threshold must be a finite number between "
+                f"{MIN_SWITCHYARD_AUTO_BASE_THRESHOLD:.2f} and {MAX_SWITCHYARD_AUTO_BASE_THRESHOLD:.2f}"
+            ),
+        )
+    _switchyard_threshold_override = parsed
+    if redis:
+        try:
+            await redis.set(VALKEY_SWITCHYARD_THRESHOLD_KEY, f"{parsed:.2f}")
+        except Exception as exc:
+            logger.warning("Failed to persist Switchyard threshold to Valkey: %s", exc)
+    get_switchyard_engine().set_auto_base_threshold(parsed)
+    return get_switchyard_threshold_state()
 
 
 def get_classifier_protocol() -> str:
@@ -768,12 +862,15 @@ def _make_prop_ctx(session_id, user_id):
 
 
 def _extract_trace_user_id(body: dict, request: Request) -> str | None:
-    """Resolve Langfuse trace user_id from request body, header, or authenticated virtual key."""
+    """Resolve Langfuse trace user_id from request body, metadata, header, or authenticated virtual key."""
     auth_user_id = getattr(request.state, "auth_user_id", None)
     if not isinstance(auth_user_id, str):
         auth_user_id = None
-    raw = body.get("user") or request.headers.get("x-user-id") or auth_user_id
-    return str(raw) if raw else None
+    meta = body.get("metadata")
+    meta_user = (meta.get("trace_user_id") or meta.get("user_id")) if isinstance(meta, Mapping) else None
+    raw = body.get("user") or request.headers.get("x-user-id") or meta_user or auth_user_id
+    cleaned = str(raw).strip() if raw is not None else ""
+    return cleaned or None
 
 
 def _start_request_trace(
@@ -920,6 +1017,27 @@ def _apply_openrouter_extra_body(
     body_to_send["extra_body"] = extra_body
 
 
+OPENROUTER_GENERATION_URL = "https://openrouter.ai/api/v1/generation"
+_OPENROUTER_TELEMETRY_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _extract_openrouter_generation_id(payload: Any) -> str | None:
+    """Extract a sanitized OpenRouter generation ID ('gen-...') from a response or SSE chunk."""
+    if not isinstance(payload, Mapping):
+        return None
+    raw_id = payload.get("id")
+    if not isinstance(raw_id, str):
+        return None
+    cleaned = raw_id.strip()
+    if (
+        cleaned.startswith("gen-")
+        and len(cleaned) <= 128
+        and not any(ch in cleaned for ch in ("\r", "\n", " ", "&", "?"))
+    ):
+        return cleaned
+    return None
+
+
 def _extract_openrouter_telemetry(payload: Any) -> tuple[str | None, float | None]:
     """Extract actual served model ID and numeric billed USD cost from a LiteLLM/OpenRouter payload."""
     if not isinstance(payload, Mapping):
@@ -952,10 +1070,14 @@ def _record_openrouter_telemetry(
     parent_meta: dict[str, Any],
     langfuse_trace_id: str | None,
     session_id: str | None,
+    generation_id: str | None = None,
 ) -> None:
     """Attach exact OpenRouter served model & billed USD cost to Langfuse metadata and emit cost score."""
     if model_name not in OPENROUTER_EXTRA_BODY_MODELS:
         return
+    if generation_id:
+        span_meta["openrouter_generation_id"] = generation_id
+        parent_meta["openrouter_generation_id"] = generation_id
     if served_model:
         span_meta["openrouter_served_model"] = served_model
         parent_meta["openrouter_served_model"] = served_model
@@ -973,8 +1095,11 @@ def _record_openrouter_telemetry(
                         "metadata": {
                             "requested_model": model_name,
                             "openrouter_served_model": served_model,
+                            **({"openrouter_generation_id": generation_id} if generation_id else {}),
                         },
                     }
+                    if generation_id:
+                        score_kwargs["score_id"] = f"or-cost-{generation_id}"
                     if langfuse_trace_id:
                         score_kwargs["trace_id"] = langfuse_trace_id
                     elif session_id:
@@ -982,6 +1107,123 @@ def _record_openrouter_telemetry(
                     lf.create_score(**score_kwargs)
                 except Exception as exc:
                     logger.debug("OpenRouter billed cost score emit failed (non-fatal): %s", exc)
+
+
+def _parse_openrouter_generation_record(payload: Any) -> tuple[str | None, str | None, float | None]:
+    """Extract ``(served_model, provider_name, billed_cost_usd)`` from OpenRouter ``/api/v1/generation`` JSON."""
+    if not isinstance(payload, Mapping):
+        return None, None, None
+    data = payload.get("data")
+    if not isinstance(data, Mapping):
+        return None, None, None
+    raw_model = data.get("model")
+    served_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+    raw_provider = data.get("provider_name")
+    provider_name = raw_provider.strip() if isinstance(raw_provider, str) and raw_provider.strip() else None
+    billed_cost: float | None = None
+    for cost_key in ("total_cost", "usage"):
+        raw_val = data.get(cost_key)
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            val_f = float(raw_val)
+            if math.isfinite(val_f) and val_f >= 0.0:
+                billed_cost = val_f
+                break
+    return served_model, provider_name, billed_cost
+
+
+async def _backfill_openrouter_generation_telemetry(
+    *,
+    generation_id: str,
+    model_name: str,
+    langfuse_trace_id: str | None,
+    session_id: str | None,
+) -> None:
+    """Asynchronously query OpenRouter /api/v1/generation to backfill real served model and exact billed cost."""
+    api_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    if not api_key:
+        return
+    try:
+        delay_raw = os.getenv("OPENROUTER_GENERATION_SETTLE_DELAY_S", "2.0")
+        try:
+            settle_delay = max(0.0, float(delay_raw))
+        except ValueError:
+            settle_delay = 2.0
+        if settle_delay > 0.0:
+            await asyncio.sleep(settle_delay)
+        client = get_http_client()
+        resp = await client.get(
+            OPENROUTER_GENERATION_URL,
+            params={"id": generation_id},
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            logger.debug("OpenRouter generation lookup %s returned HTTP %s", generation_id, resp.status_code)
+            return
+        served_model, provider_name, billed_cost = _parse_openrouter_generation_record(resp.json())
+        if billed_cost is None and served_model is None:
+            return
+        lf = get_langfuse()
+        if not lf:
+            return
+        score_value = billed_cost if billed_cost is not None else 0.0
+        comment_parts: list[str] = []
+        if served_model:
+            comment_parts.append(f"model={served_model}")
+        if provider_name:
+            comment_parts.append(f"provider={provider_name}")
+        score_kwargs: dict[str, Any] = {
+            "score_id": f"or-cost-{generation_id}",
+            "name": "openrouter_billed_cost_usd",
+            "value": score_value,
+            "data_type": "NUMERIC",
+            "metadata": {
+                "requested_model": model_name,
+                "openrouter_served_model": served_model,
+                "openrouter_provider": provider_name,
+                "openrouter_generation_id": generation_id,
+                "source": "openrouter_generation_api",
+            },
+        }
+        if comment_parts:
+            score_kwargs["comment"] = " | ".join(comment_parts)
+        if langfuse_trace_id:
+            score_kwargs["trace_id"] = langfuse_trace_id
+        elif session_id:
+            score_kwargs["session_id"] = session_id
+        lf.create_score(**score_kwargs)
+    except Exception as exc:
+        logger.debug("OpenRouter generation telemetry backfill failed for %s (non-fatal): %s", generation_id, exc)
+
+
+def _schedule_openrouter_generation_backfill(
+    *,
+    model_name: str,
+    generation_id: str | None,
+    served_model: str | None,
+    billed_cost_usd: float | None,
+    langfuse_trace_id: str | None,
+    session_id: str | None,
+) -> None:
+    """Spawn a non-blocking backfill task when LiteLLM hid the real OpenRouter model or zeroed streaming cost."""
+    if model_name not in OPENROUTER_EXTRA_BODY_MODELS or not generation_id:
+        return
+    if not (os.getenv("OPENROUTER_API_KEY") or "").strip():
+        return
+    needs_cost = billed_cost_usd is None or billed_cost_usd <= 0.0
+    needs_model = not served_model or served_model == model_name
+    if not (needs_cost or needs_model):
+        return
+    task = asyncio.create_task(
+        _backfill_openrouter_generation_telemetry(
+            generation_id=generation_id,
+            model_name=model_name,
+            langfuse_trace_id=langfuse_trace_id,
+            session_id=session_id,
+        )
+    )
+    _OPENROUTER_TELEMETRY_TASKS.add(task)
+    task.add_done_callback(_OPENROUTER_TELEMETRY_TASKS.discard)
 
 
 def _inject_langfuse_forward(
@@ -1117,8 +1359,14 @@ def extract_or_synthesize_session_id(body: dict, request: Request) -> str:
     Ensures every trace and LiteLLM completion groups into a session in Langfuse
     even when clients omit custom session headers.
     """
-    explicit = body.get("session_id") or body.get("session") or request.headers.get("x-session-id")
-    if explicit:
+    meta = body.get("metadata")
+    meta_session = (
+        (meta.get("session_id") or meta.get("session") or meta.get("trace_session_id"))
+        if isinstance(meta, Mapping)
+        else None
+    )
+    explicit = body.get("session_id") or body.get("session") or request.headers.get("x-session-id") or meta_session
+    if explicit and str(explicit).strip():
         return str(explicit).strip()
 
     messages = body.get("messages") or []
@@ -1835,10 +2083,11 @@ async def _periodic_model_sync():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: wait for LiteLLM readiness, then sync free-model roster."""
-    # Initialize shared HTTPX client and sync cooldowns and stats from Redis/Valkey
+    # Initialize shared HTTPX client and sync cooldowns, stats, and Switchyard config from Redis/Valkey
     get_http_client()
     await sync_stats_from_valkey()
     await sync_cooldowns_from_valkey()
+    await sync_switchyard_config_from_valkey()
 
     litellm_ready_url = f"{LITELLM_URL}/health/readiness"
     litellm_master_key = os.getenv("LITELLM_MASTER_KEY", "")
@@ -3536,6 +3785,7 @@ async def chat_completions(request: Request):
                             request_tokens = estimate_prompt_tokens(body_to_send)
                             or_served_model: str | None = None
                             or_billed_cost_usd: float | None = None
+                            or_generation_id: str | None = None
                             sse_buffer = ""
                             decoder = codecs.getincrementaldecoder("utf-8")()
                             finalized = False
@@ -3553,6 +3803,9 @@ async def chat_completions(request: Request):
                                                     continue
                                                 try:
                                                     data_json = orjson.loads(data_str)
+                                                    chunk_gen_id = _extract_openrouter_generation_id(data_json)
+                                                    if chunk_gen_id and or_generation_id is None:
+                                                        or_generation_id = chunk_gen_id
                                                     chunk_model, chunk_cost = _extract_openrouter_telemetry(data_json)
                                                     if chunk_model:
                                                         or_served_model = chunk_model
@@ -3595,6 +3848,15 @@ async def chat_completions(request: Request):
                                     billed_cost_usd=or_billed_cost_usd,
                                     span_meta=stream_span_meta,
                                     parent_meta=stream_parent_meta,
+                                    langfuse_trace_id=langfuse_trace_id,
+                                    session_id=_trace_session_id,
+                                    generation_id=or_generation_id,
+                                )
+                                _schedule_openrouter_generation_backfill(
+                                    model_name=model_name,
+                                    generation_id=or_generation_id,
+                                    served_model=or_served_model,
+                                    billed_cost_usd=or_billed_cost_usd,
                                     langfuse_trace_id=langfuse_trace_id,
                                     session_id=_trace_session_id,
                                 )
@@ -3683,6 +3945,7 @@ async def chat_completions(request: Request):
                         stats["total_proxy_time_ms"] += proxy_latency
                         stats["avg_proxy_latency_ms"] = stats["total_proxy_time_ms"] / stats["total_requests"]
                         resp_json = response.json()
+                        or_generation_id = _extract_openrouter_generation_id(resp_json)
                         or_served_model, or_billed_cost_usd = _extract_openrouter_telemetry(resp_json)
                         usage = resp_json.get("usage") or {}
                         prompt_tokens = usage.get("prompt_tokens") or estimate_prompt_tokens(body_to_send)
@@ -3715,6 +3978,15 @@ async def chat_completions(request: Request):
                             billed_cost_usd=or_billed_cost_usd,
                             span_meta=non_stream_span_meta,
                             parent_meta=non_stream_parent_meta,
+                            langfuse_trace_id=langfuse_trace_id,
+                            session_id=_trace_session_id,
+                            generation_id=or_generation_id,
+                        )
+                        _schedule_openrouter_generation_backfill(
+                            model_name=model_name,
+                            generation_id=or_generation_id,
+                            served_model=or_served_model,
+                            billed_cost_usd=or_billed_cost_usd,
                             langfuse_trace_id=langfuse_trace_id,
                             session_id=_trace_session_id,
                         )
@@ -3886,6 +4158,7 @@ async def get_dashboard_data():
     (
         _,  # sync_stats_from_valkey
         _,  # sync_cooldowns_from_valkey
+        _,  # sync_switchyard_config_from_valkey
         valkey_status,
         litellm_status,
         llama_server_status,
@@ -3896,6 +4169,7 @@ async def get_dashboard_data():
     ) = await asyncio.gather(
         asyncio.wait_for(sync_stats_from_valkey(), timeout=2.0),
         asyncio.wait_for(sync_cooldowns_from_valkey(), timeout=2.0),
+        asyncio.wait_for(sync_switchyard_config_from_valkey(), timeout=2.0),
         check_tcp_port("127.0.0.1", _valkey_port()),
         check_http_endpoint(f"http://127.0.0.1:{os.getenv('LITELLM_PORT') or '4000'}/"),
         asyncio.wait_for(_check_llama_health(), timeout=3.0),
@@ -3984,6 +4258,9 @@ async def get_dashboard_data():
     c_tokens = stats.get("completion_tokens", 0)
     t_tokens = p_tokens + c_tokens
 
+    sy_state = get_switchyard_threshold_state()
+    sy_or_cfg = get_openrouter_decision_config()
+
     return {
         "valkey_status": valkey_status,
         "litellm_status": litellm_status,
@@ -4007,6 +4284,11 @@ async def get_dashboard_data():
         "cache_hits": stats["cache_hits"],
         "total_requests": stats["total_requests"],
         "last_triage_decision": stats["last_triage_decision"],
+        "switchyard_auto_base_threshold": sy_state["auto_base_threshold"],
+        "switchyard_threshold_source": sy_state["source"],
+        "switchyard_threshold_env_default": sy_state["env_default"],
+        "switchyard_decision_backend": get_decision_backend(),
+        "switchyard_decision_model": sy_or_cfg["model"],
     }
 
 
@@ -4356,6 +4638,34 @@ async def _authenticate_admin_request(request: Request) -> None:
     admin_keys = {k.strip() for k in [os.getenv("ROUTER_API_KEY"), os.getenv("LITELLM_MASTER_KEY")] if k}
     if token not in admin_keys:
         raise HTTPException(status_code=403, detail="Admin privilege required")
+
+
+class SwitchyardConfigUpdate(BaseModel):
+    """Pydantic payload for updating Switchyard route/auto decision cutoff dynamically."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    auto_base_threshold: float | None = None
+    reset: bool = False
+
+
+@app.get("/admin/switchyard-config")
+async def admin_get_switchyard_config(request: Request):
+    """Return active Switchyard runtime routing configuration."""
+    await _authenticate_admin_request(request)
+    await sync_switchyard_config_from_valkey()
+    return JSONResponse({"status": "ok", "switchyard": get_switchyard_threshold_state()})
+
+
+@app.post("/admin/switchyard-config")
+async def admin_update_switchyard_config(payload: SwitchyardConfigUpdate, request: Request):
+    """Update or reset Switchyard route/auto decision cutoff and persist in Valkey."""
+    await _authenticate_admin_request(request)
+    state = await update_switchyard_auto_base_threshold(
+        threshold=payload.auto_base_threshold,
+        reset=payload.reset,
+    )
+    return JSONResponse({"status": "ok", "switchyard": state})
 
 
 @app.get("/admin/model-metadata/status")

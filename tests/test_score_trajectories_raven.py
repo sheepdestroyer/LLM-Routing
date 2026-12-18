@@ -1241,3 +1241,122 @@ def test_hindsight_native_trace_fetch_build_parse_and_render(tmp_path: Path, cap
     assert rc_off == 0
     assert mock_fetch_hs.call_count == 0
     assert "hindsight_trace_audit" not in json.loads(capsys.readouterr().out)
+
+
+def test_raven_retry_on_429_and_pacing(tmp_path: Path, monkeypatch):
+    import urllib.error
+
+    assert mod._parse_retry_after(None) is None
+    assert mod._parse_retry_after(object()) is None
+    assert mod._parse_retry_after({}) is None
+    assert mod._parse_retry_after({"Retry-After": "not-a-number"}) is None
+    assert mod._parse_retry_after({"Retry-After": "-5"}) is None
+    assert mod._parse_retry_after({"Retry-After": "4"}) == 4.0
+    assert mod._parse_retry_after({"Retry-After": "999"}) == mod.MAX_RAVEN_RETRY_DELAY_S
+
+    assert mod.resolve_min_interval_s("langchain/raven-1:free") == mod.DEFAULT_FREE_MIN_INTERVAL_S
+    assert mod.resolve_min_interval_s("langchain/raven-1") == 0.0
+    assert mod.resolve_min_interval_s("langchain/raven-1:free", 0.25) == 0.25
+    assert mod.resolve_min_interval_s("langchain/raven-1:free", -1.0) == 0.0
+
+    # Retry on 429 (with Retry-After) then 503 (exponential backoff) then succeed
+    sleeps: list[float] = []
+    err_429 = urllib.error.HTTPError(mod.OPENROUTER_DECISIONS_URL, 429, "Too Many Requests", {"Retry-After": "3"}, None)
+    err_503 = urllib.error.HTTPError(mod.OPENROUTER_DECISIONS_URL, 503, "Service Unavailable", {}, None)
+    calls = {"n": 0}
+
+    def _flaky_http(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise err_429
+        if calls["n"] == 2:
+            raise err_503
+        return {"answers": {}}
+
+    with patch.object(mod, "_http_json", side_effect=_flaky_http):
+        out = mod.evaluate_trajectory_raven(
+            [{"role": "user", "content": "hi"}],
+            api_key="or-k",
+            model="langchain/raven-1:free",
+            backoff_base_s=2.0,
+            sleep_fn=sleeps.append,
+        )
+    assert out == {"answers": {}}
+    assert sleeps == [3.0, 4.0]
+
+    # Retry-After: 0 skips sleep_fn
+    sleeps.clear()
+    err_429_zero = urllib.error.HTTPError(
+        mod.OPENROUTER_DECISIONS_URL, 429, "Too Many Requests", {"Retry-After": "0"}, None
+    )
+    with patch.object(mod, "_http_json", side_effect=[err_429_zero, {"answers": {}}]):
+        mod.evaluate_trajectory_raven(
+            [{"role": "user", "content": "hi"}],
+            api_key="or-k",
+            model="langchain/raven-1:free",
+            sleep_fn=sleeps.append,
+        )
+    assert sleeps == []
+
+    # Non-retryable 400 raises immediately
+    err_400 = urllib.error.HTTPError(mod.OPENROUTER_DECISIONS_URL, 400, "Bad Request", {}, None)
+    with patch.object(mod, "_http_json", side_effect=err_400):
+        with pytest.raises(urllib.error.HTTPError):
+            mod.evaluate_trajectory_raven(
+                [{"role": "user", "content": "hi"}],
+                api_key="or-k",
+                model="langchain/raven-1:free",
+                sleep_fn=sleeps.append,
+            )
+
+    # Exhausting retries re-raises 429
+    with patch.object(mod, "_http_json", side_effect=err_429):
+        with pytest.raises(urllib.error.HTTPError):
+            mod.evaluate_trajectory_raven(
+                [{"role": "user", "content": "hi"}],
+                api_key="or-k",
+                model="langchain/raven-1:free",
+                max_retries=1,
+                sleep_fn=sleeps.append,
+            )
+
+    # CLI pacing sleeps between consecutive evaluations (mocked clock/sleep — zero wall wait)
+    env_file = tmp_path / "pacing.env"
+    env_file.write_text(
+        "OPENROUTER_API_KEY=or-k\nLANGFUSE_READ_PUBLIC_KEY=pk\nLANGFUSE_READ_SECRET_KEY=sk\n",
+        encoding="utf-8",
+    )
+    pace_sleeps: list[float] = []
+    mono_vals = iter([10.0, 10.0, 10.2, 11.0, 13.0, 13.0])
+    traces = [
+        {"id": "tp1", "sessionId": "sp1", "timestamp": "2026-12-18T10:00:00Z"},
+        {"id": "tp2", "sessionId": "sp2", "timestamp": "2026-12-18T10:01:00Z"},
+        {"id": "tp3", "sessionId": "sp3", "timestamp": "2026-12-18T10:02:00Z"},
+    ]
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=traces),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+        patch.object(
+            mod, "fetch_trace_detail", side_effect=lambda _b, _a, tid: _sample_trace_detail(tid, session_id=tid)
+        ),
+        patch.object(mod, "evaluate_trajectory_raven", return_value=_sample_raven_response()),
+        patch.object(mod, "fetch_hindsight_summary", return_value=None),
+        patch.object(mod.time, "monotonic", side_effect=lambda: next(mono_vals)),
+        patch.object(mod.time, "sleep", side_effect=pace_sleeps.append),
+    ):
+        rc = mod.main(
+            [
+                "--dry-run",
+                "--no-hindsight-trace-eval",
+                "--min-interval",
+                "1.0",
+                "--env-file",
+                str(env_file),
+                "--state-file",
+                str(tmp_path / "state.json"),
+                "--quota-log",
+                str(tmp_path / "missing.jsonl"),
+            ]
+        )
+    assert rc == 0
+    assert pace_sleeps == [pytest.approx(0.8)]
