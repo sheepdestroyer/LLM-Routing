@@ -26,7 +26,7 @@ SWITCHYARD_ROUTES: tuple[str, ...] = (
 _TRUTHY_STRINGS = frozenset({"1", "true", "yes"})
 _FALSY_STRINGS = frozenset({"0", "false", "no", "off"})
 
-DEFAULT_LOCAL_LLM_CODING_SCORE = 0.271
+DEFAULT_LOCAL_LLM_CODING_SCORE = 0.33
 PARETO_HIGH_TIER_MIN = 0.66
 PARETO_MEDIUM_TIER_MIN = 0.40
 DEFAULT_SWITCHYARD_CAPABLE_TARGET = "openrouter-auto-code"
@@ -101,10 +101,10 @@ def resolve_pareto_min_coding_score(
     """Resolve OpenRouter Pareto ``min_coding_score`` threshold cleanly above the local coder.
 
     OpenRouter Pareto-Code defines coding bands of ``medium`` (``>= 0.40``) and ``high``
-    (``>= 0.66``). With local ``Qwen3.8-Flash-Next`` scoring ``0.271`` on FrontierCode-AA 2.0,
-    routing capable escalations to the ``high`` band (``0.66``) guarantees cloud escalation is
-    strictly stronger than local inference; if the local model is upgraded above ``0.61``, the
-    floor rises automatically to ``min(0.99, local + 0.05)``.
+    (``>= 0.66``). With the upgraded local LAN pool (Muse Glimmer 1.5 / Mistral 5 Nano) scoring
+    ``0.33`` on AAII, routing capable escalations to the ``high`` band (``0.66``) guarantees cloud
+    escalation is strictly stronger than local inference; if the local model is upgraded above
+    ``0.61``, the floor rises automatically to ``min(0.99, local + 0.05)``.
     """
     if explicit_min_coding_score is not None:
         return round(_clamp_score(explicit_min_coding_score), 3)

@@ -193,6 +193,7 @@ def test_build_model_suites(sync_engine):
     assert {m["model_name"] for m in x570} == {
         "local-llm",
         "local-llm-x570",
+        "local-llm-hass",
         "x570-llm",
         "x570-llm-hass",
         "x570-llm-vl",
@@ -238,7 +239,6 @@ def test_build_model_suites(sync_engine):
         "gx10-llm-hass",
         "gx10-llm-vl",
         "local-llm-gx10",
-        "local-llm-hass",
         "local-llm-vl",
     }
     (vision,) = [m for m in gx10 if m["model_name"] == "local-llm-vl"]

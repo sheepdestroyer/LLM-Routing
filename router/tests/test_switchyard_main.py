@@ -149,7 +149,7 @@ async def test_system_one_decisions_and_pareto_injection(monkeypatch):
         patch("router.main.get_http_client", return_value=mock_http),
         patch("router.main.get_redis", return_value=None),
         patch("router.main.get_langfuse", return_value=fake_lf),
-        patch.dict("os.environ", {"LOCAL_LLM_CODING_SCORE": "0.271"}, clear=False),
+        patch.dict("os.environ", {"LOCAL_LLM_CODING_SCORE": "0.33"}, clear=False),
     ):
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.post(

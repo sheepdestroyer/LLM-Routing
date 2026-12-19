@@ -71,9 +71,10 @@ def test_local_llm_fallback_closure_stays_local():
     assert seen == {"local-llm", "gx10-llm"}
     assert _fallback_closure(config, "local-llm-x570") == {"local-llm-x570", "gx10-llm"}
     assert _fallback_closure(config, "local-llm-gx10") == {"local-llm-gx10", "x570-llm"}
+    assert _fallback_closure(config, "local-llm-hass") == {"local-llm-hass", "gx10-llm-hass"}
     assert "free-cloud-auto" not in seen
     assert "openrouter-auto" not in seen
-    for group in ("local-llm", "local-llm-x570", "local-llm-gx10"):
+    for group in ("local-llm", "local-llm-x570", "local-llm-gx10", "local-llm-hass"):
         for dep in config["model_list"]:
             if dep["model_name"] in _fallback_closure(config, group):
                 assert dep["litellm_params"]["api_base"] in LOCAL_API_BASES
@@ -89,8 +90,11 @@ def test_local_llm_retry_and_cooldown_policy():
     (dep,) = [d for d in config["model_list"] if d["model_name"] == "local-llm"]
     assert dep["model_info"]["allowed_fails_policy"]["InternalServerErrorAllowedFails"] >= 1
     assert dep["model_info"]["cooldown_time"] < config["router_settings"]["cooldown_time"]
-    sampling = {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"}
-    assert not sampling & set(dep["litellm_params"])
+    assert dep["litellm_params"]["temperature"] == 1.0
+    assert dep["litellm_params"]["top_p"] == 0.95
+    assert dep["litellm_params"]["extra_body"] == {"top_k": 64}
+    assert "reasoning_effort" not in dep["litellm_params"]
+    assert not {"presence_penalty", "repeat_penalty", "seed"} & set(dep["litellm_params"])
 
 
 def test_local_llm_vl_vision_route_stays_on_the_lan():
@@ -141,8 +145,11 @@ def test_local_llm_vl_retry_timeout_and_cooldown_policy():
     assert dep["litellm_params"]["request_timeout"] + LOCAL_VL_THINKING_MAX_S <= 600
     assert dep["model_info"]["allowed_fails_policy"]["InternalServerErrorAllowedFails"] >= 1
     assert dep["model_info"]["cooldown_time"] < config["router_settings"]["cooldown_time"]
-    sampling = {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"}
-    assert not sampling & set(dep["litellm_params"])
+    assert dep["litellm_params"]["temperature"] == 1.0
+    assert dep["litellm_params"]["top_p"] == 1.0
+    assert dep["litellm_params"]["extra_body"] == {"min_p": 0.005, "top_k": 0}
+    assert dep["litellm_params"]["reasoning_effort"] == "low"
+    assert not {"presence_penalty", "repeat_penalty", "seed"} & set(dep["litellm_params"])
 
 
 def test_free_cloud_auto_never_falls_back_to_paid_openrouter():

@@ -5,8 +5,8 @@ Splits pooled chat requests (``local-llm``) across x570 (``x570-llm``, primary u
 keeping multi-turn sessions pinned to one host via Valkey (``qfn:pin:chat:{session_id}``)
 with bounded in-memory fallback.
 
-Home Assistant Assist requests (``local-llm-hass``) default to GX10 (``gx10-llm-hass``)
-and fail over strictly within the LAN to x570 (``x570-llm-hass``).
+Home Assistant Assist requests (``local-llm-hass``) default to x570 (``x570-llm-hass``)
+and fail over strictly within the LAN to GX10 (``gx10-llm-hass``).
 """
 
 from __future__ import annotations
@@ -135,11 +135,11 @@ class StickyQfnRouter:
 
     def primary_max_slots(self) -> int:
         """Return max concurrent chat slots on primary x570 before overflowing to gx10."""
-        return _env_pos_int("LOCAL_LLM_PRIMARY_MAX_SLOTS", 1, legacy_name="LOCAL_QWEN_PRIMARY_MAX_SLOTS")
+        return _env_pos_int("LOCAL_LLM_PRIMARY_MAX_SLOTS", 8, legacy_name="LOCAL_QWEN_PRIMARY_MAX_SLOTS")
 
     def gx10_max_slots(self) -> int:
         """Return max concurrent chat slots on GX10 before overflowing to x570."""
-        return _env_pos_int("LOCAL_LLM_GX10_MAX_SLOTS", 4)
+        return _env_pos_int("LOCAL_LLM_GX10_MAX_SLOTS", 8)
 
     def host_max_slots(self, host: str) -> int:
         """Return max concurrent chat slots configured for the given host."""
@@ -154,9 +154,9 @@ class StickyQfnRouter:
         return _env_pos_int("LOCAL_LLM_COOLDOWN_SECONDS", 60, legacy_name="LOCAL_QWEN_COOLDOWN_SECONDS")
 
     def hass_primary(self) -> str:
-        """Return configured primary host for HASS Assist requests ('gx10' or 'x570')."""
-        val = (os.getenv("LOCAL_LLM_HASS_PRIMARY") or os.getenv("LOCAL_QWEN_HASS_PRIMARY") or "gx10").strip().lower()
-        return val if val in HOSTS else "gx10"
+        """Return configured primary host for HASS Assist requests ('x570' or 'gx10')."""
+        val = (os.getenv("LOCAL_LLM_HASS_PRIMARY") or os.getenv("LOCAL_QWEN_HASS_PRIMARY") or "x570").strip().lower()
+        return val if val in HOSTS else "x570"
 
     def is_cooled_down(self, host: str) -> bool:
         """Return True while host is inside its transient-failure cooldown window."""
@@ -369,12 +369,12 @@ class StickyQfnRouter:
     def prometheus_lines(self) -> list[str]:
         """Format sticky QFN inflight and route counters in Prometheus text format."""
         lines = [
-            "# HELP qfn_inflight_requests Current in-flight requests per Qwen3.8-Flash-Next host",
+            "# HELP qfn_inflight_requests Current in-flight requests per local LAN LLM host",
             "# TYPE qfn_inflight_requests gauge",
         ]
         for host in HOSTS:
             lines.append(f'qfn_inflight_requests{{host="{host}"}} {self._inflight[host]}')
-        lines.append("# HELP qfn_route_total Cumulative Qwen3.8-Flash-Next sticky/overflow routing decisions")
+        lines.append("# HELP qfn_route_total Cumulative local LAN LLM sticky/overflow routing decisions")
         lines.append("# TYPE qfn_route_total counter")
         for reason, count in self.metrics.items():
             lines.append(f'qfn_route_total{{reason="{reason}"}} {count}')

@@ -88,14 +88,16 @@ DEPRECATED_MODEL_NAMES = [
 ]
 
 
-# Per-alias sampling for the single Qwen3.8-27B llama-router instance (AGENTS.md L1 amendment,
-# 2026-10-30): one preset serves local-qwen, -hass and -vl, so the hass and vision profiles are
-# request defaults here. Must match the deployments in litellm/config.yaml.
-# hass: thinking off, the model card's non-thinking sampling. vl: thinking on since 2026-11-09
-# (owner decision, TASK-353 rebench), the model card's thinking-mode temperature / top_p (equal to
-# the preset's). Kept explicit: a PATCH of a DB copy merges, so a removed key would stay stored.
-HASS_SAMPLING: dict[str, Any] = {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}
-VL_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 0.95, "seed": 3407}
+# Heterogeneous per-host L1 sampling defaults (AGENTS.md L1):
+# - x570 (Muse Glimmer 1.5 UD-Q4_K_XL on stock llama.cpp): temp 1.0, top_p 0.95, top_k 64.
+# - gx10 (Mistral 5 Nano 95B-A7B MXFP4 on Basalt v0.10.0): temp 1.0, top_p 1.0, min_p 0.005, top_k 0.
+# - *-hass and *-vl aliases add reasoning_effort="low" (never "none", which stock llama.cpp drops
+#   to xhigh). Must match the deployments in litellm/config.yaml identically.
+X570_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 0.95}
+X570_EXTRA_BODY: dict[str, Any] = {"top_k": 64}
+GX10_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 1.0}
+GX10_EXTRA_BODY: dict[str, Any] = {"min_p": 0.005, "top_k": 0}
+LOW_REASONING_EFFORT: dict[str, Any] = {"reasoning_effort": "low"}
 
 # LiteLLM's GET /model/info (remove_sensitive_info_from_deployment, checked on v1.108.0) pops these
 # litellm_params and masks every other key, at any depth, with one of _MASKED_SEGMENTS as an
@@ -325,7 +327,7 @@ class ModelRegistrySync:
         return removed
 
     def build_x570_models(self) -> list[dict[str, Any]]:
-        """Build model definitions for the x570 inference server (Strata on dual RTX 3090)."""
+        """Build model definitions for the x570 inference server (Muse Glimmer 1.5 on llama.cpp)."""
         x570_base = self.x570_llm_url if self.x570_llm_url.endswith("/v1") else f"{self.x570_llm_url}/v1"
         return [
             {
@@ -336,7 +338,8 @@ class ModelRegistrySync:
                     "api_key": "local-token",
                     "request_timeout": 600,
                     "stream_timeout": 120,
-                    "extra_body": {"chat_template_kwargs": {"preserve_thinking": True}},
+                    **X570_SAMPLING,
+                    "extra_body": dict(X570_EXTRA_BODY),
                 },
                 "model_info": {
                     "mode": "chat",
@@ -356,7 +359,8 @@ class ModelRegistrySync:
                     "api_key": "local-token",
                     "request_timeout": 600,
                     "stream_timeout": 120,
-                    "extra_body": {"chat_template_kwargs": {"preserve_thinking": True}},
+                    **X570_SAMPLING,
+                    "extra_body": dict(X570_EXTRA_BODY),
                 },
                 "model_info": {
                     "mode": "chat",
@@ -375,7 +379,8 @@ class ModelRegistrySync:
                     "api_base": x570_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"preserve_thinking": True}},
+                    **X570_SAMPLING,
+                    "extra_body": dict(X570_EXTRA_BODY),
                 },
                 "model_info": {
                     "mode": "chat",
@@ -394,15 +399,16 @@ class ModelRegistrySync:
                     "api_base": x570_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-                    **HASS_SAMPLING,
+                    **X570_SAMPLING,
+                    "extra_body": dict(X570_EXTRA_BODY),
+                    **LOW_REASONING_EFFORT,
                 },
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
                     "max_input_tokens": 262144,
                     "supports_vision": True,
-                    "supports_reasoning": False,
+                    "supports_reasoning": True,
                     "supports_function_calling": True,
                     "is_public_model_group": True,
                 },
@@ -414,8 +420,32 @@ class ModelRegistrySync:
                     "api_base": x570_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
-                    **VL_SAMPLING,
+                    **X570_SAMPLING,
+                    "extra_body": dict(X570_EXTRA_BODY),
+                    **LOW_REASONING_EFFORT,
+                },
+                "model_info": {
+                    "mode": "chat",
+                    "max_tokens": 262144,
+                    "max_input_tokens": 262144,
+                    "supports_vision": True,
+                    "supports_reasoning": True,
+                    "supports_function_calling": True,
+                    "is_public_model_group": True,
+                },
+            },
+            {
+                # Pooled Home Assistant Assist route: x570 primary (0.39s TTFT, 8 slots);
+                # LAN-only fallback (gx10-llm-hass) and deployment cooldown live in litellm/config.yaml.
+                "model_name": "local-llm-hass",
+                "litellm_params": {
+                    "model": "openai/x570-llm",
+                    "api_base": x570_base,
+                    "api_key": "local-token",
+                    "request_timeout": 600,
+                    **X570_SAMPLING,
+                    "extra_body": dict(X570_EXTRA_BODY),
+                    **LOW_REASONING_EFFORT,
                 },
                 "model_info": {
                     "mode": "chat",
@@ -430,7 +460,7 @@ class ModelRegistrySync:
         ]
 
     def build_gx10_models(self) -> list[dict[str, Any]]:
-        """Build model definitions for the GX10 inference server (Basalt on NVIDIA GB10)."""
+        """Build model definitions for the GX10 inference server (Mistral 5 Nano on Basalt)."""
         gx10_base = self.gx10_llm_url if self.gx10_llm_url.endswith("/v1") else f"{self.gx10_llm_url}/v1"
         return [
             {
@@ -441,6 +471,8 @@ class ModelRegistrySync:
                     "api_base": gx10_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
+                    **GX10_SAMPLING,
+                    "extra_body": dict(GX10_EXTRA_BODY),
                 },
                 "model_info": {
                     "mode": "chat",
@@ -460,6 +492,8 @@ class ModelRegistrySync:
                     "api_key": "local-token",
                     "request_timeout": 600,
                     "stream_timeout": 120,
+                    **GX10_SAMPLING,
+                    "extra_body": dict(GX10_EXTRA_BODY),
                 },
                 "model_info": {
                     "mode": "chat",
@@ -478,26 +512,9 @@ class ModelRegistrySync:
                     "api_base": gx10_base,
                     "api_key": "local-token",
                     "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-                    **HASS_SAMPLING,
-                },
-                "model_info": {
-                    "mode": "chat",
-                    "max_tokens": 262144,
-                    "max_input_tokens": 262144,
-                    "supports_vision": True,
-                    "supports_reasoning": False,
-                    "supports_function_calling": True,
-                    "is_public_model_group": True,
-                },
-            },
-            {
-                "model_name": "gx10-llm-vl",
-                "litellm_params": {
-                    "model": "openai/gx10-llm",
-                    "api_base": gx10_base,
-                    "api_key": "local-token",
-                    "request_timeout": 500,
+                    **GX10_SAMPLING,
+                    "extra_body": dict(GX10_EXTRA_BODY),
+                    **LOW_REASONING_EFFORT,
                 },
                 "model_info": {
                     "mode": "chat",
@@ -510,21 +527,22 @@ class ModelRegistrySync:
                 },
             },
             {
-                "model_name": "local-llm-hass",
+                "model_name": "gx10-llm-vl",
                 "litellm_params": {
                     "model": "openai/gx10-llm",
                     "api_base": gx10_base,
                     "api_key": "local-token",
-                    "request_timeout": 600,
-                    "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-                    **HASS_SAMPLING,
+                    "request_timeout": 500,
+                    **GX10_SAMPLING,
+                    "extra_body": dict(GX10_EXTRA_BODY),
+                    **LOW_REASONING_EFFORT,
                 },
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
                     "max_input_tokens": 262144,
                     "supports_vision": True,
-                    "supports_reasoning": False,
+                    "supports_reasoning": True,
                     "supports_function_calling": True,
                     "is_public_model_group": True,
                 },
@@ -538,6 +556,9 @@ class ModelRegistrySync:
                     "api_base": gx10_base,
                     "api_key": "local-token",
                     "request_timeout": 500,
+                    **GX10_SAMPLING,
+                    "extra_body": dict(GX10_EXTRA_BODY),
+                    **LOW_REASONING_EFFORT,
                 },
                 "model_info": {
                     "mode": "chat",
