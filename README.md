@@ -1,8 +1,8 @@
 # Unified LLM Triage & Observability Gateway Stack
 
-This repository contains the production-grade, rootless local deployment configurations, automated scripts, and comprehensive telemetry systems for the **LLM-Routing Gateway** on Fedora 44 (`v0.1.120`).
+This repository contains the production-grade, rootless local deployment configurations, automated scripts, and comprehensive telemetry systems for the **LLM-Routing Gateway** on Fedora 44 (`v0.1.122`).
 
-The gateway exposes a unified OpenAI-compatible endpoint (`/v1/chat/completions`, `/v1/responses`, `/v1/decisions`, `/v1/models`, `/v1/memory`, `/v1/audio`) combining **NVIDIA NeMo Switchyard `v0.4.0`** policy routing (`google/gemini-decision-2` ZDR via OpenRouter Decisions with automatic local `h2o-lightning-4b` fallback and fail-closed `X-Lan-Only` privacy isolation), **Sticky QFN** LAN slot pinning (`x570-llm` + `gx10-llm`), Valkey response & session-pin caching, sandboxed non-confidential free cloud overflow (`free-cloud-auto` via FreeLLMAPI), a live **Control Center** `/dashboard`, and full OpenTelemetry / Langfuse SDK `v5.3.0` observability with exact OpenRouter cost backfill and daily Raven-1 trajectory scoring.
+The gateway exposes a unified OpenAI-compatible endpoint (`/v1/chat/completions`, `/v1/responses`, `/v1/decisions`, `/v1/models`, `/v1/memory`, `/v1/audio`) combining **NVIDIA NeMo Switchyard `v0.5.0`** 3-tier policy routing (`google/gemini-decision-2` ZDR via OpenRouter Decisions with automatic local `h2o-lightning-4b` fallback, `tool_semantics.new` read-only MCP noise suppression, monotonic tier-rank ratchet, toggleable Option 2B cache-aware guard, and fail-closed `X-Lan-Only` privacy isolation), **Sticky QFN** LAN slot pinning (`x570-llm` + `gx10-llm`), Valkey response & session-pin caching, sandboxed non-confidential free cloud overflow (`free-cloud-auto` via FreeLLMAPI), a live **Control Center** `/dashboard`, and full OpenTelemetry / Langfuse SDK `v5.3.0` observability with exact OpenRouter cost backfill and daily Raven-1 trajectory scoring.
 
 ---
 
@@ -29,7 +29,7 @@ graph TD
     Client["Agent / Client (Hermes, Pi, Home Assistant, DIVORCE-IA, sec-digest)"] -->|":5000 (HTTPS via HAProxy)"| Router["FastAPI Triage Router (router/main.py)"]
 
     subgraph RouterLayer ["FastAPI Router Context (:5000)"]
-        Router -->|"route/* (Switchyard v0.4.0)"| Switchyard["SwitchyardEngine (router/switchyard_engine.py)"]
+        Router -->|"route/* (Switchyard v0.5.0)"| Switchyard["SwitchyardEngine (router/switchyard_engine.py)"]
         Switchyard -->|"X-Lan-Only / metadata.lan_only"| LanGuard["Fail-Closed LAN Privacy Guard (forces local-llm)"]
         Switchyard -->|"route/auto & POST /v1/decisions"| Decider["OpenRouter Decisions ZDR (google/gemini-decision-2) + :8086 h2o-lightning-4b fallback"]
         Router -->|"local-llm* / local-llm-hass"| StickyQFN["StickyQfnRouter (router/sticky_qfn.py)"]
@@ -100,7 +100,7 @@ sequenceDiagram
     autonumber
     actor Client as "Agent / Client"
     participant Router as "Triage Router (:5000)"
-    participant Switchyard as "Switchyard v0.4.0 / StickyQFN"
+    participant Switchyard as "Switchyard v0.5.0 / StickyQFN"
     participant Decider as "OpenRouter Decisions ZDR / :8086 Fallback"
     participant Proxy as "LiteLLM (:4000)"
     participant LAN as "x570-llm (:8087) / gx10-llm (:8080)"
@@ -151,8 +151,8 @@ sequenceDiagram
 | `local-llm-hass` | **Pooled LAN Home Assistant Assist (strictly LAN-only)**: `gx10-llm-hass` primary -> `x570-llm-hass` failover (`enable_thinking: false`). Works on `/v1/responses` and `/v1/chat/completions`. | 262,144 |
 | `x570-llm` / `-vl` / `-hass` | **Direct single-host x570 Strata (`:8087`)**, no cross-host fallback. | 262,144 |
 | `gx10-llm` / `-vl` / `-hass` | **Direct single-host GX10 Basalt (`192.168.0.31:8080`)**, no cross-host fallback. | 262,144 |
-| `route/auto` | **Switchyard `composite` (omitted-model default on `/v1/chat/completions`)**: evaluates Turn 1 via `DECISION_BACKEND=openrouter_decisions` (`google/gemini-decision-2` ZDR, `2.0 s` timeout, automatic `:8086` local fallback, `fail_open=true`) against dynamic cutoff `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` (tunable via `/dashboard` slider & `/admin/switchyard-config`) feeding `local-llm` or `openrouter-auto` (pinned to cheapest Pareto winner `OPENROUTER_AUTO_ALLOWED_MODELS[0]` + `cost_tier=low`), with a Valkey-backed **session-sticky escalation ratchet** (`session_ratchet`, 1h sliding TTL, zero mid-session downgrade). Respects `X-Lan-Only: true`. | 262,144 |
-| `route/stage-coding` | **Switchyard `stage_router` (efficient-first)**: starts on `local-llm`, escalates to `openrouter-auto-code` on stall/wrong-signal and latches via session ratchet to prevent cold-cache flip-flops. Respects `X-Lan-Only: true`. | 262,144 |
+| `route/auto` | **Switchyard `composite` + 3-tier pool (`[0.00, 0.70, 1.00]`, omitted-model default on `/v1/chat/completions`)**: evaluates Turn 0 via `DECISION_BACKEND=openrouter_decisions` (`google/gemini-decision-2` ZDR, `2.0 s` timeout, automatic `:8086` local fallback, `fail_open=true`) against dynamic cutoff `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` (tunable via `/dashboard` slider & `/api/dashboard/switchyard` / `/admin/switchyard-config`) feeding `local-llm` (Tier 0) or `openrouter-auto` (Tier 1, `meta/muse-ember-1.1`), with Stage tool-signal escalation to `openrouter-auto-code` (Tier 2, `openai/gpt-6.2-sol`), `tool_semantics.new` read-only MCP noise suppression, Valkey-backed **monotonic tier-rank ratchet** (`session_ratchet`, 1h sliding TTL), and toggleable **Option 2B cache-aware guard** (`SWITCHYARD_CACHE_AWARE_MAX_PENALTY`, default `0.0`). Respects `X-Lan-Only: true`. | 262,144 |
+| `route/stage-coding` | **Switchyard `stage_router` + 3-tier pool (`[0.00, 0.70, 1.00]`, efficient-first)**: starts on `local-llm` (Tier 0), keeps read-only `tool_semantics.new` MCP calls local, escalates to `openrouter-auto` (Tier 1) on exploration/soft errors and `openrouter-auto-code` (Tier 2) on hard overrides, latched via monotonic session ratchet. Respects `X-Lan-Only: true`. | 262,144 |
 | `route/plan-execute` | **Switchyard `stage_router` (capable-first)**: starts on `openrouter-auto-code` and latches per session (`session_ratchet`). Respects `X-Lan-Only: true`. | 262,144 |
 | `route/free-overflow` | **Switchyard `stage_router` (non-confidential overflow)**: `local-llm` primary -> `free-cloud-auto` (FreeLLMAPI). Respects `X-Lan-Only: true`. | 262,144 |
 | `free-cloud-auto` | **Direct FreeLLMAPI non-confidential overflow** (`http://127.0.0.1:3015/v1`), falls back strictly to `local-llm` (never paid OpenRouter). | 131,072 |
@@ -175,11 +175,11 @@ sequenceDiagram
 │   ├── config.yaml              # LiteLLM fallback chains, LAN-only groups, Valkey cache & langfuse_otel
 │   └── entrypoint.py            # LiteLLM startup wrapper
 ├── router/
-│   ├── Dockerfile               # Python 3.15-slim FastAPI image (incl. nemo-switchyard==0.4.0)
+│   ├── Dockerfile               # Python 3.15-slim FastAPI image (incl. nemo-switchyard>=0.5.0,<0.6)
 │   ├── config.yaml              # Router backend targets & defaults
 │   ├── main.py                  # FastAPI Gateway, /v1/decisions, StickyQFN, Langfuse v5, Control Center
 │   ├── dashboard_telemetry.py   # Live Control Center collectors (Switchyard, pool, spend, quota, 11-service probes)
-│   ├── switchyard_engine.py     # NVIDIA NeMo Switchyard v0.4.0 policy engine, ZDR decisions & LAN privacy guard
+│   ├── switchyard_engine.py     # NVIDIA NeMo Switchyard v0.5.0 3-tier pool, monotonic ratchet & Option 2B cache guard
 │   ├── sticky_qfn.py            # Sticky x570/GX10 slot router for /v1/chat/completions & /v1/responses
 │   ├── model_sync.py            # Postgres model sync & deprecated alias pruning (DEPRECATED_MODEL_NAMES)
 │   ├── model_metadata.py        # OpenRouter metadata reconciliation
@@ -206,7 +206,7 @@ sequenceDiagram
 
 ### A. Custom Triage Router (`router/main.py`)
 Exposes the entry endpoint (`http://127.0.0.1:5000/v1`, HTTPS `https://llm-routing.vendeuvre.lan/v1`) and handles:
-- **Switchyard `v0.4.0` Policy Engine (`router/switchyard_engine.py`)**: Drives `route/auto`, `route/stage-coding`, `route/plan-execute`, and `route/free-overflow`, plus authenticated `POST /v1/decisions`. `route/auto` defaults to `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` (live `/dashboard` slider & `GET/POST /admin/switchyard-config`, persisted in Valkey `router:switchyard_auto_base_threshold`) and targets `openrouter-auto` (cheapest Pareto winner), while `route/stage-coding` / `route/plan-execute` target `openrouter-auto-code`. A **session-sticky escalation ratchet** (`router:switchyard_ratchet:*`, `SWITCHYARD_RATCHET_TTL_SECONDS=3600`) locks any escalated `(route, session_id)` to its cloud target so follow-up turns never downgrade back to local and thrash KV caches (`X-Lan-Only: true` always overrides fail-closed).
+- **Switchyard `v0.5.0` Policy Engine (`router/switchyard_engine.py`)**: Drives `route/auto`, `route/stage-coding`, `route/plan-execute`, and `route/free-overflow`, plus authenticated `POST /v1/decisions`. `route/auto` and `route/stage-coding` use a 3-tier pool (`["efficient", "auto_capable", "capable"]`, `positions = [0.00, 0.70, 1.00]`) plus `tool_semantics.new` for read-only MCP/investigation tools. `route/auto` defaults to `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` and `SWITCHYARD_CACHE_AWARE_MAX_PENALTY=0.0` (live via `GET/POST /api/dashboard/switchyard` and `/admin/switchyard-config`, persisted in Valkey `router:switchyard_auto_base_threshold` and `router:switchyard_cache_aware_max_penalty`). A **monotonic tier-rank session ratchet** (`router:switchyard_ratchet:*`, `SWITCHYARD_RATCHET_TTL_SECONDS=3600`) prevents downgrades (clamping Tier 0 proposals when locked at Tier 1), allows Stage upgrades from Tier 1 -> Tier 2 (gated by the toggleable Option 2B cache-aware guard on soft escalations via `router:switchyard_usage:*`, bypassed on hard overrides), and short-circuits once at max tier (`X-Lan-Only: true` always overrides fail-closed).
 - **Fail-Closed LAN Privacy Guard**: Any `route/*` call carrying `X-Lan-Only: true` (or `1`/`yes`) or `metadata.lan_only: true` bypasses Switchyard cloud deciders and cloud targets immediately and executes on `local-llm` (`X-Switchyard-Algorithm: lan_privacy_guard`).
 - **Sticky QFN Router (`router/sticky_qfn.py`)**: Active on both `/v1/chat/completions` and `/v1/responses`. Pins single-slot `local-llm` sessions to `x570-llm` by default (overridable via `metadata.local_llm_primary: "gx10"` or explicit `local-llm-x570` / `local-llm-gx10` pools) via Valkey (`qfn:pin:{pool}:{tenant}:{session}`) and overflows concurrent sessions to the peer host (`LOCAL_LLM_PRIMARY_MAX_SLOTS=1`, `LOCAL_LLM_GX10_MAX_SLOTS=4`), with `60 s` transient-failure cooldown.
 - **Context Pre-Screen (`ROUTER_CONTEXT_LIMITS`)**: Rejects prompts exceeding downstream context limits with HTTP 400 and clamps `/v1/models` advertised limits accordingly.
@@ -278,7 +278,7 @@ Set `LOG_LEVEL=info` (or `warning`/`debug`) in `.env` and run `./start-stack.sh 
 ### 4. Upgrading Production (`scripts/upgrade-prod.sh`)
 Prod runs tagged GitHub releases, never the dev clone:
 ```bash
-~/prod/LLM-Routing/upgrade-prod.sh v0.1.120
+~/prod/LLM-Routing/upgrade-prod.sh v0.1.122
 ```
 This clones the release tag, syncs `pod.yaml`, `start-stack.sh`, `quadlets/`, `litellm/`, `router/`, and `scripts/` without touching `.env`, `data/`, or `backups/`, takes a pre-deploy database backup, pulls `ghcr.io/sheepdestroyer/llm-routing:<tag>`, and verifies stack health.
 

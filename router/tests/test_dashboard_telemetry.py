@@ -571,6 +571,7 @@ async def test_main_valkey_switchyard_sync_client_label_and_backfill_activity():
             )
 
         mock_engine.decide = fake_decide
+        mock_engine.record_session_usage = AsyncMock()
         mock_eval = AsyncMock(
             return_value={
                 "answers": {

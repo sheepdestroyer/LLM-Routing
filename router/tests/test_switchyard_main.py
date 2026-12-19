@@ -1226,7 +1226,8 @@ async def test_switchyard_threshold_valkey_sync_and_admin_endpoints(monkeypatch)
             assert r_reset.status_code == 200
             assert r_reset.json()["switchyard"]["auto_base_threshold"] == 0.82
             assert r_reset.json()["switchyard"]["source"] == "env"
-            fake_redis.delete.assert_awaited_with(main.VALKEY_SWITCHYARD_THRESHOLD_KEY)
+            fake_redis.delete.assert_any_await(main.VALKEY_SWITCHYARD_THRESHOLD_KEY)
+            fake_redis.delete.assert_any_await(main.VALKEY_SWITCHYARD_CACHE_PENALTY_KEY)
 
     # Redis error & Redis None on update/reset remain non-fatal
     with patch("router.main.get_redis", return_value=bad_redis):
@@ -1286,3 +1287,255 @@ async def test_valkey_switchyard_ratchet_helpers_and_openrouter_auto_pinning():
             "cost_tier": "low",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_switchyard_cache_aware_valkey_usage_dashboard_endpoints_and_usage_capture(monkeypatch):
+    monkeypatch.delenv("SWITCHYARD_AUTO_BASE_THRESHOLD", raising=False)
+    monkeypatch.delenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY", raising=False)
+    monkeypatch.setenv("ROUTER_API_KEY", "admin-secret")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-master")
+    monkeypatch.setattr(main, "_switchyard_engine", None)
+    monkeypatch.setattr(main, "_switchyard_threshold_override", None)
+    monkeypatch.setattr(main, "_switchyard_cache_penalty_override", None)
+
+    # 1. Token extraction & Valkey usage helpers
+    assert main._safe_nonneg_int(None) == 0
+    assert main._safe_nonneg_int(True) == 0
+    assert main._safe_nonneg_int("bad") == 0
+    assert main._safe_nonneg_int(-5) == 0
+    assert main._safe_nonneg_int("42") == 42
+
+    assert main._extract_usage_token_counts({}) is None
+    assert main._extract_usage_token_counts({"usage": "bad"}) is None
+    assert main._extract_usage_token_counts({"usage": {"prompt_tokens": 0}}) is None
+    assert main._extract_usage_token_counts(
+        {
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 200,
+                "prompt_tokens_details": {"cached_tokens": 800},
+            }
+        }
+    ) == (1000, 800, 200)
+    assert main._extract_usage_token_counts(
+        {
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 50,
+                "cache_read_input_tokens": 999,
+            }
+        }
+    ) == (500, 500, 50)
+
+    with patch("router.main.get_redis", return_value=None):
+        assert await main._valkey_get_switchyard_usage("s1") is None
+        await main._valkey_set_switchyard_usage("s1", {"model": "openrouter-auto"}, 60)
+
+    fake_redis = AsyncMock()
+    fake_redis.get.side_effect = [
+        None,
+        b"not-json",
+        b"[1, 2, 3]",
+        b'{"model":"openrouter-auto","prompt_tokens":100,"cached_tokens":80,"completion_tokens":10}',
+    ]
+    with patch("router.main.get_redis", return_value=fake_redis):
+        assert await main._valkey_get_switchyard_usage("s1") is None
+        assert await main._valkey_get_switchyard_usage("s2") is None
+        assert await main._valkey_get_switchyard_usage("s3") is None
+        assert await main._valkey_get_switchyard_usage("s4") == {
+            "model": "openrouter-auto",
+            "prompt_tokens": 100,
+            "cached_tokens": 80,
+            "completion_tokens": 10,
+        }
+        await main._valkey_set_switchyard_usage("s4", {"model": "openrouter-auto"}, 120)
+    fake_redis.set.assert_awaited_once_with(
+        f"{main.VALKEY_SWITCHYARD_USAGE_PREFIX}s4",
+        '{"model":"openrouter-auto"}',
+        ex=120,
+    )
+
+    # 2. cache_aware_max_penalty env/default/valkey state & sync_switchyard_config_from_valkey
+    assert main.get_switchyard_threshold_state()["cache_aware_max_penalty"] == 0.0
+    assert main.get_switchyard_threshold_state()["cache_aware_source"] == "default"
+    monkeypatch.setenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY", "3.5")
+    assert main.get_switchyard_threshold_state()["cache_aware_max_penalty"] == 3.5
+    assert main.get_switchyard_threshold_state()["cache_aware_source"] == "env"
+
+    kv_store: dict[str, object] = {
+        main.VALKEY_SWITCHYARD_THRESHOLD_KEY: b"0.72",
+        main.VALKEY_SWITCHYARD_CACHE_PENALTY_KEY: b"2.50",
+    }
+    kv_redis = AsyncMock()
+    kv_redis.get.side_effect = lambda k: kv_store.get(k)
+    kv_redis.set.side_effect = lambda k, v, **_kw: kv_store.__setitem__(k, v)
+    kv_redis.delete.side_effect = lambda k: kv_store.pop(k, None)
+
+    with patch("router.main.get_redis", return_value=kv_redis):
+        # Sync before engine exists
+        await main.sync_switchyard_config_from_valkey()
+        assert main._switchyard_cache_penalty_override == 2.5
+        assert main.get_switchyard_threshold_state()["cache_aware_source"] == "valkey"
+
+        # Instantiate engine and re-sync string value + None reset
+        eng = main.get_switchyard_engine()
+        assert eng.cache_aware_max_penalty == 2.5
+        kv_store[main.VALKEY_SWITCHYARD_CACHE_PENALTY_KEY] = "4.0"
+        await main.sync_switchyard_config_from_valkey()
+        assert eng.cache_aware_max_penalty == 4.0
+
+        kv_store.pop(main.VALKEY_SWITCHYARD_CACHE_PENALTY_KEY)
+        await main.sync_switchyard_config_from_valkey()
+        assert main._switchyard_cache_penalty_override is None
+        assert eng.cache_aware_max_penalty == 3.5
+
+        # None with engine = None
+        monkeypatch.setattr(main, "_switchyard_engine", None)
+        await main.sync_switchyard_config_from_valkey()
+
+    # 3. GET/POST /api/dashboard/switchyard + POST /admin/switchyard-config combinations
+    transport = httpx.ASGITransport(app=main.app)
+    with patch("router.main.get_redis", return_value=kv_redis):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_get = await client.get("/api/dashboard/switchyard")
+            assert r_get.status_code == 200
+            body_get = r_get.json()
+            assert body_get["cache_aware_max_penalty"] == 3.5
+            assert body_get["auto_base_threshold"] == 0.72
+            assert body_get["switchyard"]["cache_aware_max_penalty"] == 3.5
+
+            r_unauth = await client.post("/api/dashboard/switchyard", json={"cache_aware_max_penalty": 2.5})
+            assert r_unauth.status_code in (401, 403)
+
+            r_empty = await client.post(
+                "/api/dashboard/switchyard",
+                json={},
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_empty.status_code == 422
+
+            r_bad_pen = await client.post(
+                "/api/dashboard/switchyard",
+                json={"cache_aware_max_penalty": 0.5},
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_bad_pen.status_code == 422
+
+            r_set_pen = await client.post(
+                "/api/dashboard/switchyard",
+                json={"cache_aware_max_penalty": 2.5},
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_set_pen.status_code == 200
+            assert r_set_pen.json()["cache_aware_max_penalty"] == 2.5
+            assert kv_store[main.VALKEY_SWITCHYARD_CACHE_PENALTY_KEY] == "2.50"
+
+            r_set_both = await client.post(
+                "/api/dashboard/switchyard",
+                json={"auto_base_threshold": 0.80, "cache_aware_max_penalty": 0.0},
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_set_both.status_code == 200
+            assert r_set_both.json()["auto_base_threshold"] == 0.80
+            assert r_set_both.json()["cache_aware_max_penalty"] == 0.0
+
+            r_reset = await client.post(
+                "/api/dashboard/switchyard",
+                json={"reset": True},
+                headers={"Authorization": "Bearer admin-secret"},
+            )
+            assert r_reset.status_code == 200
+            assert r_reset.json()["cache_aware_max_penalty"] == 3.5
+            assert r_reset.json()["cache_aware_source"] == "env"
+
+    # Redis error & Redis None on update_switchyard_cache_aware_max_penalty
+    bad_redis = AsyncMock()
+    bad_redis.set.side_effect = RuntimeError("redis down")
+    bad_redis.delete.side_effect = RuntimeError("redis down")
+    with patch("router.main.get_redis", return_value=bad_redis):
+        st1 = await main.update_switchyard_cache_aware_max_penalty(max_penalty=2.0)
+        assert st1["cache_aware_max_penalty"] == 2.0
+        st2 = await main.update_switchyard_cache_aware_max_penalty(reset=True)
+        assert st2["cache_aware_max_penalty"] == 3.5
+
+    with patch("router.main.get_redis", return_value=None):
+        st3 = await main.update_switchyard_cache_aware_max_penalty(max_penalty=2.5)
+        assert st3["cache_aware_max_penalty"] == 2.5
+        st4 = await main.update_switchyard_cache_aware_max_penalty(reset=True)
+        assert st4["cache_aware_max_penalty"] == 3.5
+
+    # 4. Streaming & non-streaming /v1/chat/completions record session usage into SwitchyardEngine
+    monkeypatch.delenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY", raising=False)
+    monkeypatch.setattr(main, "_switchyard_engine", None)
+    monkeypatch.setattr(main, "_switchyard_threshold_override", None)
+    monkeypatch.setattr(main, "_switchyard_cache_penalty_override", None)
+    eng = main.get_switchyard_engine()
+    eng.reset_ratchet()
+
+    fake_non_stream_resp = MagicMock()
+    fake_non_stream_resp.status_code = 200
+    fake_non_stream_resp.json.return_value = {
+        "id": "chatcmpl-u1",
+        "model": "meta/muse-ember-1.1",
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {
+            "prompt_tokens": 50000,
+            "completion_tokens": 200,
+            "prompt_tokens_details": {"cached_tokens": 45000},
+        },
+    }
+
+    class _FakeStreamResp:
+        status_code = 200
+
+        async def aiter_bytes(self):
+            yield (
+                b'data: {"id":"chatcmpl-u2","choices":[{"delta":{"content":"hi"}}]}\n\n'
+                b'data: {"id":"chatcmpl-u2","choices":[],"usage":{"prompt_tokens":60000,"completion_tokens":300,"prompt_tokens_details":{"cached_tokens":54000}}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+
+        async def aclose(self):
+            return None
+
+    fake_http = AsyncMock()
+    fake_http.post.return_value = fake_non_stream_resp
+    fake_http.build_request = MagicMock(return_value=MagicMock())
+    fake_http.send.return_value = _FakeStreamResp()
+
+    with (
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main.get_http_client", return_value=fake_http),
+        patch("router.main.save_persisted_stats", new_callable=AsyncMock),
+    ):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_ns = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer admin-secret", "X-Session-ID": "sess-usage-ns"},
+                json={"model": "openrouter-auto", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+            )
+            assert r_ns.status_code == 200
+            snap_ns = await eng._lookup_session_usage("sess-usage-ns")
+            assert snap_ns is not None
+            assert snap_ns.model == "openrouter-auto"
+            assert snap_ns.prompt_tokens == 50000
+            assert snap_ns.cached_tokens == 45000
+            assert snap_ns.completion_tokens == 200
+
+            r_st = await client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer admin-secret", "X-Session-ID": "sess-usage-st"},
+                json={"model": "openrouter-auto", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+            )
+            assert r_st.status_code == 200
+            snap_st = await eng._lookup_session_usage("sess-usage-st")
+            assert snap_st is not None
+            assert snap_st.model == "openrouter-auto"
+            assert snap_st.prompt_tokens == 60000
+            assert snap_st.cached_tokens == 54000
+            assert snap_st.completion_tokens == 300
+
+    monkeypatch.setattr(main, "_switchyard_engine", None)
+    monkeypatch.setattr(main, "_switchyard_threshold_override", None)
+    monkeypatch.setattr(main, "_switchyard_cache_penalty_override", None)

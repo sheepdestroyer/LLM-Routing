@@ -102,6 +102,9 @@ def test_price_parsing_and_aaii_loading(tmp_path: Path):
     assert mod._canonicalize_guardrail_model("perplexity/pplx-decider-v1.3-20261112:free") == (
         "perplexity/pplx-decider-v1.3:free"
     )
+    assert mod._canonicalize_model_family("deepseek/deepseek-v4.1-flash-1214") == "deepseek/deepseek-v4.1-flash"
+    assert mod._canonicalize_model_family("meta/muse-ember-1.1-20261208") == "meta/muse-ember-1.1"
+    assert mod._parse_positive_float_map("not-a-mapping") == {}
     assert mod._parse_csv_list(None) == []
     assert mod._parse_csv_list("a, ,b") == ["a", "b"]
     assert mod._parse_int_thresholds("80, 50, 0, -5, 80") == [50, 80]
@@ -122,7 +125,14 @@ def test_price_parsing_and_aaii_loading(tmp_path: Path):
                     "skip/zero": 0,
                     "skip/neg": -5,
                     "openai/gpt-6.2-sol": "61.0",
-                }
+                },
+                "index_total_cost_usd": {
+                    "meta/muse-ember-1.1": 73.64,
+                    "openai/gpt-6.2-sol": 1014.39,
+                },
+                "cost_per_task_usd": {
+                    "meta/muse-ember-1.1": 0.0882,
+                },
             }
         ),
         encoding="utf-8",
@@ -131,6 +141,13 @@ def test_price_parsing_and_aaii_loading(tmp_path: Path):
         "meta/muse-ember-1.1": 41.0,
         "openai/gpt-6.2-sol": 61.0,
     }
+    static_metrics = mod.load_static_aa_metrics(good_file)
+    assert static_metrics["meta/muse-ember-1.1"] == mod.ArtificialAnalysisMetrics(
+        aaii=41.0, index_total_cost_usd=73.64, cost_per_task_usd=0.0882
+    )
+    assert static_metrics["openai/gpt-6.2-sol"] == mod.ArtificialAnalysisMetrics(
+        aaii=61.0, index_total_cost_usd=1014.39, cost_per_task_usd=None
+    )
 
 
 def test_http_helpers_and_paginated_artificial_analysis_refresh():
@@ -151,12 +168,45 @@ def test_http_helpers_and_paginated_artificial_analysis_refresh():
     assert mod._extract_aa_index({"evaluations": {"artificial_analysis_intelligence_index": "bad"}}) is None
     assert mod._extract_aa_index({"evaluations": {"artificial_analysis_intelligence_index": -1}}) is None
     assert mod._extract_aa_index({}) is None
+    assert mod._extract_aa_metrics({}) is None
+    assert mod._extract_aa_metrics(
+        {
+            "evaluations": {"artificial_analysis_intelligence_index": 54.0},
+            "artificial_analysis_intelligence_index_cost": {
+                "total_cost": 1014.39,
+                "cost_per_task": {"total_cost": 1.14},
+            },
+        }
+    ) == mod.ArtificialAnalysisMetrics(aaii=54.0, index_total_cost_usd=1014.39, cost_per_task_usd=1.14)
+    assert mod._extract_aa_metrics(
+        {
+            "evaluations": {"artificial_analysis_intelligence_index": 37.0},
+            "artificial_analysis_intelligence_index_cost": {"total_cost": 73.64, "cost_per_task": "invalid"},
+        }
+    ) == mod.ArtificialAnalysisMetrics(aaii=37.0, index_total_cost_usd=73.64, cost_per_task_usd=None)
+
+    # _prefer_aa_metrics tie-breaking (higher AAII wins, else fills missing index cost, else keeps existing)
+    m_low = mod.ArtificialAnalysisMetrics(aaii=37.0, index_total_cost_usd=None)
+    m_with_cost = mod.ArtificialAnalysisMetrics(aaii=37.0, index_total_cost_usd=73.64)
+    m_other = mod.ArtificialAnalysisMetrics(aaii=37.0, index_total_cost_usd=90.0)
+    m_high = mod.ArtificialAnalysisMetrics(aaii=40.0, index_total_cost_usd=100.0)
+    assert mod._prefer_aa_metrics(None, m_low) == m_low
+    assert mod._prefer_aa_metrics(m_low, m_with_cost) == m_with_cost
+    assert mod._prefer_aa_metrics(m_with_cost, m_other) == m_with_cost
+    assert mod._prefer_aa_metrics(m_with_cost, m_high) == m_high
 
     page1 = {
         "pagination": {"page": 1, "has_more": True},
         "data": [
             "skip-non-mapping",
-            {"slug": "muse-ember-1-1", "evaluations": {"artificial_analysis_intelligence_index": 42.5}},
+            {
+                "slug": "muse-ember-1-1",
+                "evaluations": {"artificial_analysis_intelligence_index": 42.5},
+                "artificial_analysis_intelligence_index_cost": {
+                    "total_cost": 73.64,
+                    "cost_per_task": {"total_cost": 0.0882},
+                },
+            },
             {"slug": "openai/gpt-6.2-sol", "artificial_analysis_intelligence_index": 62.0},
             {"slug": "", "artificial_analysis_intelligence_index": 70.0},
             {"slug": "unknown-model", "artificial_analysis_intelligence_index": 50.0},
@@ -180,6 +230,14 @@ def test_http_helpers_and_paginated_artificial_analysis_refresh():
             "openai/gpt-6.2-sol": 62.0,
             "anthropic/claude-haiku-5.5": 44.0,
         }
+    with patch("urllib.request.urlopen", side_effect=[_FakeResponse(page1), _FakeResponse(page2)]):
+        refreshed_m = mod.fetch_artificial_analysis_metrics(
+            "aa-key",
+            known_model_ids=["meta/muse-ember-1.1", "openai/gpt-6.2-sol"],
+            openrouter_models=_sample_catalog(),
+        )
+        assert refreshed_m["meta/muse-ember-1.1"].index_total_cost_usd == 73.64
+        assert refreshed_m["meta/muse-ember-1.1"].cost_per_task_usd == 0.0882
 
     with patch("urllib.request.urlopen", return_value=_FakeResponse({"data": "bad"})):
         assert (
@@ -235,6 +293,55 @@ def test_pareto_frontier_guardrail_budget_and_email_helpers(tmp_path: Path, monk
         "openai/gpt-6.2-sol",
     ]
     assert [c.model_id for c in mod.select_top_k_from_frontier(frontier, 10)] == [c.model_id for c in frontier]
+
+    # Real-cost upper convex hull eliminates concave models (deepseek-v4.1-flash, gpt-6.1-terra) & caps expensive models (gemini-helium)
+    real_catalog = [
+        {
+            "id": "meta/muse-ember-1.1",
+            "context_length": 1048576,
+            "pricing": {"prompt": "0.00000007", "completion": "0.00000035", "input_cache_read": "0.000000002"},
+        },
+        {
+            "id": "deepseek/deepseek-v4.1-flash",
+            "context_length": 1048576,
+            "pricing": {"prompt": "0.00000005", "completion": "0.00000048", "input_cache_read": "0.000000018"},
+        },
+        {
+            "id": "openai/gpt-6.1-terra",
+            "context_length": 1050000,
+            "pricing": {"prompt": "0.000001", "completion": "0.000005", "input_cache_read": "0.00000005"},
+        },
+        {
+            "id": "openai/gpt-6.2-sol",
+            "context_length": 1050000,
+            "pricing": {"prompt": "0.000002", "completion": "0.00001", "input_cache_read": "0.0000001"},
+        },
+        {
+            "id": "google/gemini-helium",
+            "context_length": 1048576,
+            "pricing": {"prompt": "0.0000015", "completion": "0.0000075"},
+        },
+    ]
+    real_metrics = {
+        "meta/muse-ember-1.1": mod.ArtificialAnalysisMetrics(37.0, 73.64, 0.0882),
+        "deepseek/deepseek-v4.1-flash": mod.ArtificialAnalysisMetrics(38.0, 608.88, 0.97),
+        "openai/gpt-6.1-terra": mod.ArtificialAnalysisMetrics(47.0, 932.54, 1.08),
+        "openai/gpt-6.2-sol": mod.ArtificialAnalysisMetrics(54.0, 1014.39, 1.14),
+        "google/gemini-helium": mod.ArtificialAnalysisMetrics(55.0, 4271.67, 3.80),
+    }
+    real_cands = mod.build_candidates(
+        real_catalog,
+        real_metrics,
+        refreshed_ids=set(real_metrics),
+        min_aaii=36.0,
+        max_blended_usd=5.0,
+        max_index_cost_usd=1500.0,
+    )
+    assert "google/gemini-helium" not in [c.model_id for c in real_cands]
+    real_frontier = mod.compute_pareto_frontier(real_cands)
+    assert [c.model_id for c in real_frontier] == ["meta/muse-ember-1.1", "openai/gpt-6.2-sol"]
+    md_real = mod.render_markdown_report(real_cands, real_frontier, real_frontier)
+    assert "$73.64" in md_real and "$1,014.39" in md_real and "Index Cost" in md_real and "$/Task" in md_real
 
     # Guardrail model dedup + idempotency checks
     gm = mod.build_guardrail_allowed_models(
@@ -380,7 +487,15 @@ def test_pareto_frontier_guardrail_budget_and_email_helpers(tmp_path: Path, monk
 def test_cli_main_full_lifecycle_alerts_and_errors(tmp_path: Path, capsys, monkeypatch):
     aaii_file = tmp_path / "aaii.json"
     aaii_file.write_text(
-        json.dumps({"scores": {"meta/muse-ember-1.1": 41.0, "openai/gpt-6.2-sol": 57.0}}),
+        json.dumps(
+            {
+                "scores": {
+                    "meta/muse-ember-1.1": 41.0,
+                    "openai/gpt-6.2-sol": 57.0,
+                    "openai/gpt-6.2-sol-1214": 59.0,
+                }
+            }
+        ),
         encoding="utf-8",
     )
     env_file = tmp_path / ".env"
@@ -407,7 +522,13 @@ def test_cli_main_full_lifecycle_alerts_and_errors(tmp_path: Path, capsys, monke
     reloaded = []
     with (
         patch.object(mod, "fetch_openrouter_models", return_value=_sample_catalog()),
-        patch.object(mod, "fetch_artificial_analysis_scores", return_value={"openai/gpt-6.2-sol": 58.0}),
+        patch.object(
+            mod,
+            "fetch_artificial_analysis_metrics",
+            return_value={
+                "openai/gpt-6.2-sol": mod.ArtificialAnalysisMetrics(58.0, 1014.39, 1.14),
+            },
+        ),
         patch.object(
             mod,
             "get_guardrail",
@@ -471,7 +592,7 @@ def test_cli_main_full_lifecycle_alerts_and_errors(tmp_path: Path, capsys, monke
     # 2. Second run idempotent: guardrail matches, env unchanged, no new alerts, markdown output, explicit extra-models
     with (
         patch.object(mod, "fetch_openrouter_models", return_value=_sample_catalog()),
-        patch.object(mod, "fetch_artificial_analysis_scores", side_effect=RuntimeError("aa down")),
+        patch.object(mod, "fetch_artificial_analysis_metrics", side_effect=RuntimeError("aa down")),
         patch.object(
             mod,
             "get_guardrail",
