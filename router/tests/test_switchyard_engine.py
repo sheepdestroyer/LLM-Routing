@@ -380,8 +380,9 @@ async def test_switchyard_engine_call_model_empty_stream_and_error(monkeypatch):
 
 
 def test_pareto_threshold_helpers(monkeypatch):
+    assert DEFAULT_LOCAL_LLM_CODING_SCORE == 0.33
     assert resolve_pareto_min_coding_score() == PARETO_HIGH_TIER_MIN
-    assert resolve_pareto_min_coding_score(local_coding_score=0.271) == 0.66
+    assert resolve_pareto_min_coding_score(local_coding_score=0.33) == 0.66
     assert resolve_pareto_min_coding_score(local_coding_score=0.72) == 0.77
     assert resolve_pareto_min_coding_score(local_coding_score=0.10) == PARETO_MEDIUM_TIER_MIN
     assert resolve_pareto_min_coding_score(local_coding_score=1.5) == 0.99

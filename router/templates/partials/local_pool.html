@@ -4,7 +4,7 @@
 <div class="pool-meta-strip">
     <span class="meta-pill">Sticky: <strong>{% if pool.enabled|default(true) %}ON{% else %}OFF{% endif %}</strong></span>
     <span class="meta-pill">Pin TTL: <strong>{{ pool.sticky_ttl_seconds|default(1800) }}s</strong></span>
-    <span class="meta-pill">HASS Primary: <strong>{{ pool.hass_primary|default('gx10') }}</strong></span>
+    <span class="meta-pill">HASS Primary: <strong>{{ pool.hass_primary|default('x570') }}</strong></span>
 </div>
 
 <div class="pool-hosts-grid">

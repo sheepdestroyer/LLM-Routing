@@ -482,6 +482,22 @@ async def _probe_strata_slots(client: Any, base_url: str) -> list[dict[str, Any]
         return []
 
 
+def _is_engine_loaded(ok: bool, payload: Mapping[str, Any]) -> bool:
+    """Return True when a local LLM /health response indicates the engine is ready.
+
+    Handles both Basalt/Strata (``{"loaded": true, ...}``) and stock ``llama-server``
+    (``{"status": "ok"}`` with HTTP 503 while loading).
+    """
+    if not ok:
+        return False
+    if "loaded" in payload:
+        return bool(payload["loaded"])
+    status = payload.get("status")
+    if isinstance(status, str):
+        return status.strip().lower() in ("ok", "healthy", "ready")
+    return True
+
+
 def _format_engine_detail(payload: Mapping[str, Any], *, fallback: str = "") -> str:
     parts: list[str] = []
     service = payload.get("service") or payload.get("engine")
@@ -543,19 +559,22 @@ async def probe_backend_health(
         (hindsight_ok, hindsight_payload),
     ) = health_results
 
+    x570_ready = _is_engine_loaded(x570_ok, x570_payload)
+    gx10_ready = _is_engine_loaded(gx10_ok, gx10_payload)
+
     result: dict[str, Any] = {
         "x570_llm": {
-            "online": x570_ok,
+            "online": x570_ready,
             "port": extract_port_label(x570_base, ":8087"),
-            "detail": _format_engine_detail(x570_payload, fallback="strata"),
+            "detail": _format_engine_detail(x570_payload, fallback="llama-server"),
             "slots": x570_slots,
-            "loaded": bool(x570_payload.get("loaded", x570_ok)),
+            "loaded": x570_ready,
         },
         "gx10_llm": {
-            "online": gx10_ok,
+            "online": gx10_ready,
             "port": extract_port_label(gx10_base, "192.168.0.31:8080"),
             "detail": _format_engine_detail(gx10_payload, fallback="basalt"),
-            "loaded": bool(gx10_payload.get("loaded", gx10_ok)),
+            "loaded": gx10_ready,
         },
         "local_embed": {
             "online": embed_ok,
@@ -606,7 +625,7 @@ def build_health_groups(
             )
         return False, default_port, default_detail
 
-    x570_ok, x570_port, x570_detail = _entry("x570_llm", ":8087", "strata")
+    x570_ok, x570_port, x570_detail = _entry("x570_llm", ":8087", "llama-server")
     gx10_ok, gx10_port, gx10_detail = _entry("gx10_llm", "192.168.0.31:8080", "basalt")
     embed_ok, embed_port, embed_detail = _entry("local_embed", ":8083", "llama-router")
     clf_ok, clf_port, clf_detail = _entry("local_classifier", ":8086", "system-one")

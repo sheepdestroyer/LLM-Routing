@@ -4326,7 +4326,7 @@ async def get_dashboard_data():
         probe_info = backend_health.get(probe_key) or {}
         host_row["online"] = bool(probe_info.get("online", False))
         host_row["port"] = probe_info.get("port") or (":8087" if host_row["host"] == "x570" else "192.168.0.31:8080")
-        host_row["detail"] = probe_info.get("detail") or ("strata" if host_row["host"] == "x570" else "basalt")
+        host_row["detail"] = probe_info.get("detail") or ("llama-server" if host_row["host"] == "x570" else "basalt")
         host_row["slots"] = list(probe_info.get("slots") or [])
 
     health_groups = build_health_groups(

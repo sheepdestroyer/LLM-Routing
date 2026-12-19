@@ -1,0 +1,113 @@
+"""Contract for heterogeneous per-host L1 sampling defaults across x570 and GX10 deployments.
+
+Each host serves a single generic model ID (x570-llm / gx10-llm):
+- x570 (Muse Glimmer 1.5 UD-Q4_K_XL on stock llama.cpp): temp 1.0, top_p 0.95, top_k 64.
+- gx10 (Mistral 5 Nano 95B-A7B MXFP4 on Basalt v0.10.0): temp 1.0, top_p 1.0, min_p 0.005, top_k 0.
+- *-hass and *-vl aliases enforce reasoning_effort="low" (never "none", which stock llama.cpp drops
+  to xhigh).
+- local-llm-hass is x570-primary with gx10-llm-hass failover; local-llm-vl is gx10-primary with
+  x570-llm-vl failover (request_timeout=500).
+litellm/config.yaml and router/model_sync.py must agree identically on every local deployment.
+"""
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import yaml
+
+from router.model_sync import (
+    GX10_EXTRA_BODY,
+    GX10_SAMPLING,
+    LOW_REASONING_EFFORT,
+    X570_EXTRA_BODY,
+    X570_SAMPLING,
+    ModelRegistrySync,
+)
+
+# (sampling, extra_body, reasoning_effort | None, supports_reasoning, expected_timeout)
+EXPECTED: dict[str, tuple[dict, dict, str | None, bool, int]] = {
+    # x570 (Muse Glimmer 1.5)
+    "local-llm": (X570_SAMPLING, X570_EXTRA_BODY, None, True, 600),
+    "local-llm-x570": (X570_SAMPLING, X570_EXTRA_BODY, None, True, 600),
+    "x570-llm": (X570_SAMPLING, X570_EXTRA_BODY, None, True, 600),
+    "x570-llm-hass": (X570_SAMPLING, X570_EXTRA_BODY, "low", True, 600),
+    "x570-llm-vl": (X570_SAMPLING, X570_EXTRA_BODY, "low", True, 600),
+    "local-llm-hass": (X570_SAMPLING, X570_EXTRA_BODY, "low", True, 600),
+    # gx10 (Mistral 5 Nano)
+    "gx10-llm": (GX10_SAMPLING, GX10_EXTRA_BODY, None, True, 600),
+    "local-llm-gx10": (GX10_SAMPLING, GX10_EXTRA_BODY, None, True, 600),
+    "gx10-llm-hass": (GX10_SAMPLING, GX10_EXTRA_BODY, "low", True, 600),
+    "gx10-llm-vl": (GX10_SAMPLING, GX10_EXTRA_BODY, "low", True, 500),
+    "local-llm-vl": (GX10_SAMPLING, GX10_EXTRA_BODY, "low", True, 500),
+}
+FORBIDDEN_LEGACY_KEYS = {"presence_penalty", "repeat_penalty", "seed", "top_k", "min_p"}
+CONFIG = Path(__file__).resolve().parents[1] / "litellm/config.yaml"
+
+
+def _check(
+    name: str,
+    deployment: dict,
+    sampling: dict,
+    extra_body: dict,
+    reasoning_effort: str | None,
+    supports_reasoning: bool,
+    timeout: int,
+) -> None:
+    params = deployment["litellm_params"]
+    assert params["extra_body"] == extra_body, name
+    assert "chat_template_kwargs" not in params["extra_body"], name
+    for key, value in sampling.items():
+        assert params[key] == value, (name, key)
+    if reasoning_effort is None:
+        assert "reasoning_effort" not in params, name
+    else:
+        assert params["reasoning_effort"] == reasoning_effort, name
+        assert params["reasoning_effort"] != "none", name
+    assert not (FORBIDDEN_LEGACY_KEYS & set(params)), (name, set(params) & FORBIDDEN_LEGACY_KEYS)
+    assert params["request_timeout"] == timeout, name
+    assert deployment["model_info"]["supports_reasoning"] is supports_reasoning, name
+
+
+def test_profiles():
+    assert X570_SAMPLING == {"temperature": 1.0, "top_p": 0.95}
+    assert X570_EXTRA_BODY == {"top_k": 64}
+    assert GX10_SAMPLING == {"temperature": 1.0, "top_p": 1.0}
+    assert GX10_EXTRA_BODY == {"min_p": 0.005, "top_k": 0}
+    assert LOW_REASONING_EFFORT == {"reasoning_effort": "low"}
+
+
+def test_config_yaml_alias_params():
+    config = yaml.safe_load(CONFIG.read_text())
+    deployments = {m["model_name"]: m for m in config["model_list"]}
+    for name, expected in EXPECTED.items():
+        _check(name, deployments[name], *expected)
+    fallbacks = {name: targets for entry in config["litellm_settings"]["fallbacks"] for name, targets in entry.items()}
+    assert fallbacks["local-llm-hass"] == ["gx10-llm-hass"]
+    assert fallbacks["local-llm-vl"] == ["x570-llm-vl"]
+    assert fallbacks["local-llm"] == ["gx10-llm"]
+
+
+def test_model_sync_alias_params_match_config_yaml():
+    config = yaml.safe_load(CONFIG.read_text())
+    yaml_deployments = {m["model_name"]: m for m in config["model_list"]}
+
+    sync = ModelRegistrySync(
+        litellm_url="http://test-litellm:4000",
+        master_key="sk-test-key",
+        llama_server_url="http://test-llama:8083",
+        whisper_server_url="http://test-whisper:8084",
+        classifier_url="http://test-classifier:8086",
+        client=MagicMock(),
+    )
+    sync_deployments = {m["model_name"]: m for m in (sync.build_x570_models() + sync.build_gx10_models())}
+    assert set(sync_deployments) == set(EXPECTED)
+
+    for name, expected in EXPECTED.items():
+        _check(name, sync_deployments[name], *expected)
+        # Verify exact sampling & routing param parity with litellm/config.yaml (excluding api_base placeholder)
+        yaml_p = {k: v for k, v in yaml_deployments[name]["litellm_params"].items() if k != "api_base"}
+        sync_p = {k: v for k, v in sync_deployments[name]["litellm_params"].items() if k != "api_base"}
+        assert sync_p == yaml_p, name
+
+    bodies = [sync_deployments[name]["litellm_params"]["extra_body"] for name in EXPECTED]
+    assert len({id(body) for body in bodies}) == len(bodies)

@@ -63,10 +63,10 @@ def test_env_helpers_and_transient_status(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
     assert qfn.enabled is True
-    assert qfn.primary_max_slots() == 1
+    assert qfn.primary_max_slots() == 8
     assert qfn.sticky_ttl_seconds() == 1800
     assert qfn.cooldown_seconds() == 60
-    assert qfn.hass_primary() == "gx10"
+    assert qfn.hass_primary() == "x570"
 
     # Legacy env var fallback still works when new LOCAL_LLM_* vars are unset
     monkeypatch.setenv("LOCAL_QWEN_STICKY_ROUTING", "off")
@@ -87,18 +87,18 @@ def test_env_helpers_and_transient_status(monkeypatch):
     assert qfn.sticky_ttl_seconds() == 900
     monkeypatch.setenv("LOCAL_LLM_COOLDOWN_SECONDS", "45")
     assert qfn.cooldown_seconds() == 45
-    monkeypatch.setenv("LOCAL_LLM_HASS_PRIMARY", "x570")
-    assert qfn.hass_primary() == "x570"
+    monkeypatch.setenv("LOCAL_LLM_HASS_PRIMARY", "gx10")
+    assert qfn.hass_primary() == "gx10"
 
     # Invalid overrides fall back cleanly
     monkeypatch.setenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", "0")
-    assert qfn.primary_max_slots() == 1
+    assert qfn.primary_max_slots() == 8
     monkeypatch.setenv("LOCAL_LLM_STICKY_TTL_SECONDS", "invalid")
     assert qfn.sticky_ttl_seconds() == 1800
     monkeypatch.setenv("LOCAL_LLM_COOLDOWN_SECONDS", "-5")
     assert qfn.cooldown_seconds() == 60
     monkeypatch.setenv("LOCAL_LLM_HASS_PRIMARY", "cloud")
-    assert qfn.hass_primary() == "gx10"
+    assert qfn.hass_primary() == "x570"
 
     for code in (408, 429, 500, 502, 503, 504):
         assert is_transient_status(code) is True
@@ -281,31 +281,31 @@ def test_select_hass_route_and_prometheus_lines(monkeypatch):
 
     d1 = qfn.select_hass_route()
     assert (d1.primary_host, d1.primary_model, d1.fallback_model, d1.reason) == (
-        "gx10",
-        "gx10-llm-hass",
-        "x570-llm-hass",
-        "hass_primary",
-    )
-
-    qfn.mark_transient_failure("gx10")
-    d2 = qfn.select_hass_route()
-    assert (d2.primary_host, d2.primary_model, d2.fallback_model, d2.reason) == (
         "x570",
         "x570-llm-hass",
         "gx10-llm-hass",
-        "hass_failover",
+        "hass_primary",
     )
 
     qfn.mark_transient_failure("x570")
+    d2 = qfn.select_hass_route()
+    assert (d2.primary_host, d2.primary_model, d2.fallback_model, d2.reason) == (
+        "gx10",
+        "gx10-llm-hass",
+        "x570-llm-hass",
+        "hass_failover",
+    )
+
+    qfn.mark_transient_failure("gx10")
     d3 = qfn.select_hass_route()
-    assert d3.primary_host == "gx10"
+    assert d3.primary_host == "x570"
     assert d3.reason == "hass_primary"
 
-    monkeypatch.setenv("LOCAL_LLM_HASS_PRIMARY", "x570")
+    monkeypatch.setenv("LOCAL_LLM_HASS_PRIMARY", "gx10")
     qfn.reset()
     d4 = qfn.select_hass_route()
-    assert d4.primary_host == "x570"
-    assert d4.primary_model == "x570-llm-hass"
+    assert d4.primary_host == "gx10"
+    assert d4.primary_model == "gx10-llm-hass"
     qfn.record_hass_failover()
 
     prom = "\n".join(qfn.prometheus_lines())
@@ -358,8 +358,8 @@ async def test_chat_pool_routing_sticky_and_overflow(client_model):
     http = AsyncMock()
     http.post.return_value = _json_ok()
 
-    # Hold one x570 slot to force overflow for a new session
-    release_x570 = rm.sticky_qfn_router.acquire("x570")
+    # Hold all 8 x570 slots to force overflow for a new session
+    releases_x570 = [rm.sticky_qfn_router.acquire("x570") for _ in range(8)]
     try:
         r_over = await _post_chat(http, client_model, session_id="overflow-sess")
         assert r_over.status_code == 200
@@ -367,7 +367,8 @@ async def test_chat_pool_routing_sticky_and_overflow(client_model):
         assert r_over.headers["x-llm-route-reason"] == "overflow"
         assert http.post.call_args.kwargs["json"]["model"] == "gx10-llm"
     finally:
-        release_x570()
+        for rel in releases_x570:
+            rel()
 
     # Now x570 is free: fresh session lands on x570
     r_prim = await _post_chat(http, client_model, session_id="primary-sess")
@@ -453,20 +454,20 @@ async def test_hass_pool_routing_and_lan_only_failover():
     http_ok.post.return_value = _json_ok("lights on")
     r_ok = await _post_chat(http_ok, HASS_POOL_MODEL, session_id="hass-1")
     assert r_ok.status_code == 200
-    assert r_ok.headers["x-llm-backend"] == "gx10"
+    assert r_ok.headers["x-llm-backend"] == "x570"
     assert r_ok.headers["x-llm-route-reason"] == "hass_primary"
-    assert http_ok.post.call_args.kwargs["json"]["model"] == "gx10-llm-hass"
+    assert http_ok.post.call_args.kwargs["json"]["model"] == "x570-llm-hass"
 
-    # Transient GX10 error fails over to x570 x570-llm-hass
+    # Transient x570 error fails over to GX10 gx10-llm-hass
     http_fb = AsyncMock()
     http_fb.post.side_effect = [_json_err(503), _json_ok("lights on fallback")]
     r_fb = await _post_chat(http_fb, HASS_POOL_MODEL, session_id="hass-2")
     assert r_fb.status_code == 200
-    assert r_fb.headers["x-llm-backend"] == "x570"
+    assert r_fb.headers["x-llm-backend"] == "gx10"
     assert r_fb.headers["x-llm-route-reason"] == "hass_failover"
     assert [c.kwargs["json"]["model"] for c in http_fb.post.call_args_list] == [
-        "gx10-llm-hass",
         "x570-llm-hass",
+        "gx10-llm-hass",
     ]
 
     # Double transient HASS failure stays strictly LAN-only (never cloud)
@@ -476,8 +477,8 @@ async def test_hass_pool_routing_and_lan_only_failover():
     r_fail = await _post_chat(http_fail, HASS_POOL_MODEL, session_id="hass-3")
     assert r_fail.status_code == 503
     assert [c.kwargs["json"]["model"] for c in http_fail.post.call_args_list] == [
-        "gx10-llm-hass",
         "x570-llm-hass",
+        "gx10-llm-hass",
     ]
 
 
@@ -543,7 +544,7 @@ def test_context_limits_and_litellm_fallback_contracts():
     assert fallbacks["local-llm"] == ["gx10-llm"]
     assert fallbacks["local-llm-x570"] == ["gx10-llm"]
     assert fallbacks["local-llm-gx10"] == ["x570-llm"]
-    assert fallbacks["local-llm-hass"] == ["x570-llm-hass"]
+    assert fallbacks["local-llm-hass"] == ["gx10-llm-hass"]
     assert "gx10-llm-hass" not in fallbacks
     assert "x570-llm-hass" not in fallbacks
     assert "gx10-llm-hass" in config["litellm_settings"]["public_model_groups"]
@@ -726,8 +727,8 @@ async def test_responses_sticky_qfn_chat_and_hass_routing():
     http = AsyncMock()
     http.post.return_value = _responses_ok()
 
-    # Hold one x570 slot -> overflow to gx10
-    release_x570 = rm.sticky_qfn_router.acquire("x570")
+    # Hold all 8 x570 slots -> overflow to gx10
+    releases_x570 = [rm.sticky_qfn_router.acquire("x570") for _ in range(8)]
     try:
         r_over = await _post_responses(http, "local-llm", session_id="resp-over")
         assert r_over.status_code == 200
@@ -736,7 +737,8 @@ async def test_responses_sticky_qfn_chat_and_hass_routing():
         assert r_over.headers["x-session-id"] == "resp-over"
         assert http.post.call_args.kwargs["json"]["model"] == "gx10-llm"
     finally:
-        release_x570()
+        for rel in releases_x570:
+            rel()
 
     # Pinned to gx10 even when x570 is free
     r_pin = await _post_responses(http, "local-llm", session_id="resp-over")
@@ -760,11 +762,11 @@ async def test_responses_sticky_qfn_chat_and_hass_routing():
     http_hass.post.side_effect = [_json_err(503), _responses_ok("hass fallback")]
     r_hass = await _post_responses(http_hass, HASS_POOL_MODEL, session_id="resp-hass")
     assert r_hass.status_code == 200
-    assert r_hass.headers["x-llm-backend"] == "x570"
+    assert r_hass.headers["x-llm-backend"] == "gx10"
     assert r_hass.headers["x-llm-route-reason"] == "hass_failover"
     assert [c.kwargs["json"]["model"] for c in http_hass.post.call_args_list] == [
-        "gx10-llm-hass",
         "x570-llm-hass",
+        "gx10-llm-hass",
     ]
 
     # Streaming failover releases slots cleanly
@@ -793,23 +795,23 @@ async def test_chat_pool_gx10_primary_metadata_and_pin_isolation(monkeypatch):
     qfn = StickyQfnRouter()
     # gx10_max_slots() and host_max_slots()
     monkeypatch.delenv("LOCAL_LLM_GX10_MAX_SLOTS", raising=False)
-    assert qfn.gx10_max_slots() == 4
+    assert qfn.gx10_max_slots() == 8
     monkeypatch.setenv("LOCAL_LLM_GX10_MAX_SLOTS", "2")
     assert qfn.gx10_max_slots() == 2
     monkeypatch.setenv("LOCAL_LLM_GX10_MAX_SLOTS", "0")
-    assert qfn.gx10_max_slots() == 4
+    assert qfn.gx10_max_slots() == 8
     monkeypatch.setenv("LOCAL_LLM_GX10_MAX_SLOTS", "bad")
-    assert qfn.gx10_max_slots() == 4
+    assert qfn.gx10_max_slots() == 8
     monkeypatch.delenv("LOCAL_LLM_GX10_MAX_SLOTS", raising=False)
 
-    assert qfn.host_max_slots("x570") == 1
-    assert qfn.host_max_slots("gx10") == 4
+    assert qfn.host_max_slots("x570") == 8
+    assert qfn.host_max_slots("gx10") == 8
 
     # Invalid primary_host falls back cleanly to x570
     d_bad_host, _, _ = qfn._plan_chat_decision(None, primary_host="unknown")
     assert d_bad_host.primary_host == "x570"
 
-    # local-llm-gx10 lands on gx10 primary, allows 4 concurrent slots, then overflows to x570
+    # local-llm-gx10 lands on gx10 primary, allows 8 concurrent slots, then overflows to x570
     http = AsyncMock()
     http.post.return_value = _json_ok()
     r1 = await _post_chat(http, "local-llm-gx10", session_id="gx10-s1")
@@ -817,7 +819,7 @@ async def test_chat_pool_gx10_primary_metadata_and_pin_isolation(monkeypatch):
     assert r1.headers["x-llm-backend"] == "gx10"
     assert r1.headers["x-llm-route-reason"] == "primary"
 
-    releases = [rm.sticky_qfn_router.acquire("gx10") for _ in range(4)]
+    releases = [rm.sticky_qfn_router.acquire("gx10") for _ in range(8)]
     try:
         r_over = await _post_chat(http, "local-llm-gx10", session_id="gx10-s2")
         assert r_over.status_code == 200

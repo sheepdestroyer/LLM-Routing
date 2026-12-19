@@ -16,6 +16,7 @@ from router.dashboard_telemetry import (
     MAX_RECENT_DECISIONS,
     _as_non_negative_float,
     _format_engine_detail,
+    _is_engine_loaded,
     _parse_iso_utc,
     _probe_json_health,
     _probe_strata_slots,
@@ -329,8 +330,14 @@ async def test_probe_backend_health_and_health_groups():
 
     assert _format_engine_detail({"service": "strata", "max_context": 262144}) == "strata · 256k ctx"
     assert _format_engine_detail({}, fallback="whisper") == "whisper"
+    assert _is_engine_loaded(False, {"loaded": True}) is False
+    assert _is_engine_loaded(True, {"loaded": True}) is True
+    assert _is_engine_loaded(True, {"loaded": False}) is False
+    assert _is_engine_loaded(True, {"status": "ok"}) is True
+    assert _is_engine_loaded(True, {"status": "loading model"}) is False
+    assert _is_engine_loaded(True, {}) is True
 
-    # Full probe_backend_health + cache hit
+    # Full probe_backend_health + cache hit (stock llama-server {"status": "ok"} on x570 + basalt on gx10)
     mock_llama.get.side_effect = None
     mock_http.get.side_effect = None
 
@@ -341,7 +348,7 @@ async def test_probe_backend_health_and_health_groups():
                 json=lambda: [{"id": 0, "is_processing": False, "n_ctx": 262144, "n_prompt_tokens": 53}],
             )
         if "8087" in url:
-            return MagicMock(status_code=200, json=lambda: {"service": "strata", "max_context": 262144, "loaded": True})
+            return MagicMock(status_code=200, json=lambda: {"status": "ok"})
         if "192.168.0.31" in url:
             return MagicMock(status_code=200, json=lambda: {"service": "basalt", "max_context": 262144, "loaded": True})
         return MagicMock(status_code=200, json=lambda: {"status": "ok"})
@@ -367,8 +374,11 @@ async def test_probe_backend_health_and_health_groups():
     }
     res1 = await probe_backend_health(lambda: mock_llama, lambda: mock_http, endpoints=endpoints)
     assert res1["x570_llm"]["online"] is True
-    assert res1["x570_llm"]["detail"] == "strata · 256k ctx"
+    assert res1["x570_llm"]["loaded"] is True
+    assert res1["x570_llm"]["detail"] == "llama-server"
     assert len(res1["x570_llm"]["slots"]) == 1
+    assert res1["gx10_llm"]["online"] is True
+    assert res1["gx10_llm"]["loaded"] is True
     assert res1["gx10_llm"]["port"] == "192.168.0.31:8080"
     assert res1["local_stt"]["detail"] == "parakeet-tdt"
     assert res1["freellmapi"]["online"] is True

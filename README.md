@@ -18,7 +18,7 @@ LiteLLM encrypts what it stores in its database with `LITELLM_SALT_KEY` (from `.
 
 ## 1. System Architecture
 
-The gateway runs as a rootless Podman pod (`prod-router-pod`, with an on-demand `dev-router-pod` counterpart) using **Host Networking** (`hostNetwork: true`, all listeners explicitly bound to `127.0.0.1`/`::1`, `DNS=none` + `/etc/resolv.conf:ro`) behind rootless HAProxy (`https://llm-routing.vendeuvre.lan` on LAN; API-only `https://llm.pavese.fr/v1/*` on WAN). This avoids bridge overhead for intra-pod calls and matches native loopback/LAN backends (`strata-x570`, GX10 `basalt`, `llama-router`, `llama-routing-classifier`, `whisper-server`, `production-freellmapi`, and `Hindsight`).
+The gateway runs as a rootless Podman pod (`prod-router-pod`, with an on-demand `dev-router-pod` counterpart) using **Host Networking** (`hostNetwork: true`, all listeners explicitly bound to `127.0.0.1`/`::1`, `DNS=none` + `/etc/resolv.conf:ro`) behind rootless HAProxy (`https://llm-routing.vendeuvre.lan` on LAN; API-only `https://llm.pavese.fr/v1/*` on WAN). This avoids bridge overhead for intra-pod calls and matches native loopback/LAN backends (`x570-llm` stock `llama.cpp`, GX10 `basalt`, `llama-router`, `llama-routing-classifier`, `whisper-server`, `production-freellmapi`, and `Hindsight`).
 
 > **Retirement notes**: `agy-*` HTTP proxy routes & `host_agy_daemon.py` (`v0.1.106`), `ollama-*` & `openrouter-gpt-5.6-luna*` (`v0.1.108`), and legacy `agent-*-core` / `llm-routing-auto-free` / `openrouter-pareto-code` / `openrouter-deepseek-flash-latest` (`v0.1.117`) were retired and auto-pruned via `DEPRECATED_MODEL_NAMES`.
 
@@ -43,8 +43,8 @@ graph TD
         LiteLLM -->|"Exact Response Cache"| Valkey
         LiteLLM -->|"local-embed (:8083)"| Embed["llama-router CPU Embeddings (embeddinggemma-2)"]
         LiteLLM -->|"local-stt (:8084/v1)"| STT["whisper-server STT (parakeet-tdt)"]
-        LiteLLM -->|"LAN-Only Pool (Zero Cloud Leak)"| X570["x570-llm (:8087) strata-x570 Qwen3.8-Flash-Next (1 slot)"]
-        LiteLLM -->|"LAN-Only Pool / VL / HASS"| GX10["gx10-llm (192.168.0.31:8080) Basalt Qwen3.8-Flash-Next (4-slot kv-pool)"]
+        LiteLLM -->|"LAN-Only Pool / HASS (Zero Cloud Leak)"| X570["x570-llm (:8087) llama-server Muse Glimmer 1.5 (8 slots)"]
+        LiteLLM -->|"LAN-Only Pool / VL"| GX10["gx10-llm (192.168.0.31:8080) Basalt Mistral 5 Nano (8-slot kv-pool)"]
         LiteLLM -->|"Non-Confidential Free Overflow"| FreeLLM["free-cloud-auto (:3015) FreeLLMAPI Quadlet -> local-llm"]
         LiteLLM -->|"Allowlisted Paid Cloud"| OpenRouter["OpenRouter API (openrouter-auto-code / openrouter-auto: muse-ember-1.1, gpt-6.2-sol)"]
     end
@@ -144,13 +144,13 @@ sequenceDiagram
 
 | Model | Behavior | Context Length |
 |-------|----------|----------------|
-| `local-llm` | **Pooled LAN chat (strictly LAN-only)**: `StickyQfnRouter` pins single-slot sessions to `x570-llm` (`:8087`) by default (or `gx10-llm` when virtual-key `metadata.local_llm_primary == "gx10"`) and overflows concurrent requests to the peer host. Zero cloud fallback. | 262,144 |
-| `local-llm-x570` | **Pooled LAN chat — x570 primary (strictly LAN-only)**: prefers `x570-llm` (`1` slot) first, overflowing/failing over only to `gx10-llm`. Zero cloud fallback. | 262,144 |
-| `local-llm-gx10` | **Pooled LAN chat — GX10 primary (strictly LAN-only)**: prefers `gx10-llm` (`4` slots) first, overflowing/failing over only to `x570-llm`. Zero cloud fallback. | 262,144 |
-| `local-llm-vl` | **Pooled LAN vision/OCR (strictly LAN-only)**: `gx10-llm` primary (500 s timeout, 0 timeout retries) -> `x570-llm-vl` fallback only (thinking on). | 262,144 |
-| `local-llm-hass` | **Pooled LAN Home Assistant Assist (strictly LAN-only)**: `gx10-llm-hass` primary -> `x570-llm-hass` failover (`enable_thinking: false`). Works on `/v1/responses` and `/v1/chat/completions`. | 262,144 |
-| `x570-llm` / `-vl` / `-hass` | **Direct single-host x570 Strata (`:8087`)**, no cross-host fallback. | 262,144 |
-| `gx10-llm` / `-vl` / `-hass` | **Direct single-host GX10 Basalt (`192.168.0.31:8080`)**, no cross-host fallback. | 262,144 |
+| `local-llm` | **Pooled LAN chat (strictly LAN-only)**: `StickyQfnRouter` pins sessions to `x570-llm` (`:8087`, 8 slots) by default (or `gx10-llm` when virtual-key `metadata.local_llm_primary == "gx10"`) and overflows concurrent requests to the peer host. Zero cloud fallback. | 262,144 |
+| `local-llm-x570` | **Pooled LAN chat — x570 primary (strictly LAN-only)**: prefers `x570-llm` (`8` slots, Muse Glimmer 1.5 `temp=1.0, top_p=0.95, top_k=64`) first, overflowing/failing over only to `gx10-llm`. Zero cloud fallback. | 262,144 |
+| `local-llm-gx10` | **Pooled LAN chat — GX10 primary (strictly LAN-only)**: prefers `gx10-llm` (`8` slots, Mistral 5 Nano `temp=1.0, top_p=1.0, min_p=0.005, top_k=0`) first, overflowing/failing over only to `x570-llm`. Zero cloud fallback. | 262,144 |
+| `local-llm-vl` | **Pooled LAN vision/OCR (strictly LAN-only)**: `gx10-llm` primary (`reasoning_effort: low`, 500 s timeout, 0 timeout retries) -> `x570-llm-vl` fallback only (`reasoning_effort: low`). | 262,144 |
+| `local-llm-hass` | **Pooled LAN Home Assistant Assist (strictly LAN-only)**: `x570-llm-hass` primary -> `gx10-llm-hass` failover (`reasoning_effort: low`). Works on `/v1/responses` and `/v1/chat/completions`. | 262,144 |
+| `x570-llm` / `-vl` / `-hass` | **Direct single-host x570 `llama-server` (`:8087`, Muse Glimmer 1.5)**, no cross-host fallback. | 262,144 |
+| `gx10-llm` / `-vl` / `-hass` | **Direct single-host GX10 Basalt (`192.168.0.31:8080`, Mistral 5 Nano)**, no cross-host fallback. | 262,144 |
 | `route/auto` | **Switchyard `composite` + 3-tier pool (`[0.00, 0.70, 1.00]`, omitted-model default on `/v1/chat/completions`)**: evaluates Turn 0 via `DECISION_BACKEND=openrouter_decisions` (`google/gemini-decision-2` ZDR, `2.0 s` timeout, automatic `:8086` local fallback, `fail_open=true`) against dynamic cutoff `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` (tunable via `/dashboard` slider & `/api/dashboard/switchyard` / `/admin/switchyard-config`) feeding `local-llm` (Tier 0) or `openrouter-auto` (Tier 1, `meta/muse-ember-1.1`), with Stage tool-signal escalation to `openrouter-auto-code` (Tier 2, `openai/gpt-6.2-sol`), `tool_semantics.new` read-only MCP noise suppression, Valkey-backed **monotonic tier-rank ratchet** (`session_ratchet`, 1h sliding TTL), and toggleable **Option 2B cache-aware guard** (`SWITCHYARD_CACHE_AWARE_MAX_PENALTY`, default `0.0`). Respects `X-Lan-Only: true`. | 262,144 |
 | `route/stage-coding` | **Switchyard `stage_router` + 3-tier pool (`[0.00, 0.70, 1.00]`, efficient-first)**: starts on `local-llm` (Tier 0), keeps read-only `tool_semantics.new` MCP calls local, escalates to `openrouter-auto` (Tier 1) on exploration/soft errors and `openrouter-auto-code` (Tier 2) on hard overrides, latched via monotonic session ratchet. Respects `X-Lan-Only: true`. | 262,144 |
 | `route/plan-execute` | **Switchyard `stage_router` (capable-first)**: starts on `openrouter-auto-code` and latches per session (`session_ratchet`). Respects `X-Lan-Only: true`. | 262,144 |
@@ -208,7 +208,7 @@ sequenceDiagram
 Exposes the entry endpoint (`http://127.0.0.1:5000/v1`, HTTPS `https://llm-routing.vendeuvre.lan/v1`) and handles:
 - **Switchyard `v0.5.0` Policy Engine (`router/switchyard_engine.py`)**: Drives `route/auto`, `route/stage-coding`, `route/plan-execute`, and `route/free-overflow`, plus authenticated `POST /v1/decisions`. `route/auto` and `route/stage-coding` use a 3-tier pool (`["efficient", "auto_capable", "capable"]`, `positions = [0.00, 0.70, 1.00]`) plus `tool_semantics.new` for read-only MCP/investigation tools. `route/auto` defaults to `SWITCHYARD_AUTO_BASE_THRESHOLD=0.75` and `SWITCHYARD_CACHE_AWARE_MAX_PENALTY=0.0` (live via `GET/POST /api/dashboard/switchyard` and `/admin/switchyard-config`, persisted in Valkey `router:switchyard_auto_base_threshold` and `router:switchyard_cache_aware_max_penalty`). A **monotonic tier-rank session ratchet** (`router:switchyard_ratchet:*`, `SWITCHYARD_RATCHET_TTL_SECONDS=3600`) prevents downgrades (clamping Tier 0 proposals when locked at Tier 1), allows Stage upgrades from Tier 1 -> Tier 2 (gated by the toggleable Option 2B cache-aware guard on soft escalations via `router:switchyard_usage:*`, bypassed on hard overrides), and short-circuits once at max tier (`X-Lan-Only: true` always overrides fail-closed).
 - **Fail-Closed LAN Privacy Guard**: Any `route/*` call carrying `X-Lan-Only: true` (or `1`/`yes`) or `metadata.lan_only: true` bypasses Switchyard cloud deciders and cloud targets immediately and executes on `local-llm` (`X-Switchyard-Algorithm: lan_privacy_guard`).
-- **Sticky QFN Router (`router/sticky_qfn.py`)**: Active on both `/v1/chat/completions` and `/v1/responses`. Pins single-slot `local-llm` sessions to `x570-llm` by default (overridable via `metadata.local_llm_primary: "gx10"` or explicit `local-llm-x570` / `local-llm-gx10` pools) via Valkey (`qfn:pin:{pool}:{tenant}:{session}`) and overflows concurrent sessions to the peer host (`LOCAL_LLM_PRIMARY_MAX_SLOTS=1`, `LOCAL_LLM_GX10_MAX_SLOTS=4`), with `60 s` transient-failure cooldown.
+- **Sticky QFN Router (`router/sticky_qfn.py`)**: Active on both `/v1/chat/completions` and `/v1/responses`. Pins `local-llm` sessions to `x570-llm` by default (overridable via `metadata.local_llm_primary: "gx10"` or explicit `local-llm-x570` / `local-llm-gx10` pools) via Valkey (`qfn:pin:{pool}:{tenant}:{session}`) and overflows concurrent sessions to the peer host (`LOCAL_LLM_PRIMARY_MAX_SLOTS=8`, `LOCAL_LLM_GX10_MAX_SLOTS=8`, `16` total local slots), with `60 s` transient-failure cooldown.
 - **Context Pre-Screen (`ROUTER_CONTEXT_LIMITS`)**: Rejects prompts exceeding downstream context limits with HTTP 400 and clamps `/v1/models` advertised limits accordingly.
 - **Async OpenRouter Billing Backfill**: Injects `extra_body.usage = {"include": True}`, captures `gen-...` IDs, and asynchronously queries `GET https://openrouter.ai/api/v1/generation?id=<gen_id>` (`5s/10s/15s/20s` 404 retry + `lf.flush()`) to log exact `openrouter_billed_cost_usd` scores (`or-cost-<gen_id>`) and real `openrouter_served_model` to both Langfuse and the Control Center activity table.
 
@@ -227,10 +227,10 @@ graph TD
 
     subgraph LANOnly ["Strictly LAN-Only Chains (Zero Cloud Path)"]
         LL["local-llm"]:::lan -->|"Sticky overflow / failover"| GX["gx10-llm"]:::lan
-        LX["local-llm-x570"]:::lan -->|"x570 primary -> gx10 overflow"| GX
-        LG["local-llm-gx10"]:::lan -->|"gx10 primary (4 slots) -> x570 overflow"| X["x570-llm"]:::lan
-        LV["local-llm-vl"]:::lan -->|"gx10 primary (0 timeout retries)"| XV["x570-llm-vl"]:::lan
-        LH["local-llm-hass"]:::lan -->|"gx10 primary (thinking off)"| XH["x570-llm-hass"]:::lan
+        LX["local-llm-x570"]:::lan -->|"x570 primary (8 slots) -> gx10 overflow"| GX
+        LG["local-llm-gx10"]:::lan -->|"gx10 primary (8 slots) -> x570 overflow"| X["x570-llm"]:::lan
+        LV["local-llm-vl"]:::lan -->|"gx10 primary (reasoning_effort: low, 0 timeout retries)"| XV["x570-llm-vl"]:::lan
+        LH["local-llm-hass"]:::lan -->|"x570 primary (reasoning_effort: low)"| GH["gx10-llm-hass"]:::lan
     end
 
     subgraph OverflowAndCloud ["Non-Confidential Overflow & Allowlisted Paid Cloud"]
@@ -315,7 +315,7 @@ python3 scripts/efficiency_scorecard.py --env-file ~/prod/LLM-Routing/.env --hou
 - **Control Center Dashboard**: `http://127.0.0.1:5000/dashboard` (`https://llm-routing.vendeuvre.lan/dashboard`, LAN only; polled via `/api/dashboard-stats`):
   - **Gateway Overview & Switchyard Telemetry**: Total calls, avg decision/proxy latencies, local route share `%`, per-route local/cloud/`X-Lan-Only` splits, and recent decision verdicts (`capable_score` vs cutoff).
   - **Live Escalation Cutoff Control**: Interactive slider & numeric input for `route/auto` (`0.05`–`0.99`, default `0.75`) backed by authenticated `GET/POST /admin/switchyard-config` (Valkey-persisted, transient admin token never stored).
-  - **Local LLM Pool & Sticky Pinning**: Live `x570-llm` (`strata :8087` + `/slots`) and `gx10-llm` (`basalt 192.168.0.31:8080`) utilization, active pins, cooldowns, and sticky routing counters.
+  - **Local LLM Pool & Sticky Pinning**: Live `x570-llm` (`llama-server :8087` + `/slots`, 8 slots) and `gx10-llm` (`basalt 192.168.0.31:8080`, 8 slots) utilization, active pins, cooldowns, and sticky routing counters.
   - **Grouped System Health Map**: Live status probes across all 11 components (Core Gateway, Local Inference Pool, Overflow & Memory).
   - **Cost, Quota & Pareto Guardrail**: Cached OpenRouter daily/7d/monthly spend vs active monthly cap (`$15` Dec 2026 / `$10` Jan 2027+), active `OPENROUTER_AUTO_ALLOWED_MODELS` pills, and Google AI Ultra quota `%` / 24h delta / reset time via read-only `:ro,z` mount of `~/.local/state/google-ultra-quota/quota.jsonl`.
   - **Recent Routed Activity & Admin Actions**: Responsive activity table (client alias, `requested → served` model, `LAN` flag, latency, tokens, exact billed cost updated asynchronously), authenticated **Refresh model metadata** trigger, and quick links to all 6 active LAN consoles.
@@ -341,8 +341,8 @@ python3 scripts/efficiency_scorecard.py --env-file ~/prod/LLM-Routing/.env --hou
 | **Hermes Agent Webapp** | `http://127.0.0.1:9119` | `https://hermes.vendeuvre.lan` | Primary agentic client (`route/auto` cron & delegation) |
 | **Hindsight Memory Control Plane** | `http://127.0.0.1:8888/health` / `:9999` | `https://hindsight.vendeuvre.lan` | Self-hosted Hermes memory engine (GX10 SSH tunnel) |
 | **FreeLLMAPI Overflow Proxy** | `http://127.0.0.1:3015` | `https://freellmapi.vendeuvre.lan` | Non-confidential free cloud overflow (`free-cloud-auto`) |
-| **x570 LLM (`strata-x570`)** | `http://127.0.0.1:8087/health` | `https://x570-llm.vendeuvre.lan` | Primary x570 GPU `Qwen3.8-Flash-Next` (`x570-llm`, 1 slot) |
-| **GX10 LLM (`basalt`)** | `http://192.168.0.31:8080/health` | `https://gx10-llm.vendeuvre.lan` | GX10 GB10 `Qwen3.8-Flash-Next` (`gx10-llm`, 4-slot `kv-pool`) |
+| **x570 LLM (`llama-server`)** | `http://127.0.0.1:8087/health` | `https://x570-llm.vendeuvre.lan` | Primary x570 GPU `Muse Glimmer 1.5 UD-Q4_K_XL` (`x570-llm`, 8 slots) |
+| **GX10 LLM (`basalt`)** | `http://192.168.0.31:8080/health` | `https://gx10-llm.vendeuvre.lan` | GX10 GB10 `Mistral 5 Nano 95B-A7B MXFP4` (`gx10-llm`, 8-slot `kv-pool`) |
 | **Llama-Classifier (CPU)** | `http://127.0.0.1:8086/health` | `https://llama-classifier.vendeuvre.lan` | CPU `h2o-lightning-4b` `/v1/systemone` fallback decider (`local-classifier`) |
 | **Llama-Router (Embeddings / Standby)** | `http://127.0.0.1:8083/health` | `https://llama.vendeuvre.lan` | CPU `embeddinggemma-2` (`local-embed`) + on-demand GPU `Qwen3.8-27B` |
 | **Whisper / Parakeet STT** | `http://127.0.0.1:8084/health` | `https://whisper.vendeuvre.lan` | Local `parakeet-tdt` STT (`local-stt`) |
@@ -352,7 +352,7 @@ python3 scripts/efficiency_scorecard.py --env-file ~/prod/LLM-Routing/.env --hou
 
 ## 9. Integrations & Companion Endpoints
 
-- **Home Assistant (`/v1/responses` & `/responses`)**: Uses `local-llm-hass` (GX10 primary + x570 failover, thinking off) and `local-stt` (`parakeet-tdt` `:8084/v1`). `StickyQfnRouter` covers both `/v1/chat/completions` and `/v1/responses`.
+- **Home Assistant (`/v1/responses` & `/responses`)**: Uses `local-llm-hass` (x570 primary + GX10 failover, `reasoning_effort: low`) and `local-stt` (`parakeet-tdt` `:8084/v1`). `StickyQfnRouter` covers both `/v1/chat/completions` and `/v1/responses`.
 - **Memory & Audio Proxies**: Authenticated `/v1/memory/*` (with stdio MCP bridge `router/memory_mcp.py`) and `/v1/audio/*` (with path-traversal sanitization).
 - **Environment-isolated Quadlet deployment**: Dev (`~/.config/containers/systemd/llm-routing-dev/`, `llm-routing-dev-pod.service`) and prod (`~/.config/containers/systemd/llm-routing-prod/`, `llm-routing-prod-pod.service`) never share units, ports, or `DATA_ROOT`. Merged `effective.env` copies only `APPLICATION_ENV` keys (excluding `LITELLM_SALT_KEY` Podman secrets and host-only `LANGFUSE_READ_*`).
 
