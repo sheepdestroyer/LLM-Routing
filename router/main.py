@@ -63,7 +63,9 @@ try:
     )
     from router.switchyard_engine import (
         MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
         MIN_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
         SWITCHYARD_ROUTES,
         SwitchyardEngine,
         attach_openrouter_decision_fields,
@@ -75,8 +77,10 @@ try:
         get_openrouter_decision_config,
         is_lan_only_request,
         parse_switchyard_auto_base_threshold,
+        parse_switchyard_cache_aware_max_penalty,
         resolve_openrouter_auto_allowed_models,
         resolve_switchyard_auto_base_threshold,
+        resolve_switchyard_cache_aware_max_penalty,
     )
 except ImportError:  # pragma: no cover
     from dashboard_telemetry import (  # type: ignore[no-redef]
@@ -106,7 +110,9 @@ except ImportError:  # pragma: no cover
     )
     from switchyard_engine import (  # type: ignore[no-redef]
         MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
         MIN_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
         SWITCHYARD_ROUTES,
         SwitchyardEngine,
         attach_openrouter_decision_fields,
@@ -118,8 +124,10 @@ except ImportError:  # pragma: no cover
         get_openrouter_decision_config,
         is_lan_only_request,
         parse_switchyard_auto_base_threshold,
+        parse_switchyard_cache_aware_max_penalty,
         resolve_openrouter_auto_allowed_models,
         resolve_switchyard_auto_base_threshold,
+        resolve_switchyard_cache_aware_max_penalty,
     )
 from typing import Any, Literal
 
@@ -241,9 +249,12 @@ def get_classifier_client():
 
 
 VALKEY_SWITCHYARD_THRESHOLD_KEY = "router:switchyard_auto_base_threshold"
+VALKEY_SWITCHYARD_CACHE_PENALTY_KEY = "router:switchyard_cache_aware_max_penalty"
 VALKEY_SWITCHYARD_RATCHET_PREFIX = "router:switchyard_ratchet:"
+VALKEY_SWITCHYARD_USAGE_PREFIX = "router:switchyard_usage:"
 _switchyard_engine: SwitchyardEngine | None = None
 _switchyard_threshold_override: float | None = None
+_switchyard_cache_penalty_override: float | None = None
 
 
 async def _valkey_get_switchyard_ratchet(route: str, session_id: str) -> str | None:
@@ -265,8 +276,60 @@ async def _valkey_set_switchyard_ratchet(route: str, session_id: str, model: str
     await redis.set(f"{VALKEY_SWITCHYARD_RATCHET_PREFIX}{route}:{session_id}", model, ex=ttl_seconds)
 
 
+async def _valkey_get_switchyard_usage(session_id: str) -> dict[str, Any] | None:
+    """Read last observed Switchyard session token usage from Valkey (fail-open)."""
+    redis = get_redis()
+    if not redis:
+        return None
+    raw = await redis.get(f"{VALKEY_SWITCHYARD_USAGE_PREFIX}{session_id}")
+    if raw is None:
+        return None
+    try:
+        decoded = orjson.loads(raw)
+    except (orjson.JSONDecodeError, TypeError, ValueError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+async def _valkey_set_switchyard_usage(session_id: str, usage: Mapping[str, Any], ttl_seconds: int) -> None:
+    """Persist last observed Switchyard session token usage in Valkey with sliding TTL (fail-open)."""
+    redis = get_redis()
+    if not redis:
+        return
+    await redis.set(
+        f"{VALKEY_SWITCHYARD_USAGE_PREFIX}{session_id}", orjson.dumps(dict(usage)).decode("utf-8"), ex=ttl_seconds
+    )
+
+
+def _safe_nonneg_int(raw: Any) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, val)
+
+
+def _extract_usage_token_counts(payload: Mapping[str, Any]) -> tuple[int, int, int] | None:
+    """Extract (prompt_tokens, cached_tokens, completion_tokens) from OpenAI/OpenRouter usage JSON."""
+    usage = payload.get("usage")
+    if not isinstance(usage, Mapping):
+        return None
+    prompt_tokens = _safe_nonneg_int(usage.get("prompt_tokens"))
+    if prompt_tokens <= 0:
+        return None
+    completion_tokens = _safe_nonneg_int(usage.get("completion_tokens"))
+    details = usage.get("prompt_tokens_details")
+    cached_raw = details.get("cached_tokens") if isinstance(details, Mapping) else None
+    if cached_raw is None:
+        cached_raw = usage.get("cache_read_input_tokens")
+    cached_tokens = min(_safe_nonneg_int(cached_raw), prompt_tokens)
+    return (prompt_tokens, cached_tokens, completion_tokens)
+
+
 def get_switchyard_threshold_state() -> dict[str, Any]:
-    """Return active Switchyard route/auto cutoff, its source, and valid bounds."""
+    """Return active Switchyard route/auto cutoff, Option 2B cache guard penalty, sources, and bounds."""
     env_parsed = parse_switchyard_auto_base_threshold(os.getenv("SWITCHYARD_AUTO_BASE_THRESHOLD"))
     env_default = resolve_switchyard_auto_base_threshold()
     if _switchyard_threshold_override is not None:
@@ -278,12 +341,30 @@ def get_switchyard_threshold_state() -> dict[str, Any]:
     else:
         active = env_default
         source = "default"
+
+    pen_env_parsed = parse_switchyard_cache_aware_max_penalty(os.getenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY"))
+    pen_env_default = resolve_switchyard_cache_aware_max_penalty()
+    if _switchyard_cache_penalty_override is not None:
+        active_pen = _switchyard_cache_penalty_override
+        pen_source = "valkey"
+    elif pen_env_parsed is not None:
+        active_pen = pen_env_parsed
+        pen_source = "env"
+    else:
+        active_pen = pen_env_default
+        pen_source = "default"
+
     return {
         "auto_base_threshold": active,
         "source": source,
         "env_default": env_default,
         "min": MIN_SWITCHYARD_AUTO_BASE_THRESHOLD,
         "max": MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
+        "cache_aware_max_penalty": active_pen,
+        "cache_aware_source": pen_source,
+        "cache_aware_env_default": pen_env_default,
+        "cache_aware_min": MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
+        "cache_aware_max": MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
     }
 
 
@@ -298,13 +379,16 @@ def get_switchyard_engine() -> SwitchyardEngine:
             auto_base_threshold=_switchyard_threshold_override,
             ratchet_get_fn=_valkey_get_switchyard_ratchet,
             ratchet_set_fn=_valkey_set_switchyard_ratchet,
+            cache_aware_max_penalty=_switchyard_cache_penalty_override,
+            usage_get_fn=_valkey_get_switchyard_usage,
+            usage_set_fn=_valkey_set_switchyard_usage,
         )
     return _switchyard_engine
 
 
 async def sync_switchyard_config_from_valkey() -> None:
-    """Synchronize persisted Switchyard route/auto decision cutoff from Valkey."""
-    global _switchyard_threshold_override
+    """Synchronize persisted Switchyard route/auto cutoff and Option 2B penalty from Valkey."""
+    global _switchyard_threshold_override, _switchyard_cache_penalty_override
     redis = get_redis()
     if not redis:
         return
@@ -312,20 +396,39 @@ async def sync_switchyard_config_from_valkey() -> None:
         raw = await redis.get(VALKEY_SWITCHYARD_THRESHOLD_KEY)
     except Exception as exc:
         logger.warning("Failed to sync Switchyard threshold from Valkey: %s", exc)
-        return
-    if raw is None:
-        _switchyard_threshold_override = None
-        if _switchyard_engine is not None:
-            _switchyard_engine.set_auto_base_threshold(resolve_switchyard_auto_base_threshold())
-        return
-    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
-    parsed = parse_switchyard_auto_base_threshold(text)
-    if parsed is None:
-        logger.warning("Ignoring invalid Valkey Switchyard threshold %r", text)
-        return
-    _switchyard_threshold_override = parsed
-    if _switchyard_engine is not None:
-        _switchyard_engine.set_auto_base_threshold(parsed)
+    else:
+        if raw is None:
+            _switchyard_threshold_override = None
+            if _switchyard_engine is not None:
+                _switchyard_engine.set_auto_base_threshold(resolve_switchyard_auto_base_threshold())
+        else:
+            text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+            parsed = parse_switchyard_auto_base_threshold(text)
+            if parsed is None:
+                logger.warning("Ignoring invalid Valkey Switchyard threshold %r", text)
+            else:
+                _switchyard_threshold_override = parsed
+                if _switchyard_engine is not None:
+                    _switchyard_engine.set_auto_base_threshold(parsed)
+
+    try:
+        raw_pen = await redis.get(VALKEY_SWITCHYARD_CACHE_PENALTY_KEY)
+    except Exception as exc:
+        logger.warning("Failed to sync Switchyard cache-aware penalty from Valkey: %s", exc)
+    else:
+        if raw_pen is None:
+            _switchyard_cache_penalty_override = None
+            if _switchyard_engine is not None:
+                _switchyard_engine.set_cache_aware_max_penalty(resolve_switchyard_cache_aware_max_penalty())
+        else:
+            pen_text = raw_pen.decode("utf-8", errors="ignore") if isinstance(raw_pen, bytes) else str(raw_pen)
+            parsed_pen = parse_switchyard_cache_aware_max_penalty(pen_text)
+            if parsed_pen is None:
+                logger.warning("Ignoring invalid Valkey Switchyard cache-aware penalty %r", pen_text)
+            else:
+                _switchyard_cache_penalty_override = parsed_pen
+                if _switchyard_engine is not None:
+                    _switchyard_engine.set_cache_aware_max_penalty(parsed_pen)
 
 
 async def update_switchyard_auto_base_threshold(
@@ -360,6 +463,41 @@ async def update_switchyard_auto_base_threshold(
         except Exception as exc:
             logger.warning("Failed to persist Switchyard threshold to Valkey: %s", exc)
     get_switchyard_engine().set_auto_base_threshold(parsed)
+    return get_switchyard_threshold_state()
+
+
+async def update_switchyard_cache_aware_max_penalty(
+    *, max_penalty: float | None = None, reset: bool = False
+) -> dict[str, Any]:
+    """Update or reset Option 2B cache-aware max penalty, persisting override in Valkey."""
+    global _switchyard_cache_penalty_override
+    redis = get_redis()
+    if reset:
+        _switchyard_cache_penalty_override = None
+        if redis:
+            try:
+                await redis.delete(VALKEY_SWITCHYARD_CACHE_PENALTY_KEY)
+            except Exception as exc:
+                logger.warning("Failed to clear Switchyard cache-aware penalty in Valkey: %s", exc)
+        get_switchyard_engine().set_cache_aware_max_penalty(resolve_switchyard_cache_aware_max_penalty())
+        return get_switchyard_threshold_state()
+
+    parsed = parse_switchyard_cache_aware_max_penalty(max_penalty)
+    if parsed is None:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"cache_aware_max_penalty must be 0.0 (disabled) or a finite number between "
+                f"{MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY:.1f} and {MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY:.1f}"
+            ),
+        )
+    _switchyard_cache_penalty_override = parsed
+    if redis:
+        try:
+            await redis.set(VALKEY_SWITCHYARD_CACHE_PENALTY_KEY, f"{parsed:.2f}")
+        except Exception as exc:
+            logger.warning("Failed to persist Switchyard cache-aware penalty to Valkey: %s", exc)
+    get_switchyard_engine().set_cache_aware_max_penalty(parsed)
     return get_switchyard_threshold_state()
 
 
@@ -3676,6 +3814,7 @@ async def chat_completions(request: Request):
                             or_served_model: str | None = None
                             or_billed_cost_usd: float | None = None
                             or_generation_id: str | None = None
+                            stream_usage: tuple[int, int, int] | None = None
                             sse_buffer = ""
                             decoder = codecs.getincrementaldecoder("utf-8")()
                             finalized = False
@@ -3701,6 +3840,9 @@ async def chat_completions(request: Request):
                                                         or_served_model = chunk_model
                                                     if chunk_cost is not None:
                                                         or_billed_cost_usd = chunk_cost
+                                                    chunk_usage = _extract_usage_token_counts(data_json)
+                                                    if chunk_usage is not None:
+                                                        stream_usage = chunk_usage
                                                     choices = data_json.get("choices", [])
                                                     if choices and isinstance(choices[0], dict):
                                                         delta = choices[0].get("delta")
@@ -3712,6 +3854,14 @@ async def chat_completions(request: Request):
                                     except Exception:
                                         pass
                                 proxy_latency = (time.time() - proxy_start) * 1000.0
+                                if _trace_session_id and stream_usage is not None:
+                                    await get_switchyard_engine().record_session_usage(
+                                        _trace_session_id,
+                                        model=model_name,
+                                        prompt_tokens=stream_usage[0],
+                                        cached_tokens=stream_usage[1],
+                                        completion_tokens=stream_usage[2],
+                                    )
                                 stats["total_proxy_time_ms"] += proxy_latency
                                 stats["avg_proxy_latency_ms"] = stats["total_proxy_time_ms"] / stats["total_requests"]
                                 record_tool_usage(
@@ -3847,6 +3997,15 @@ async def chat_completions(request: Request):
                         stats["total_proxy_time_ms"] += proxy_latency
                         stats["avg_proxy_latency_ms"] = stats["total_proxy_time_ms"] / stats["total_requests"]
                         resp_json = response.json()
+                        sw_usage = _extract_usage_token_counts(resp_json)
+                        if _trace_session_id and sw_usage is not None:
+                            await get_switchyard_engine().record_session_usage(
+                                _trace_session_id,
+                                model=model_name,
+                                prompt_tokens=sw_usage[0],
+                                cached_tokens=sw_usage[1],
+                                completion_tokens=sw_usage[2],
+                            )
                         or_generation_id = _extract_openrouter_generation_id(resp_json)
                         or_served_model, or_billed_cost_usd = _extract_openrouter_telemetry(resp_json)
                         usage = resp_json.get("usage") or {}
@@ -4218,6 +4377,7 @@ async def get_dashboard_data():
         "switchyard_auto_base_threshold": sy_state["auto_base_threshold"],
         "switchyard_threshold_source": sy_state["source"],
         "switchyard_threshold_env_default": sy_state["env_default"],
+        "switchyard_cache_aware_max_penalty": sy_state["cache_aware_max_penalty"],
         "switchyard_decision_backend": get_decision_backend(),
         "switchyard_decision_model": sy_or_cfg["model"],
         "openrouter_allowed_models": allowed_models,
@@ -4560,12 +4720,46 @@ async def _authenticate_admin_request(request: Request) -> None:
 
 
 class SwitchyardConfigUpdate(BaseModel):
-    """Pydantic payload for updating Switchyard route/auto decision cutoff dynamically."""
+    """Pydantic payload for updating Switchyard routing controls dynamically."""
 
     model_config = ConfigDict(extra="forbid")
 
     auto_base_threshold: float | None = None
+    cache_aware_max_penalty: float | None = None
     reset: bool = False
+
+
+async def _apply_switchyard_config_update(payload: SwitchyardConfigUpdate) -> dict[str, Any]:
+    """Apply threshold and/or Option 2B cache-aware penalty updates (or reset both)."""
+    if payload.reset:
+        await update_switchyard_auto_base_threshold(reset=True)
+        return await update_switchyard_cache_aware_max_penalty(reset=True)
+    if payload.auto_base_threshold is None and payload.cache_aware_max_penalty is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide auto_base_threshold, cache_aware_max_penalty, or reset=true",
+        )
+    if payload.auto_base_threshold is not None:
+        await update_switchyard_auto_base_threshold(threshold=payload.auto_base_threshold)
+    if payload.cache_aware_max_penalty is not None:
+        await update_switchyard_cache_aware_max_penalty(max_penalty=payload.cache_aware_max_penalty)
+    return get_switchyard_threshold_state()
+
+
+@app.get("/api/dashboard/switchyard")
+async def dashboard_get_switchyard_config():
+    """Return active Switchyard runtime routing configuration for the Control Center."""
+    await sync_switchyard_config_from_valkey()
+    state = get_switchyard_threshold_state()
+    return JSONResponse({"status": "ok", **state, "switchyard": state})
+
+
+@app.post("/api/dashboard/switchyard")
+async def dashboard_update_switchyard_config(payload: SwitchyardConfigUpdate, request: Request):
+    """Update Switchyard routing controls dynamically from the Control Center (admin auth)."""
+    await _authenticate_admin_request(request)
+    state = await _apply_switchyard_config_update(payload)
+    return JSONResponse({"status": "ok", **state, "switchyard": state})
 
 
 @app.get("/admin/switchyard-config")
@@ -4578,12 +4772,9 @@ async def admin_get_switchyard_config(request: Request):
 
 @app.post("/admin/switchyard-config")
 async def admin_update_switchyard_config(payload: SwitchyardConfigUpdate, request: Request):
-    """Update or reset Switchyard route/auto decision cutoff and persist in Valkey."""
+    """Update or reset Switchyard routing controls and persist in Valkey."""
     await _authenticate_admin_request(request)
-    state = await update_switchyard_auto_base_threshold(
-        threshold=payload.auto_base_threshold,
-        reset=payload.reset,
-    )
+    state = await _apply_switchyard_config_update(payload)
     return JSONResponse({"status": "ok", "switchyard": state})
 
 

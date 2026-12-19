@@ -1,4 +1,4 @@
-"""Switchyard v0.4.0 policy routing and /v1/decisions evaluation for LLM-Routing."""
+"""Switchyard v0.5.0 policy routing, 3-tier pool, monotonic ratchet & cache-aware guard."""
 
 from __future__ import annotations
 
@@ -36,7 +36,35 @@ MIN_SWITCHYARD_AUTO_BASE_THRESHOLD = 0.05
 MAX_SWITCHYARD_AUTO_BASE_THRESHOLD = 0.99
 DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS = 3600
 DEFAULT_SWITCHYARD_RATCHET_MAX_ENTRIES = 4096
+DEFAULT_SWITCHYARD_CACHE_AWARE_MAX_PENALTY = 0.0
+MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY = 1.0
+MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY = 50.0
+DEFAULT_SWITCHYARD_POOL_POSITIONS: tuple[float, float, float] = (0.0, 0.70, 1.0)
 _LOCAL_TARGET_PREFIXES: tuple[str, ...] = ("local-", "x570-", "gx10-")
+TIER1_INPUT_USD_PER_M = 0.07
+TIER1_CACHE_READ_USD_PER_M = 0.002
+TIER1_OUTPUT_USD_PER_M = 0.35
+TIER2_INPUT_USD_PER_M = 2.00
+TIER2_CACHE_READ_USD_PER_M = 0.10
+TIER2_OUTPUT_USD_PER_M = 10.00
+HARD_ESCALATION_SOURCES: frozenset[str] = frozenset({"override", "wrong_signal", "error", "stall_override"})
+SWITCHYARD_STAGE_NEW_TOOLS: tuple[str, ...] = (
+    "mcp__victorialogs__query",
+    "mcp__victorialogs__facets",
+    "mcp__coroot__list_applications",
+    "mcp__coroot__get_application_status",
+    "mcp__coroot__list_incidents",
+    "mcp__coroot__get_incident_details",
+    "mcp__coroot__query_logs",
+    "mcp__coroot__query_metrics",
+    "mcp__coroot__list_nodes",
+    "mcp__coroot__get_node_details",
+    "mcp__coroot__traces_summary",
+    "mcp__coroot__traces_errors",
+    "mcp__coroot__traces_outliers",
+    "mcp__secprobe__query",
+    "mcp__secprobe__list",
+)
 DEFAULT_OPENROUTER_AUTO_ALLOWED_MODELS: tuple[str, ...] = (
     "meta/muse-ember-1.1",
     "openai/gpt-6.2-sol",
@@ -245,6 +273,13 @@ class SwitchyardDecision:
         }
         if self.lan_only:
             headers["X-Switchyard-Lan-Only"] = "true"
+        raw_penalty = self.evidence.get("cache_penalty")
+        if (
+            isinstance(raw_penalty, (int, float))
+            and not isinstance(raw_penalty, bool)
+            and math.isfinite(float(raw_penalty))
+        ):
+            headers["X-Switchyard-Cache-Penalty"] = f"{float(raw_penalty):.2f}"
         return headers
 
 
@@ -315,6 +350,156 @@ def is_escalated_target(model: str) -> bool:
     return bool(cleaned) and not cleaned.startswith(_LOCAL_TARGET_PREFIXES)
 
 
+def target_tier_rank(
+    model: str,
+    *,
+    auto_capable_target: str = DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET,
+    capable_target: str = DEFAULT_SWITCHYARD_CAPABLE_TARGET,
+) -> int:
+    """Return monotonic capability tier rank: 0=local, 1=mid-tier cloud, 2=frontier cloud."""
+    cleaned = model.strip()
+    if not cleaned or cleaned.startswith(_LOCAL_TARGET_PREFIXES):
+        return 0
+    if cleaned != capable_target and (cleaned == auto_capable_target or cleaned == "free-cloud-auto"):
+        return 1
+    return 2
+
+
+def route_max_tier_rank(route: str) -> int:
+    """Return maximum escalation tier rank reachable on the given Switchyard route."""
+    return 1 if route == "route/free-overflow" else 2
+
+
+def parse_switchyard_cache_aware_max_penalty(raw: Any) -> float | None:
+    """Parse Option 2B cache-aware max penalty: 0.0 (disabled / Option 2A) or [1.0, 50.0]."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            val = float(stripped)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(val):
+        return None
+    if val == 0.0:
+        return 0.0
+    if MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY <= val <= MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY:
+        return round(val, 2)
+    return None
+
+
+def resolve_switchyard_cache_aware_max_penalty(override: float | None = None) -> float:
+    """Resolve active Option 2B max penalty from override, SWITCHYARD_CACHE_AWARE_MAX_PENALTY, or 0.0."""
+    if override is not None:
+        parsed_override = parse_switchyard_cache_aware_max_penalty(override)
+        if parsed_override is not None:
+            return parsed_override
+    raw_env = os.getenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY")
+    parsed_env = parse_switchyard_cache_aware_max_penalty(raw_env)
+    if parsed_env is not None:
+        return parsed_env
+    if raw_env is not None and raw_env.strip():
+        logger.warning(
+            "Invalid SWITCHYARD_CACHE_AWARE_MAX_PENALTY=%r; defaulting to %.1f",
+            raw_env,
+            DEFAULT_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
+        )
+    return DEFAULT_SWITCHYARD_CACHE_AWARE_MAX_PENALTY
+
+
+@dataclass(frozen=True)
+class SessionUsageSnapshot:
+    """Last observed token usage for a routed session (Option 2B cache-aware guard)."""
+
+    model: str
+    prompt_tokens: int
+    cached_tokens: int
+    completion_tokens: int
+
+
+def parse_session_usage_snapshot(raw: Mapping[str, Any] | None) -> SessionUsageSnapshot | None:
+    """Validate and deserialize a persisted session usage mapping."""
+    if not isinstance(raw, Mapping):
+        return None
+    model = str(raw.get("model") or "").strip()
+    if not model:
+        return None
+    try:
+        prompt_tokens = int(raw.get("prompt_tokens", 0))
+        cached_tokens = int(raw.get("cached_tokens", 0))
+        completion_tokens = int(raw.get("completion_tokens", 0))
+    except (TypeError, ValueError):
+        return None
+    if prompt_tokens <= 0 or cached_tokens < 0 or completion_tokens < 0:
+        return None
+    return SessionUsageSnapshot(
+        model=model,
+        prompt_tokens=prompt_tokens,
+        cached_tokens=min(cached_tokens, prompt_tokens),
+        completion_tokens=completion_tokens,
+    )
+
+
+def is_hard_escalation(evidence: Mapping[str, Any]) -> bool:
+    """Return True when Switchyard evidence marks a hard failure/stall/override escalation."""
+    source = str(evidence.get("source") or "").strip().lower()
+    return (
+        source in HARD_ESCALATION_SOURCES or bool(evidence.get("wrong_signal")) or bool(evidence.get("override_reason"))
+    )
+
+
+def evaluate_cache_aware_upgrade(
+    usage: SessionUsageSnapshot,
+    *,
+    max_penalty: float,
+) -> dict[str, Any]:
+    """Evaluate Option 2B cold-cache penalty for a soft Tier 1 -> Tier 2 upgrade."""
+    if usage.prompt_tokens <= 0 or usage.cached_tokens <= 0:
+        return {"block": False}
+    cached_in = min(usage.cached_tokens, usage.prompt_tokens)
+    fresh_in = usage.prompt_tokens - cached_in
+    out = max(0, usage.completion_tokens)
+    stay_cost = (
+        fresh_in * TIER1_INPUT_USD_PER_M + cached_in * TIER1_CACHE_READ_USD_PER_M + out * TIER1_OUTPUT_USD_PER_M
+    ) / 1_000_000.0
+    same_usage_cost = (
+        fresh_in * TIER2_INPUT_USD_PER_M + cached_in * TIER2_CACHE_READ_USD_PER_M + out * TIER2_OUTPUT_USD_PER_M
+    ) / 1_000_000.0
+    switch_cost = (usage.prompt_tokens * TIER2_INPUT_USD_PER_M + out * TIER2_OUTPUT_USD_PER_M) / 1_000_000.0
+    cache_penalty = switch_cost / same_usage_cost
+    return {
+        "block": switch_cost > stay_cost and cache_penalty > max_penalty,
+        "cache_penalty": round(cache_penalty, 4),
+        "stay_cost": round(stay_cost, 6),
+        "switch_cost": round(switch_cost, 6),
+        "same_usage_cost": round(same_usage_cost, 6),
+    }
+
+
+def _resolve_target_names(
+    capable_target: str | None = None,
+    auto_capable_target: str | None = None,
+) -> tuple[str, str]:
+    resolved_capable = (
+        capable_target or os.getenv("SWITCHYARD_CAPABLE_TARGET") or DEFAULT_SWITCHYARD_CAPABLE_TARGET
+    ).strip() or DEFAULT_SWITCHYARD_CAPABLE_TARGET
+    resolved_auto_capable = (
+        auto_capable_target or os.getenv("SWITCHYARD_AUTO_CAPABLE_TARGET") or DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET
+    ).strip() or DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET
+    return resolved_capable, resolved_auto_capable
+
+
+def _format_toml_string_array(items: Sequence[str]) -> str:
+    return "[" + ", ".join(f'"{item}"' for item in items) + "]"
+
+
 def resolve_switchyard_ratchet_ttl_seconds(override: int | None = None) -> int:
     """Resolve sliding TTL (seconds) for Switchyard session-sticky escalation pins (0 disables)."""
     if override is not None:
@@ -348,16 +533,16 @@ def build_switchyard_toml(
     auto_base_threshold: float | None = None,
     auto_capable_target: str | None = None,
 ) -> str:
-    """Build the Switchyard schema_version=1 TOML policy for homelab routes."""
+    """Build the Switchyard v0.5.0 schema_version=1 TOML policy with 3-tier pools and tool_semantics."""
     litellm_base = f"{litellm_url.rstrip('/')}/v1"
     decisions_endpoint = f"{router_url.rstrip('/')}/v1/decisions"
-    resolved_capable = (
-        capable_target or os.getenv("SWITCHYARD_CAPABLE_TARGET") or DEFAULT_SWITCHYARD_CAPABLE_TARGET
-    ).strip() or DEFAULT_SWITCHYARD_CAPABLE_TARGET
-    resolved_auto_capable = (
-        auto_capable_target or os.getenv("SWITCHYARD_AUTO_CAPABLE_TARGET") or DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET
-    ).strip() or DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET
+    resolved_capable, resolved_auto_capable = _resolve_target_names(
+        capable_target=capable_target,
+        auto_capable_target=auto_capable_target,
+    )
     resolved_threshold = resolve_switchyard_auto_base_threshold(auto_base_threshold)
+    new_tools_toml = _format_toml_string_array(SWITCHYARD_STAGE_NEW_TOOLS)
+    positions_toml = "[" + ", ".join(f"{pos:.2f}" for pos in DEFAULT_SWITCHYARD_POOL_POSITIONS) + "]"
     return f"""schema_version = 1
 
 [llm_clients.litellm]
@@ -399,6 +584,13 @@ picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 3
 
+[routes.stage_coding.pool]
+targets = ["efficient", "auto_capable", "capable"]
+positions = {positions_toml}
+
+[routes.stage_coding.tool_semantics]
+new = {new_tools_toml}
+
 [routes.stage_coding.handoff_notes]
 escalation_note = "[router-guidance] Escalating to a more capable model after signs of stalling or repeated failures. Re-evaluate the problem state directly."
 only_on_wrong_signal_escalation = true
@@ -425,10 +617,17 @@ fail_open = true
 cutoff = {resolved_threshold:.2f}
 
 [routes.auto.stage]
-capable_target = "auto_capable"
+capable_target = "capable"
 efficient_target = "efficient"
 efficient_first_threshold = 0.5
 capable_first_threshold = 0.2
+
+[routes.auto.stage.pool]
+targets = ["efficient", "auto_capable", "capable"]
+positions = {positions_toml}
+
+[routes.auto.stage.tool_semantics]
+new = {new_tools_toml}
 
 [routes.free_overflow]
 id = "route/free-overflow"
@@ -779,7 +978,7 @@ async def evaluate_decisions_system_one(
 
 
 class SwitchyardEngine:
-    """Hosts configured NVIDIA NeMo Switchyard v0.4.0 policy algorithms with session escalation ratchet."""
+    """Hosts NVIDIA NeMo Switchyard v0.5.0 policies with monotonic tier ratchet & Option 2B cache guard."""
 
     def __init__(
         self,
@@ -793,17 +992,28 @@ class SwitchyardEngine:
         max_ratchet_pins: int = DEFAULT_SWITCHYARD_RATCHET_MAX_ENTRIES,
         ratchet_get_fn: Callable[[str, str], Awaitable[str | None]] | None = None,
         ratchet_set_fn: Callable[[str, str, str, int], Awaitable[None]] | None = None,
+        cache_aware_max_penalty: float | None = None,
+        usage_get_fn: Callable[[str], Awaitable[Mapping[str, Any] | None]] | None = None,
+        usage_set_fn: Callable[[str, Mapping[str, Any], int], Awaitable[None]] | None = None,
     ) -> None:
         self._litellm_url = litellm_url
         self._router_url = router_url
         self._capable_target = capable_target
         self._auto_capable_target = auto_capable_target
+        self._resolved_capable_target, self._resolved_auto_capable_target = _resolve_target_names(
+            capable_target=capable_target,
+            auto_capable_target=auto_capable_target,
+        )
         self.auto_base_threshold = resolve_switchyard_auto_base_threshold(auto_base_threshold)
+        self.cache_aware_max_penalty = resolve_switchyard_cache_aware_max_penalty(cache_aware_max_penalty)
         self._ratchet_ttl_seconds = resolve_switchyard_ratchet_ttl_seconds(ratchet_ttl_seconds)
         self._max_ratchet_pins = max(1, int(max_ratchet_pins))
         self._ratchet_get_fn = ratchet_get_fn
         self._ratchet_set_fn = ratchet_set_fn
+        self._usage_get_fn = usage_get_fn
+        self._usage_set_fn = usage_set_fn
         self._ratchet_pins: dict[tuple[str, str], tuple[str, float]] = {}
+        self._session_usage: dict[str, tuple[SessionUsageSnapshot, float]] = {}
         self.toml = build_switchyard_toml(
             litellm_url=litellm_url,
             router_url=router_url,
@@ -815,8 +1025,16 @@ class SwitchyardEngine:
         self._algorithms: dict[str, Any] | None = None
 
     def reset_ratchet(self) -> None:
-        """Clear in-memory session escalation ratchet pins (primarily for tests)."""
+        """Clear in-memory session escalation ratchet pins and usage snapshots (primarily for tests)."""
         self._ratchet_pins.clear()
+        self._session_usage.clear()
+
+    def _tier_rank(self, model: str) -> int:
+        return target_tier_rank(
+            model,
+            auto_capable_target=self._resolved_auto_capable_target,
+            capable_target=self._resolved_capable_target,
+        )
 
     def _get_local_ratchet_pin(self, route: str, session_id: str) -> str | None:
         key = (route, session_id)
@@ -840,6 +1058,84 @@ class SwitchyardEngine:
             if len(self._ratchet_pins) >= self._max_ratchet_pins:
                 self._ratchet_pins.pop(next(iter(self._ratchet_pins)))
         self._ratchet_pins[(route, session_id)] = (model, now + self._ratchet_ttl_seconds)
+
+    def _get_local_session_usage(self, session_id: str) -> SessionUsageSnapshot | None:
+        entry = self._session_usage.get(session_id)
+        if entry is None:
+            return None
+        snap, expires_at = entry
+        now = time.monotonic()
+        if now >= expires_at:
+            self._session_usage.pop(session_id, None)
+            return None
+        self._session_usage[session_id] = (snap, now + self._ratchet_ttl_seconds)
+        return snap
+
+    def _set_local_session_usage(self, session_id: str, snapshot: SessionUsageSnapshot) -> None:
+        now = time.monotonic()
+        if len(self._session_usage) >= self._max_ratchet_pins and session_id not in self._session_usage:
+            expired = [k for k, (_, exp) in self._session_usage.items() if now >= exp]
+            for k in expired:
+                self._session_usage.pop(k, None)
+            if len(self._session_usage) >= self._max_ratchet_pins:
+                self._session_usage.pop(next(iter(self._session_usage)))
+        self._session_usage[session_id] = (snapshot, now + self._ratchet_ttl_seconds)
+
+    async def record_session_usage(
+        self,
+        session_id: str,
+        *,
+        model: str,
+        prompt_tokens: int,
+        cached_tokens: int,
+        completion_tokens: int,
+    ) -> None:
+        """Persist last observed token usage for a session (in-memory + Valkey, fail-open)."""
+        clean_sid = session_id.strip()
+        if self._ratchet_ttl_seconds <= 0 or not clean_sid:
+            return
+        snap = parse_session_usage_snapshot(
+            {
+                "model": model,
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "completion_tokens": completion_tokens,
+            }
+        )
+        if snap is None:
+            return
+        self._set_local_session_usage(clean_sid, snap)
+        if self._usage_set_fn is None:
+            return
+        payload = {
+            "model": snap.model,
+            "prompt_tokens": snap.prompt_tokens,
+            "cached_tokens": snap.cached_tokens,
+            "completion_tokens": snap.completion_tokens,
+        }
+        try:
+            await self._usage_set_fn(clean_sid, payload, self._ratchet_ttl_seconds)
+        except Exception as exc:
+            logger.warning("Switchyard usage persist failed (%s); kept in-memory", type(exc).__name__)
+
+    async def _lookup_session_usage(self, session_id: str) -> SessionUsageSnapshot | None:
+        if self._ratchet_ttl_seconds <= 0:
+            return None
+        local = self._get_local_session_usage(session_id)
+        if local is not None:
+            return local
+        if self._usage_get_fn is None:
+            return None
+        try:
+            remote = await self._usage_get_fn(session_id)
+        except Exception as exc:
+            logger.warning("Switchyard usage lookup failed (%s); continuing", type(exc).__name__)
+            return None
+        snap = parse_session_usage_snapshot(remote)
+        if snap is not None:
+            self._set_local_session_usage(session_id, snap)
+            return snap
+        return None
 
     async def _lookup_ratchet_pin(self, route: str, session_id: str) -> str | None:
         if self._ratchet_ttl_seconds <= 0:
@@ -892,6 +1188,17 @@ class SwitchyardEngine:
             self._algorithms = None
         return self.auto_base_threshold
 
+    def set_cache_aware_max_penalty(self, value: float) -> float:
+        """Update Option 2B cache-aware max penalty dynamically (0.0 disables, [1.0, 50.0] enables)."""
+        parsed = parse_switchyard_cache_aware_max_penalty(value)
+        if parsed is None:
+            raise ValueError(
+                f"cache_aware_max_penalty must be 0.0 (disabled) or within "
+                f"[{MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY:.1f}, {MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY:.1f}]"
+            )
+        self.cache_aware_max_penalty = parsed
+        return self.cache_aware_max_penalty
+
     def _get_algorithms(self) -> dict[str, Any]:
         if self._algorithms is None:
             factory = AlgorithmFactory.from_toml(self.toml)
@@ -904,6 +1211,83 @@ class SwitchyardEngine:
         if isinstance(entry, Mapping) and entry.get("id"):
             return str(entry["id"])
         return key
+
+    async def _apply_ratchet_policy(
+        self,
+        *,
+        route: str,
+        clean_sid: str,
+        locked_model: str | None,
+        locked_rank: int,
+        selected: str,
+        algorithm: str,
+        evidence: dict[str, Any],
+        outcome_id: str,
+        fallbacks: tuple[str, ...],
+    ) -> SwitchyardDecision:
+        """Apply route/auto initial Tier-1 mapping, monotonic ratchet, and Option 2B cache guard."""
+        if (
+            route == "route/auto"
+            and evidence.get("source") == "decision_classifier"
+            and evidence.get("verdict") == "capable"
+        ):
+            selected = self._resolved_auto_capable_target
+
+        proposed_rank = self._tier_rank(selected)
+        if locked_model is not None:
+            if proposed_rank < locked_rank:
+                await self._latch_ratchet_pin(route, clean_sid, locked_model)
+                return SwitchyardDecision(
+                    route=route,
+                    selected_model=locked_model,
+                    algorithm="session_ratchet",
+                    evidence={
+                        **evidence,
+                        "source": "session_escalation_ratchet",
+                        "locked_model": locked_model,
+                        "clamped_from": selected,
+                    },
+                    outcome_id=outcome_id,
+                    fallback_models=("local-llm",),
+                )
+            if (
+                locked_rank == 1
+                and proposed_rank >= 2
+                and self.cache_aware_max_penalty >= MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY
+                and not is_hard_escalation(evidence)
+            ):
+                usage = await self._lookup_session_usage(clean_sid)
+                if usage is not None and self._tier_rank(usage.model) == 1:
+                    check = evaluate_cache_aware_upgrade(usage, max_penalty=self.cache_aware_max_penalty)
+                    if check["block"]:
+                        await self._latch_ratchet_pin(route, clean_sid, locked_model)
+                        return SwitchyardDecision(
+                            route=route,
+                            selected_model=locked_model,
+                            algorithm="cache_aware_stay",
+                            evidence={
+                                **evidence,
+                                "cache_penalty": check["cache_penalty"],
+                                "stay_cost": check["stay_cost"],
+                                "switch_cost": check["switch_cost"],
+                                "same_usage_cost": check["same_usage_cost"],
+                                "max_cache_penalty": self.cache_aware_max_penalty,
+                                "blocked_target": selected,
+                            },
+                            outcome_id=outcome_id,
+                            fallback_models=("local-llm",),
+                        )
+
+        if clean_sid:
+            await self._latch_ratchet_pin(route, clean_sid, selected)
+        return SwitchyardDecision(
+            route=route,
+            selected_model=selected,
+            algorithm=algorithm,
+            evidence=evidence,
+            outcome_id=outcome_id,
+            fallback_models=fallbacks,
+        )
 
     async def decide(
         self,
@@ -927,18 +1311,22 @@ class SwitchyardEngine:
             )
 
         clean_sid = session_id.strip() if isinstance(session_id, str) else ""
+        locked_model: str | None = None
+        locked_rank = 0
         if clean_sid and route in SWITCHYARD_ROUTES:
             locked_model = await self._lookup_ratchet_pin(route, clean_sid)
             if locked_model is not None:
-                return SwitchyardDecision(
-                    route=route,
-                    selected_model=locked_model,
-                    algorithm="session_ratchet",
-                    evidence={"source": "session_escalation_ratchet", "locked_model": locked_model},
-                    outcome_id="",
-                    lan_only=False,
-                    fallback_models=("local-llm",),
-                )
+                locked_rank = self._tier_rank(locked_model)
+                if locked_rank >= route_max_tier_rank(route):
+                    return SwitchyardDecision(
+                        route=route,
+                        selected_model=locked_model,
+                        algorithm="session_ratchet",
+                        evidence={"source": "session_escalation_ratchet", "locked_model": locked_model},
+                        outcome_id="",
+                        lan_only=False,
+                        fallback_models=("local-llm",),
+                    )
 
         try:
             algorithms = self._get_algorithms()
@@ -953,7 +1341,8 @@ class SwitchyardEngine:
 
             ir_request = normalize_openai_messages(body, self._translator)
             target_map = algo.target_models()
-            stream = algo.run_stream(ir_request, task_id=session_id)
+            run_headers = {"x-switchyard-session-id": clean_sid} if clean_sid else None
+            stream = algo.run_stream(ir_request, headers=run_headers, task_id=session_id)
 
             while True:
                 try:
@@ -981,14 +1370,16 @@ class SwitchyardEngine:
                     primary_key = str(raw_models[0]) if raw_models else "efficient"
                     selected = self._resolve_target_model(target_map, primary_key)
                     fallbacks = tuple(self._resolve_target_model(target_map, str(k)) for k in raw_models[1:])
-                    if clean_sid:
-                        await self._latch_ratchet_pin(route, clean_sid, selected)
-                    return SwitchyardDecision(
+                    return await self._apply_ratchet_policy(
                         route=route,
-                        selected_model=selected,
+                        clean_sid=clean_sid,
+                        locked_model=locked_model,
+                        locked_rank=locked_rank,
+                        selected=selected,
                         algorithm=str(step.call.algorithm),
                         evidence={"source": "call_model"},
-                        fallback_models=fallbacks,
+                        outcome_id="",
+                        fallbacks=fallbacks,
                     )
 
                 if isinstance(step, Step.Done):
@@ -997,15 +1388,16 @@ class SwitchyardEngine:
                     selected = self._resolve_target_model(target_map, str(raw_ids[0]))
                     fallbacks = tuple(self._resolve_target_model(target_map, str(k)) for k in raw_ids[1:])
                     meta = outcome.metadata
-                    if clean_sid:
-                        await self._latch_ratchet_pin(route, clean_sid, selected)
-                    return SwitchyardDecision(
+                    return await self._apply_ratchet_policy(
                         route=route,
-                        selected_model=selected,
+                        clean_sid=clean_sid,
+                        locked_model=locked_model,
+                        locked_rank=locked_rank,
+                        selected=selected,
                         algorithm=str(meta.algorithm),
                         evidence=dict(meta.evidence),
                         outcome_id=str(meta.outcome_id),
-                        fallback_models=fallbacks,
+                        fallbacks=fallbacks,
                     )
 
             return SwitchyardDecision(

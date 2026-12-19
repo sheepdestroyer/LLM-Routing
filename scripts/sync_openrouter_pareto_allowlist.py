@@ -61,12 +61,25 @@ DEFAULT_ALERT_SMTP_PATH = Path("/mnt/DATA/boy/prod/infra-scripts/current/bin/lib
 DEFAULT_ALERT_EMAIL_TO = "sheepyboy.x570@gmail.com"
 DEFAULT_ALERT_EMAIL_FROM = "OpenRouter Pareto Sync <sheepyboy@free.fr>"
 _DATE_SUFFIX_RE = re.compile(r"-\d{8}(?=(:|$))")
+_FAMILY_DATE_SUFFIX_RE = re.compile(r"-(?:\d{8}|\d{4})(?=(:|$))")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+DEFAULT_MIN_AAII = 36.0
+DEFAULT_MAX_BLENDED_USD = 5.0
+DEFAULT_MAX_INDEX_COST_USD = 1500.0
+
+
+@dataclass(frozen=True)
+class ArtificialAnalysisMetrics:
+    """Artificial Analysis Intelligence Index score and end-to-end index cost metrics."""
+
+    aaii: float
+    index_total_cost_usd: float | None = None
+    cost_per_task_usd: float | None = None
 
 
 @dataclass(frozen=True)
 class ModelCandidate:
-    """Priced OpenRouter model joined with its AAII score."""
+    """Priced OpenRouter model joined with its AAII score and optional AA index cost."""
 
     model_id: str
     aaii: float
@@ -78,6 +91,8 @@ class ModelCandidate:
     aaii_source: str = "static"
     on_frontier: bool = False
     selected: bool = False
+    index_total_cost_usd: float | None = None
+    cost_per_task_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +116,34 @@ def _canonicalize_guardrail_model(model_id: str) -> str:
     return _DATE_SUFFIX_RE.sub("", model_id.strip().lower())
 
 
+def _canonicalize_model_family(model_id: str) -> str:
+    """Strip -YYYYMMDD or -MMDD release-date suffixes when detecting stale static siblings."""
+    return _FAMILY_DATE_SUFFIX_RE.sub("", model_id.strip().lower())
+
+
+def _parse_positive_float(raw: Any) -> float | None:
+    """Parse a finite strictly-positive float, returning None otherwise."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def _parse_positive_float_map(raw: Any) -> dict[str, float]:
+    """Extract a mapping of canonical model IDs to strictly-positive finite floats."""
+    if not isinstance(raw, Mapping):
+        return {}
+    parsed: dict[str, float] = {}
+    for model_id, val in raw.items():
+        num = _parse_positive_float(val)
+        if num is not None:
+            parsed[str(model_id).strip()] = num
+    return parsed
+
+
 def _parse_price_per_million(raw: Any) -> float | None:
     """Convert an OpenRouter per-token USD price string/number to $/1M tokens."""
     if raw is None or isinstance(raw, bool):
@@ -119,23 +162,28 @@ def compute_blended_usd_per_m(prompt_usd_per_m: float, completion_usd_per_m: flo
     return round((3.0 * prompt_usd_per_m + completion_usd_per_m) / 4.0, 6)
 
 
-def load_static_aaii_scores(aaii_file: Path) -> dict[str, float]:
-    """Load versioned AAII score table keyed by canonical OpenRouter model ID."""
+def load_static_aa_metrics(aaii_file: Path) -> dict[str, ArtificialAnalysisMetrics]:
+    """Load versioned AAII score and optional real index cost table keyed by OpenRouter model ID."""
     raw = json.loads(aaii_file.read_text(encoding="utf-8"))
     scores_map = raw.get("scores") if isinstance(raw, Mapping) else None
     if not isinstance(scores_map, Mapping):
         raise ValueError(f"AAII score file {aaii_file} must contain a JSON object with a 'scores' mapping")
-    parsed: dict[str, float] = {}
-    for model_id, score in scores_map.items():
-        if isinstance(score, bool):
-            continue
-        try:
-            score_f = float(score)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(score_f) and score_f > 0.0:
-            parsed[str(model_id).strip()] = score_f
-    return parsed
+    scores = _parse_positive_float_map(scores_map)
+    idx_costs = _parse_positive_float_map(raw.get("index_total_cost_usd"))
+    task_costs = _parse_positive_float_map(raw.get("cost_per_task_usd"))
+    return {
+        model_id: ArtificialAnalysisMetrics(
+            aaii=score,
+            index_total_cost_usd=idx_costs.get(model_id),
+            cost_per_task_usd=task_costs.get(model_id),
+        )
+        for model_id, score in scores.items()
+    }
+
+
+def load_static_aaii_scores(aaii_file: Path) -> dict[str, float]:
+    """Load versioned AAII score table keyed by canonical OpenRouter model ID."""
+    return {model_id: m.aaii for model_id, m in load_static_aa_metrics(aaii_file).items()}
 
 
 def _http_json(
@@ -183,16 +231,46 @@ def _extract_aa_index(entry: Mapping[str, Any]) -> float | None:
         if isinstance(evaluations, Mapping)
         else entry.get("artificial_analysis_intelligence_index")
     )
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if math.isfinite(val) and val > 0.0 else None
+    return _parse_positive_float(raw)
 
 
-def fetch_artificial_analysis_scores(
+def _extract_aa_metrics(entry: Mapping[str, Any]) -> ArtificialAnalysisMetrics | None:
+    """Extract AAII score, index total cost, and cost per task from an AA v2 API entry."""
+    aaii = _extract_aa_index(entry)
+    if aaii is None:
+        return None
+    cost_block = entry.get("artificial_analysis_intelligence_index_cost")
+    index_cost: float | None = None
+    task_cost: float | None = None
+    if isinstance(cost_block, Mapping):
+        index_cost = _parse_positive_float(cost_block.get("total_cost"))
+        cpt = cost_block.get("cost_per_task")
+        if isinstance(cpt, Mapping):
+            task_cost = _parse_positive_float(cpt.get("total_cost"))
+    return ArtificialAnalysisMetrics(
+        aaii=aaii,
+        index_total_cost_usd=index_cost,
+        cost_per_task_usd=task_cost,
+    )
+
+
+def _prefer_aa_metrics(
+    existing: ArtificialAnalysisMetrics | None,
+    candidate: ArtificialAnalysisMetrics,
+) -> ArtificialAnalysisMetrics:
+    """Keep the higher AAII metric, breaking ties in favor of entries with index cost."""
+    if existing is None or candidate.aaii > existing.aaii:
+        return candidate
+    if (
+        candidate.aaii == existing.aaii
+        and existing.index_total_cost_usd is None
+        and candidate.index_total_cost_usd is not None
+    ):
+        return candidate
+    return existing
+
+
+def fetch_artificial_analysis_metrics(
     api_key: str,
     *,
     known_model_ids: Iterable[str],
@@ -200,8 +278,8 @@ def fetch_artificial_analysis_scores(
     url: str = ARTIFICIAL_ANALYSIS_MODELS_URL,
     timeout_s: float = 20.0,
     max_pages: int = 20,
-) -> dict[str, float]:
-    """Fetch AAII scores from Artificial Analysis V2 API across all pages.
+) -> dict[str, ArtificialAnalysisMetrics]:
+    """Fetch AAII scores and real index costs from Artificial Analysis V2 API across all pages.
 
     Matches both known model IDs and newly released OpenRouter paid models using
     punctuation-insensitive slug matching (e.g. `muse-ember-1-1` <-> `meta/muse-ember-1.1`).
@@ -230,7 +308,7 @@ def fetch_artificial_analysis_scores(
             continue
         _register_id(mid)
 
-    refreshed: dict[str, float] = {}
+    refreshed: dict[str, ArtificialAnalysisMetrics] = {}
     sep = "&" if "?" in url else "?"
     for page in range(1, max_pages + 1):
         page_url = f"{url}{sep}page={page}&page_size=200"
@@ -241,34 +319,67 @@ def fetch_artificial_analysis_scores(
         for entry in entries:
             if not isinstance(entry, Mapping):
                 continue
-            score = _extract_aa_index(entry)
-            if score is None:
+            metrics = _extract_aa_metrics(entry)
+            if metrics is None:
                 continue
             raw_slug = str(entry.get("slug") or "").strip().lower()
             if not raw_slug:
                 continue
             exact = by_exact.get(raw_slug)
             if exact is not None:
-                refreshed[exact] = max(refreshed.get(exact, 0.0), score)
+                refreshed[exact] = _prefer_aa_metrics(refreshed.get(exact), metrics)
                 continue
             norm_slug = _normalize_slug(raw_slug.split("/", 1)[-1])
             for target_id in by_norm.get(norm_slug, ()):
-                refreshed[target_id] = max(refreshed.get(target_id, 0.0), score)
+                refreshed[target_id] = _prefer_aa_metrics(refreshed.get(target_id), metrics)
         pagination = payload.get("pagination")
         if not (isinstance(pagination, Mapping) and pagination.get("has_more") is True):
             break
     return refreshed
 
 
+def fetch_artificial_analysis_scores(
+    api_key: str,
+    *,
+    known_model_ids: Iterable[str],
+    openrouter_models: Sequence[Mapping[str, Any]] | None = None,
+    url: str = ARTIFICIAL_ANALYSIS_MODELS_URL,
+    timeout_s: float = 20.0,
+    max_pages: int = 20,
+) -> dict[str, float]:
+    """Fetch AAII scores from Artificial Analysis V2 API across all pages."""
+    metrics = fetch_artificial_analysis_metrics(
+        api_key,
+        known_model_ids=known_model_ids,
+        openrouter_models=openrouter_models,
+        url=url,
+        timeout_s=timeout_s,
+        max_pages=max_pages,
+    )
+    return {model_id: m.aaii for model_id, m in metrics.items()}
+
+
+def _use_index_cost(candidates: Sequence[ModelCandidate]) -> bool:
+    """Use real AA index cost when every candidate carries it; otherwise fall back to blended $/1M."""
+    return bool(candidates) and all(c.index_total_cost_usd is not None for c in candidates)
+
+
+def _effective_cost(cand: ModelCandidate, use_index_cost: bool) -> float:
+    if use_index_cost and cand.index_total_cost_usd is not None:
+        return cand.index_total_cost_usd
+    return cand.blended_usd_per_m
+
+
 def build_candidates(
     openrouter_models: Sequence[Mapping[str, Any]],
-    aaii_scores: Mapping[str, float],
+    aaii_scores: Mapping[str, float | ArtificialAnalysisMetrics],
     *,
     refreshed_ids: set[str] | None = None,
-    min_aaii: float = 40.0,
-    max_blended_usd: float = 5.0,
+    min_aaii: float = DEFAULT_MIN_AAII,
+    max_blended_usd: float = DEFAULT_MAX_BLENDED_USD,
+    max_index_cost_usd: float = DEFAULT_MAX_INDEX_COST_USD,
 ) -> list[ModelCandidate]:
-    """Join live OpenRouter pricing with AAII scores and filter by AAII/cost bounds."""
+    """Join live OpenRouter pricing with AAII metrics and filter by AAII/cost bounds."""
     refreshed = refreshed_ids or set()
     by_id: dict[str, Mapping[str, Any]] = {}
     for item in openrouter_models:
@@ -277,8 +388,18 @@ def build_candidates(
             by_id[mid.strip()] = item
 
     candidates: list[ModelCandidate] = []
-    for model_id, aaii in aaii_scores.items():
+    for model_id, raw_metric in aaii_scores.items():
+        if isinstance(raw_metric, ArtificialAnalysisMetrics):
+            aaii = raw_metric.aaii
+            index_cost = raw_metric.index_total_cost_usd
+            task_cost = raw_metric.cost_per_task_usd
+        else:
+            aaii = float(raw_metric)
+            index_cost = None
+            task_cost = None
         if aaii < min_aaii:
+            continue
+        if index_cost is not None and index_cost > max_index_cost_usd:
             continue
         catalog_entry = by_id.get(model_id)
         if catalog_entry is None:
@@ -306,12 +427,15 @@ def build_candidates(
                 blended_usd_per_m=blended,
                 context_length=ctx_len,
                 aaii_source="artificial_analysis" if model_id in refreshed else "static",
+                index_total_cost_usd=round(index_cost, 2) if index_cost is not None else None,
+                cost_per_task_usd=round(task_cost, 4) if task_cost is not None else None,
             )
         )
 
+    use_idx = _use_index_cost(candidates)
     candidates.sort(
         key=lambda c: (
-            c.blended_usd_per_m,
+            _effective_cost(c, use_idx),
             -c.aaii,
             c.cache_read_usd_per_m if c.cache_read_usd_per_m is not None else float("inf"),
             c.prompt_usd_per_m,
@@ -322,24 +446,38 @@ def build_candidates(
 
 
 def compute_pareto_frontier(candidates: Sequence[ModelCandidate]) -> list[ModelCandidate]:
-    """Return non-dominated models maximizing AAII while minimizing blended $/1M cost."""
+    """Return the upper convex hull on (effective_cost, AAII), eliminating dominated & concave models."""
+    use_idx = _use_index_cost(candidates)
     ordered = sorted(
         candidates,
         key=lambda c: (
-            c.blended_usd_per_m,
+            _effective_cost(c, use_idx),
             -c.aaii,
             c.cache_read_usd_per_m if c.cache_read_usd_per_m is not None else float("inf"),
             c.prompt_usd_per_m,
             c.model_id,
         ),
     )
-    frontier: list[ModelCandidate] = []
+    pareto: list[ModelCandidate] = []
     best_aaii = -1.0
     for cand in ordered:
         if cand.aaii > best_aaii:
-            frontier.append(replace(cand, on_frontier=True))
+            pareto.append(cand)
             best_aaii = cand.aaii
-    return frontier
+
+    hull: list[ModelCandidate] = []
+    for cand in pareto:
+        while len(hull) >= 2:
+            a, b = hull[-2], hull[-1]
+            ax, ay = _effective_cost(a, use_idx), a.aaii
+            bx, by = _effective_cost(b, use_idx), b.aaii
+            cx, cy = _effective_cost(cand, use_idx), cand.aaii
+            if (by - ay) * (cx - ax) <= (cy - ay) * (bx - ax):
+                hull.pop()
+            else:
+                break
+        hull.append(cand)
+    return [replace(c, on_frontier=True) for c in hull]
 
 
 def select_top_k_from_frontier(frontier: Sequence[ModelCandidate], top_k: int) -> list[ModelCandidate]:
@@ -650,6 +788,10 @@ def _fmt_price(val: float | None) -> str:
     return f"${val:.3f}" if val is not None else "n/a"
 
 
+def _fmt_index_cost(val: float | None) -> str:
+    return f"${val:,.2f}" if val is not None else "n/a"
+
+
 def render_markdown_report(
     candidates: Sequence[ModelCandidate],
     frontier: Sequence[ModelCandidate],
@@ -658,21 +800,26 @@ def render_markdown_report(
     guardrail: Mapping[str, Any] | None = None,
     budget: BudgetStatus | None = None,
     applied: bool = False,
-    min_aaii: float = 40.0,
-    max_blended_usd: float = 5.0,
+    min_aaii: float = DEFAULT_MIN_AAII,
+    max_blended_usd: float = DEFAULT_MAX_BLENDED_USD,
+    max_index_cost_usd: float = DEFAULT_MAX_INDEX_COST_USD,
 ) -> str:
     """Render a human-readable Markdown Pareto table, guardrail, and budget summary."""
     frontier_ids = {c.model_id for c in frontier}
     selected_ids = {c.model_id for c in selected}
     lines = [
-        f"## OpenRouter AAII / Cost Pareto Frontier (min AAII >= {min_aaii:g}, max 3:1 blended <= ${max_blended_usd:g}/1M)",
+        f"## OpenRouter AAII / Cost Pareto Frontier "
+        f"(min AAII >= {min_aaii:g}, max 3:1 blended <= ${max_blended_usd:g}/1M, "
+        f"max AA index cost <= ${max_index_cost_usd:g})",
         "",
-        "| Model | AAII | Source | In $/1M | Out $/1M | Cache $/1M | 3:1 Blended $/1M | Frontier | Selected |",
-        "|---|---:|:---:|---:|---:|---:|---:|:---:|:---:|",
+        "| Model | AAII | Source | Index Cost | $/Task | In $/1M | Out $/1M | Cache $/1M | 3:1 Blended $/1M | Frontier | Selected |",
+        "|---|---:|:---:|---:|---:|---:|---:|---:|---:|:---:|:---:|",
     ]
     for cand in candidates:
         lines.append(
-            f"| `{cand.model_id}` | {cand.aaii:.1f} | {cand.aaii_source} | {_fmt_price(cand.prompt_usd_per_m)} "
+            f"| `{cand.model_id}` | {cand.aaii:.1f} | {cand.aaii_source} "
+            f"| {_fmt_index_cost(cand.index_total_cost_usd)} | {_fmt_price(cand.cost_per_task_usd)} "
+            f"| {_fmt_price(cand.prompt_usd_per_m)} "
             f"| {_fmt_price(cand.completion_usd_per_m)} | {_fmt_price(cand.cache_read_usd_per_m)} "
             f"| {_fmt_price(cand.blended_usd_per_m)} "
             f"| {'YES' if cand.model_id in frontier_ids else 'no'} "
@@ -772,12 +919,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_STATE_FILE,
         help=f"State JSON file tracking last frontier and monthly notified thresholds (default: {DEFAULT_STATE_FILE}).",
     )
-    parser.add_argument("--min-aaii", type=float, default=40.0, help="Minimum AAII score (default: 40.0).")
+    parser.add_argument(
+        "--min-aaii",
+        type=float,
+        default=DEFAULT_MIN_AAII,
+        help=f"Minimum AAII score (default: {DEFAULT_MIN_AAII:g}).",
+    )
     parser.add_argument(
         "--max-blended-usd",
         type=float,
-        default=5.0,
-        help="Maximum 3:1 input:output blended $/1M USD cost (default: 5.0).",
+        default=DEFAULT_MAX_BLENDED_USD,
+        help=f"Maximum 3:1 input:output blended $/1M USD cost (default: {DEFAULT_MAX_BLENDED_USD:g}).",
+    )
+    parser.add_argument(
+        "--max-index-cost-usd",
+        type=float,
+        default=DEFAULT_MAX_INDEX_COST_USD,
+        help=f"Maximum Artificial Analysis total index cost in USD when known (default: {DEFAULT_MAX_INDEX_COST_USD:g}).",
     )
     parser.add_argument(
         "--top-k",
@@ -824,16 +982,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     catalog = fetch_openrouter_models()
-    aaii_scores = load_static_aaii_scores(args.aaii_file)
+    aa_metrics = load_static_aa_metrics(args.aaii_file)
     refreshed_ids: set[str] = set()
     if aa_api_key:
         try:
-            refreshed = fetch_artificial_analysis_scores(
+            refreshed = fetch_artificial_analysis_metrics(
                 aa_api_key,
-                known_model_ids=aaii_scores.keys(),
+                known_model_ids=aa_metrics.keys(),
                 openrouter_models=catalog,
             )
-            aaii_scores.update(refreshed)
+            refreshed_families = {_canonicalize_model_family(mid) for mid in refreshed}
+            for stale_id in [
+                mid
+                for mid in aa_metrics
+                if mid not in refreshed and _canonicalize_model_family(mid) in refreshed_families
+            ]:
+                del aa_metrics[stale_id]
+            aa_metrics.update(refreshed)
             refreshed_ids = set(refreshed.keys())
         except Exception as exc:
             print(
@@ -843,10 +1008,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     candidates = build_candidates(
         catalog,
-        aaii_scores,
+        aa_metrics,
         refreshed_ids=refreshed_ids,
         min_aaii=args.min_aaii,
         max_blended_usd=args.max_blended_usd,
+        max_index_cost_usd=args.max_index_cost_usd,
     )
     frontier = compute_pareto_frontier(candidates)
     selected = select_top_k_from_frontier(frontier, args.top_k)
@@ -925,6 +1091,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             applied=applied,
             min_aaii=args.min_aaii,
             max_blended_usd=args.max_blended_usd,
+            max_index_cost_usd=args.max_index_cost_usd,
         )
         send_alert_email(subject=subject, text_body=report_text, to_addr=args.alert_to)
         emailed_reasons = reasons
@@ -960,6 +1127,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "completion_usd_per_m": c.completion_usd_per_m,
                     "cache_read_usd_per_m": c.cache_read_usd_per_m,
                     "blended_usd_per_m": c.blended_usd_per_m,
+                    "index_total_cost_usd": c.index_total_cost_usd,
+                    "cost_per_task_usd": c.cost_per_task_usd,
                     "aaii_source": c.aaii_source,
                 }
                 for c in candidates
@@ -999,6 +1168,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 applied=applied,
                 min_aaii=args.min_aaii,
                 max_blended_usd=args.max_blended_usd,
+                max_index_cost_usd=args.max_index_cost_usd,
             )
         )
     return 0

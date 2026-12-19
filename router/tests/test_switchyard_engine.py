@@ -338,7 +338,7 @@ async def test_switchyard_engine_call_model_empty_stream_and_error(monkeypatch):
         def target_models(self):
             return {"efficient": {"id": "local-llm"}, "capable": {"id": "openrouter-auto"}}
 
-        def run_stream(self, _req, task_id=None):
+        def run_stream(self, _req, *, headers=None, task_id=None):
             return FakeStream(self._steps)
 
     # Mock isinstance(..., Step.CallModel) via a lightweight subclass check hook:
@@ -736,11 +736,16 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
     assert resolve_switchyard_ratchet_ttl_seconds() == DEFAULT_SWITCHYARD_RATCHET_TTL_SECONDS
     monkeypatch.delenv("SWITCHYARD_RATCHET_TTL_SECONDS", raising=False)
 
-    # 2. Design A TOML split targets: route/auto -> auto_capable (openrouter-auto), stage-coding/plan-execute -> capable (openrouter-auto-code)
+    # 2. 3-tier pool TOML targets & tool_semantics.new on route/auto and route/stage-coding
     monkeypatch.delenv("SWITCHYARD_AUTO_CAPABLE_TARGET", raising=False)
     toml_def = build_switchyard_toml("http://127.0.0.1:4000", "http://127.0.0.1:5000")
     assert f'[targets.auto_capable]\nid = "{DEFAULT_SWITCHYARD_AUTO_CAPABLE_TARGET}"' in toml_def
-    assert 'capable_target = "auto_capable"' in toml_def
+    assert "[routes.stage_coding.pool]" in toml_def
+    assert "[routes.auto.stage.pool]" in toml_def
+    assert 'targets = ["efficient", "auto_capable", "capable"]' in toml_def
+    assert "positions = [0.00, 0.70, 1.00]" in toml_def
+    assert "[routes.auto.stage.tool_semantics]" in toml_def
+    assert '"mcp__coroot__query_logs"' in toml_def
     assert 'capable_target = "capable"' in toml_def
 
     monkeypatch.setenv("SWITCHYARD_AUTO_CAPABLE_TARGET", "openrouter-muse-ember")
@@ -790,6 +795,21 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
             }
         }
 
+    async def efficient_dec(_req: dict) -> dict:
+        return {
+            "answers": {
+                "route": {
+                    "value": {
+                        "type": "choice",
+                        "data": {"selected": "efficient", "probabilities": {"capable": 0.10, "efficient": 0.90}},
+                    }
+                }
+            }
+        }
+
+    async def _efficient_reply() -> dict:
+        return await efficient_dec({})
+
     turn0 = await engine.decide(
         "route/auto",
         {"messages": [{"role": "user", "content": "Deep VPS audit"}]},
@@ -801,7 +821,7 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
     assert decider_calls == 1
     assert persisted[("route/auto", "sess-ratchet-1")] == "openrouter-auto"
 
-    # Turn 1 (tool result follow-up that Switchyard capable_first would normally downgrade to local-llm!)
+    # Turn 1 (follow-up that Switchyard would try to downgrade to local-llm -> clamped to openrouter-auto!)
     clock["t"] = 130.0
     turn1 = await engine.decide(
         "route/auto",
@@ -809,16 +829,15 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
             "messages": [
                 {"role": "user", "content": "Deep VPS audit"},
                 {"role": "assistant", "content": "Checking logs"},
-                {"role": "tool", "content": "ok"},
+                {"role": "user", "content": "quick thanks"},
             ]
         },
         session_id="sess-ratchet-1",
-        decision_fn=capable_dec,
+        decision_fn=lambda _req: _efficient_reply(),
     )
     assert turn1.selected_model == "openrouter-auto"
     assert turn1.algorithm == "session_ratchet"
     assert turn1.fallback_models == ("local-llm",)
-    assert decider_calls == 1  # Short-circuited before decider!
 
     # Fail-closed X-Lan-Only MUST override even a latched session
     lan_override = await engine.decide(
@@ -833,18 +852,6 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
     assert lan_override.lan_only is True
 
     # Local-llm decision does NOT latch
-    async def efficient_dec(_req: dict) -> dict:
-        return {
-            "answers": {
-                "route": {
-                    "value": {
-                        "type": "choice",
-                        "data": {"selected": "efficient", "probabilities": {"capable": 0.10, "efficient": 0.90}},
-                    }
-                }
-            }
-        }
-
     loc = await engine.decide(
         "route/auto",
         {"messages": [{"role": "user", "content": "2+2"}]},
@@ -866,16 +873,26 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
     )
     assert expired_turn.selected_model == "local-llm"
 
-    # Remote Valkey lookup hydrates local cache on cold process start; invalid/local remote ignored
+    # Remote Valkey lookup hydrates local cache on cold process start; max-tier pin short-circuits
     engine.reset_ratchet()
-    persisted[("route/auto", "sess-from-valkey")] = "openrouter-auto"
+    persisted[("route/auto", "sess-from-valkey")] = "openrouter-auto-code"
     hydrated = await engine.decide(
         "route/auto",
         {"messages": [{"role": "user", "content": "follow-up"}]},
         session_id="sess-from-valkey",
     )
-    assert hydrated.selected_model == "openrouter-auto"
+    assert hydrated.selected_model == "openrouter-auto-code"
     assert hydrated.algorithm == "session_ratchet"
+
+    # 2-tier route/free-overflow max tier is rank 1 -> short-circuits immediately when pinned
+    persisted[("route/free-overflow", "sess-free-1")] = "free-cloud-auto"
+    hydrated_free = await engine.decide(
+        "route/free-overflow",
+        {"messages": [{"role": "user", "content": "follow-up"}]},
+        session_id="sess-free-1",
+    )
+    assert hydrated_free.selected_model == "free-cloud-auto"
+    assert hydrated_free.algorithm == "session_ratchet"
 
     persisted[("route/auto", "sess-bad-valkey")] = "local-llm"
     assert await engine._lookup_ratchet_pin("route/auto", "sess-bad-valkey") is None
@@ -925,7 +942,7 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
     call_step = MagicMock(spec=Step.CallModel)
     call_step.call = MagicMock(models=["capable", "efficient"], algorithm="stage_router")
 
-    async def fake_stream(_ir, task_id=None):
+    async def fake_stream(_ir, *, headers=None, task_id=None):
         yield call_step
 
     fake_algo = MagicMock()
@@ -940,3 +957,376 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
         )
     assert res_cm.selected_model == "openrouter-auto-code"
     assert cm_engine._get_local_ratchet_pin("route/stage-coding", "sess-cm-1") == "openrouter-auto-code"
+
+
+@pytest.mark.asyncio
+async def test_switchyard_v050_3tier_pool_monotonic_ratchet_tool_semantics_and_option_2b(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from router.switchyard_engine import (
+        DEFAULT_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
+        SessionUsageSnapshot,
+        evaluate_cache_aware_upgrade,
+        is_hard_escalation,
+        parse_session_usage_snapshot,
+        parse_switchyard_cache_aware_max_penalty,
+        resolve_switchyard_cache_aware_max_penalty,
+        route_max_tier_rank,
+        target_tier_rank,
+    )
+
+    # 1. Tier ranking & route max tier helpers
+    assert target_tier_rank("") == 0
+    assert target_tier_rank("local-llm") == 0
+    assert target_tier_rank("x570-llm") == 0
+    assert target_tier_rank("gx10-llm") == 0
+    assert target_tier_rank("openrouter-auto") == 1
+    assert target_tier_rank("free-cloud-auto") == 1
+    assert target_tier_rank("openrouter-auto-code") == 2
+    assert target_tier_rank("openai/gpt-6.2-sol") == 2
+    assert (
+        target_tier_rank(
+            "openrouter-auto-code",
+            auto_capable_target="openrouter-auto-code",
+            capable_target="openrouter-auto-code",
+        )
+        == 2
+    )
+    assert route_max_tier_rank("route/free-overflow") == 1
+    assert route_max_tier_rank("route/auto") == 2
+    assert route_max_tier_rank("route/stage-coding") == 2
+
+    # 2. Option 2B penalty parser & resolver
+    assert parse_switchyard_cache_aware_max_penalty(None) is None
+    assert parse_switchyard_cache_aware_max_penalty(True) is None
+    assert parse_switchyard_cache_aware_max_penalty("") is None
+    assert parse_switchyard_cache_aware_max_penalty("   ") is None
+    assert parse_switchyard_cache_aware_max_penalty("bad") is None
+    assert parse_switchyard_cache_aware_max_penalty(["2.5"]) is None
+    assert parse_switchyard_cache_aware_max_penalty(float("nan")) is None
+    assert parse_switchyard_cache_aware_max_penalty(-1.0) is None
+    assert parse_switchyard_cache_aware_max_penalty(0.5) is None
+    assert parse_switchyard_cache_aware_max_penalty(50.5) is None
+    assert parse_switchyard_cache_aware_max_penalty(0) == 0.0
+    assert parse_switchyard_cache_aware_max_penalty("0.0") == 0.0
+    assert parse_switchyard_cache_aware_max_penalty(1.0) == 1.0
+    assert parse_switchyard_cache_aware_max_penalty("2.556") == 2.56
+    assert parse_switchyard_cache_aware_max_penalty(50.0) == 50.0
+
+    monkeypatch.delenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY", raising=False)
+    assert resolve_switchyard_cache_aware_max_penalty() == DEFAULT_SWITCHYARD_CACHE_AWARE_MAX_PENALTY
+    assert resolve_switchyard_cache_aware_max_penalty(2.5) == 2.5
+    assert resolve_switchyard_cache_aware_max_penalty(0.5) == 0.0
+    monkeypatch.setenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY", "3.0")
+    assert resolve_switchyard_cache_aware_max_penalty() == 3.0
+    monkeypatch.setenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY", "invalid")
+    assert resolve_switchyard_cache_aware_max_penalty() == 0.0
+    monkeypatch.setenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY", "   ")
+    assert resolve_switchyard_cache_aware_max_penalty() == 0.0
+    monkeypatch.delenv("SWITCHYARD_CACHE_AWARE_MAX_PENALTY", raising=False)
+
+    # 3. SessionUsageSnapshot parsing, hard escalation detection, cache penalty math & header formatting
+    assert parse_session_usage_snapshot(None) is None
+    assert parse_session_usage_snapshot({"model": ""}) is None
+    assert parse_session_usage_snapshot({"model": "openrouter-auto", "prompt_tokens": "bad"}) is None
+    assert parse_session_usage_snapshot({"model": "openrouter-auto", "prompt_tokens": 0}) is None
+    assert parse_session_usage_snapshot({"model": "openrouter-auto", "prompt_tokens": 100, "cached_tokens": -1}) is None
+    assert (
+        parse_session_usage_snapshot({"model": "openrouter-auto", "prompt_tokens": 100, "completion_tokens": -1})
+        is None
+    )
+    snap = parse_session_usage_snapshot(
+        {"model": "openrouter-auto", "prompt_tokens": 1000, "cached_tokens": 5000, "completion_tokens": 100}
+    )
+    assert snap == SessionUsageSnapshot("openrouter-auto", 1000, 1000, 100)
+
+    assert is_hard_escalation({"source": "override"}) is True
+    assert is_hard_escalation({"source": "dimensions", "wrong_signal": True}) is True
+    assert is_hard_escalation({"source": "dimensions", "override_reason": "repeated_failure"}) is True
+    assert is_hard_escalation({"source": "dimensions", "score": 0.88}) is False
+
+    assert evaluate_cache_aware_upgrade(SessionUsageSnapshot("openrouter-auto", 0, 0, 10), max_penalty=2.5) == {
+        "block": False
+    }
+    assert evaluate_cache_aware_upgrade(SessionUsageSnapshot("openrouter-auto", 1000, 0, 10), max_penalty=2.5) == {
+        "block": False
+    }
+    warm_res = evaluate_cache_aware_upgrade(
+        SessionUsageSnapshot("openrouter-auto", 100_000, 90_000, 500),
+        max_penalty=2.5,
+    )
+    assert warm_res["block"] is True
+    assert warm_res["cache_penalty"] > 6.0
+    assert warm_res["switch_cost"] > warm_res["stay_cost"]
+
+    cold_res = evaluate_cache_aware_upgrade(
+        SessionUsageSnapshot("openrouter-auto", 100_000, 10_000, 500),
+        max_penalty=2.5,
+    )
+    assert cold_res["block"] is False
+    assert cold_res["cache_penalty"] < 2.5
+
+    dec_with_pen = SwitchyardDecision(
+        route="route/auto",
+        selected_model="openrouter-auto",
+        algorithm="cache_aware_stay",
+        evidence={"cache_penalty": 6.0294},
+    )
+    assert dec_with_pen.response_headers()["X-Switchyard-Cache-Penalty"] == "6.03"
+    dec_bad_pen = SwitchyardDecision(
+        route="route/auto",
+        selected_model="openrouter-auto",
+        algorithm="cache_aware_stay",
+        evidence={"cache_penalty": float("nan")},
+    )
+    assert "X-Switchyard-Cache-Penalty" not in dec_bad_pen.response_headers()
+
+    # 4. tool_semantics.new suppresses false exploring escalations on route/stage-coding
+    def _tool_msgs(tool_name: str, count: int, content: str = "ok") -> list[dict]:
+        msgs: list[dict] = [{"role": "user", "content": "investigate"}]
+        for idx in range(count):
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": f"c{idx}", "type": "function", "function": {"name": tool_name, "arguments": "{}"}}
+                    ],
+                }
+            )
+            msgs.append({"role": "tool", "tool_call_id": f"c{idx}", "content": content})
+        return msgs
+
+    persisted_pins: dict[tuple[str, str], str] = {}
+    persisted_usage: dict[str, dict] = {}
+    clock = {"t": 100.0}
+    monkeypatch.setattr("router.switchyard_engine.time.monotonic", lambda: clock["t"])
+
+    async def _pin_get(r: str, s: str) -> str | None:
+        return persisted_pins.get((r, s))
+
+    async def _pin_set(r: str, s: str, m: str, _ttl: int) -> None:
+        persisted_pins[(r, s)] = m
+
+    async def _usage_get(s: str) -> dict | None:
+        return persisted_usage.get(s)
+
+    async def _usage_set(s: str, u: dict, _ttl: int) -> None:
+        persisted_usage[s] = dict(u)
+
+    engine = SwitchyardEngine(
+        litellm_url="http://127.0.0.1:4000",
+        router_url="http://127.0.0.1:5000",
+        ratchet_ttl_seconds=60,
+        max_ratchet_pins=2,
+        ratchet_get_fn=_pin_get,
+        ratchet_set_fn=_pin_set,
+        usage_get_fn=_usage_get,
+        usage_set_fn=_usage_set,
+    )
+    assert engine.cache_aware_max_penalty == 0.0
+    assert engine.set_cache_aware_max_penalty(2.5) == 2.5
+    with pytest.raises(ValueError, match="cache_aware_max_penalty must be"):
+        engine.set_cache_aware_max_penalty(0.5)
+    assert engine.set_cache_aware_max_penalty(0.0) == 0.0
+
+    # Read-only MCP tool in tool_semantics.new stays on local-llm!
+    dec_mcp = await engine.decide("route/stage-coding", {"messages": _tool_msgs("mcp__coroot__query_logs", 5)})
+    assert dec_mcp.selected_model == "local-llm"
+    # Exploring with built-in read_file escalates to Tier 1 (openrouter-auto)!
+    dec_explore = await engine.decide("route/stage-coding", {"messages": _tool_msgs("read_file", 5)})
+    assert dec_explore.selected_model == "openrouter-auto"
+    # Repeated bash tracebacks trigger hard override -> Tier 2 (openrouter-auto-code)!
+    dec_override = await engine.decide(
+        "route/stage-coding",
+        {"messages": _tool_msgs("bash", 3, "Traceback (most recent call last):\nRuntimeError: boom\nExit code: 1")},
+    )
+    assert dec_override.selected_model == "openrouter-auto-code"
+    assert dec_override.evidence.get("source") == "override"
+
+    # 5. Monotonic 3-tier ratchet + Option 2A vs Option 2B on route/auto
+    async def _cap_dec(_req: dict) -> dict:
+        return {
+            "answers": {
+                "route": {
+                    "value": {
+                        "type": "choice",
+                        "data": {"selected": "capable", "probabilities": {"capable": 0.95, "efficient": 0.05}},
+                    }
+                }
+            }
+        }
+
+    soft_tier2_msgs = [
+        *_tool_msgs("read_file", 4),
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "e1",
+            "content": "Traceback (most recent call last):\nValueError: bad\nExit code: 1",
+        },
+    ]
+    hard_override_msgs = _tool_msgs("bash", 3, "Traceback (most recent call last):\nRuntimeError: crash\nExit code: 1")
+
+    # Option 2A (default max_penalty=0.0): Turn 0 complex -> Tier 1; Turn 1 healthy -> Tier 1; Turn 2 soft upgrade -> Tier 2; Turn 3 short-circuits!
+    t0 = await engine.decide(
+        "route/auto", {"messages": [{"role": "user", "content": "audit"}]}, session_id="s-2a", decision_fn=_cap_dec
+    )
+    assert t0.selected_model == "openrouter-auto"
+    t1 = await engine.decide(
+        "route/auto", {"messages": _tool_msgs("mcp__coroot__query_logs", 5)}, session_id="s-2a", decision_fn=_cap_dec
+    )
+    assert t1.selected_model == "openrouter-auto"
+    t2 = await engine.decide("route/auto", {"messages": soft_tier2_msgs}, session_id="s-2a", decision_fn=_cap_dec)
+    assert t2.selected_model == "openrouter-auto-code"
+    assert persisted_pins[("route/auto", "s-2a")] == "openrouter-auto-code"
+
+    called_after_t2 = False
+
+    async def _fail_if_called(_req: dict) -> dict:
+        nonlocal called_after_t2
+        called_after_t2 = True
+        return {}
+
+    t3 = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "next"}]},
+        session_id="s-2a",
+        decision_fn=_fail_if_called,
+    )
+    assert t3.selected_model == "openrouter-auto-code"
+    assert t3.algorithm == "session_ratchet"
+    assert not called_after_t2
+
+    # Option 2B (max_penalty=2.5): warm Tier 1 cache blocks soft Tier 1 -> Tier 2 upgrade, hard override bypasses!
+    engine.set_cache_aware_max_penalty(2.5)
+    b0 = await engine.decide(
+        "route/auto", {"messages": [{"role": "user", "content": "audit"}]}, session_id="s-2b", decision_fn=_cap_dec
+    )
+    assert b0.selected_model == "openrouter-auto"
+    await engine.record_session_usage(
+        "s-2b", model="openrouter-auto", prompt_tokens=100_000, cached_tokens=90_000, completion_tokens=500
+    )
+    b1_blocked = await engine.decide(
+        "route/auto", {"messages": soft_tier2_msgs}, session_id="s-2b", decision_fn=_cap_dec
+    )
+    assert b1_blocked.selected_model == "openrouter-auto"
+    assert b1_blocked.algorithm == "cache_aware_stay"
+    assert b1_blocked.evidence["blocked_target"] == "openrouter-auto-code"
+    assert b1_blocked.evidence["cache_penalty"] > 2.5
+    assert "X-Switchyard-Cache-Penalty" in b1_blocked.response_headers()
+
+    # Cold/low-cache Tier 1 usage allows soft upgrade!
+    await engine.record_session_usage(
+        "s-2b-cold", model="openrouter-auto", prompt_tokens=100_000, cached_tokens=10_000, completion_tokens=500
+    )
+    await engine.decide(
+        "route/auto", {"messages": [{"role": "user", "content": "audit"}]}, session_id="s-2b-cold", decision_fn=_cap_dec
+    )
+    b_cold_ok = await engine.decide(
+        "route/auto", {"messages": soft_tier2_msgs}, session_id="s-2b-cold", decision_fn=_cap_dec
+    )
+    assert b_cold_ok.selected_model == "openrouter-auto-code"
+
+    # Non-Tier-1 recorded usage (or missing usage) allows soft upgrade!
+    await engine.record_session_usage(
+        "s-2b-loc", model="local-llm", prompt_tokens=100_000, cached_tokens=90_000, completion_tokens=500
+    )
+    await engine.decide(
+        "route/auto", {"messages": [{"role": "user", "content": "audit"}]}, session_id="s-2b-loc", decision_fn=_cap_dec
+    )
+    b_loc_ok = await engine.decide(
+        "route/auto", {"messages": soft_tier2_msgs}, session_id="s-2b-loc", decision_fn=_cap_dec
+    )
+    assert b_loc_ok.selected_model == "openrouter-auto-code"
+
+    # Hard override (repeated failures) ALWAYS bypasses Option 2B cache guard on s-2b!
+    b2_override = await engine.decide(
+        "route/auto", {"messages": hard_override_msgs}, session_id="s-2b", decision_fn=_cap_dec
+    )
+    assert b2_override.selected_model == "openrouter-auto-code"
+    assert b2_override.evidence.get("source") == "override"
+
+    # 6. Session usage cache edge cases: TTL expiry, remote hydration, eviction, error fail-open, disabled TTL
+    engine.reset_ratchet()
+    clock["t"] = 10.0
+    await engine.record_session_usage(
+        "  ", model="openrouter-auto", prompt_tokens=10, cached_tokens=5, completion_tokens=1
+    )
+    await engine.record_session_usage(
+        "bad-u", model="openrouter-auto", prompt_tokens=0, cached_tokens=0, completion_tokens=0
+    )
+    await engine.record_session_usage(
+        "u1", model="openrouter-auto", prompt_tokens=100, cached_tokens=80, completion_tokens=10
+    )
+    await engine.record_session_usage(
+        "u2", model="openrouter-auto", prompt_tokens=100, cached_tokens=80, completion_tokens=10
+    )
+    # Update existing key at capacity (no eviction)
+    await engine.record_session_usage(
+        "u1", model="openrouter-auto", prompt_tokens=200, cached_tokens=150, completion_tokens=20
+    )
+    assert len(engine._session_usage) == 2
+    # Insert u3 at capacity while u1/u2 live -> evicts oldest (u1)
+    await engine.record_session_usage(
+        "u3", model="openrouter-auto", prompt_tokens=100, cached_tokens=80, completion_tokens=10
+    )
+    assert "u1" not in engine._session_usage
+    # Lookup refreshes TTL; advancing past TTL expires local entry
+    assert await engine._lookup_session_usage("u2") is not None
+    # Refill to capacity 2 with u3 & u2, then advance past TTL so inserting u4 triggers expired-entry prune
+    clock["t"] = 500.0
+    await engine.record_session_usage(
+        "u4", model="openrouter-auto", prompt_tokens=100, cached_tokens=50, completion_tokens=5
+    )
+    assert list(engine._session_usage.keys()) == ["u4"]
+    # Direct TTL expiry check on _lookup_session_usage
+    clock["t"] = 900.0
+    persisted_usage.clear()
+    assert await engine._lookup_session_usage("u4") is None
+
+    # Remote hydration (valid & invalid)
+    engine.reset_ratchet()
+    persisted_usage["remote-ok"] = {
+        "model": "openrouter-auto",
+        "prompt_tokens": 500,
+        "cached_tokens": 400,
+        "completion_tokens": 50,
+    }
+    hydrated_u = await engine._lookup_session_usage("remote-ok")
+    assert hydrated_u == SessionUsageSnapshot("openrouter-auto", 500, 400, 50)
+    persisted_usage["remote-bad"] = {"model": ""}
+    assert await engine._lookup_session_usage("remote-bad") is None
+
+    # No remote callbacks & remote errors fail-open & ttl=0 disabled
+    no_cb_engine = SwitchyardEngine(litellm_url="http://127.0.0.1:4000", router_url="http://127.0.0.1:5000")
+    assert await no_cb_engine._lookup_session_usage("missing") is None
+    await no_cb_engine.record_session_usage(
+        "only-local", model="openrouter-auto", prompt_tokens=50, cached_tokens=25, completion_tokens=5
+    )
+    assert await no_cb_engine._lookup_session_usage("only-local") is not None
+
+    err_u_engine = SwitchyardEngine(
+        litellm_url="http://127.0.0.1:4000",
+        router_url="http://127.0.0.1:5000",
+        usage_get_fn=AsyncMock(side_effect=RuntimeError("valkey down")),
+        usage_set_fn=AsyncMock(side_effect=RuntimeError("valkey down")),
+    )
+    assert await err_u_engine._lookup_session_usage("u-err") is None
+    await err_u_engine.record_session_usage(
+        "u-err", model="openrouter-auto", prompt_tokens=50, cached_tokens=25, completion_tokens=5
+    )
+
+    off_u_engine = SwitchyardEngine(
+        litellm_url="http://127.0.0.1:4000",
+        router_url="http://127.0.0.1:5000",
+        ratchet_ttl_seconds=0,
+    )
+    await off_u_engine.record_session_usage(
+        "u-off", model="openrouter-auto", prompt_tokens=50, cached_tokens=25, completion_tokens=5
+    )
+    assert await off_u_engine._lookup_session_usage("u-off") is None

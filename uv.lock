@@ -665,7 +665,7 @@ wheels = [
 
 [[package]]
 name = "llm-routing"
-version = "0.1.120"
+version = "0.1.122"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -704,7 +704,7 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1.0" },
     { name = "langfuse", specifier = ">=5.3.0,<6" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.14.0" },
-    { name = "nemo-switchyard", specifier = ">=0.4.0,<0.5" },
+    { name = "nemo-switchyard", specifier = ">=0.5.0,<0.6" },
     { name = "orjson", specifier = ">=3.10.0" },
     { name = "playwright", marker = "extra == 'dev'", specifier = ">=1.40.0" },
     { name = "pydantic", specifier = ">=2.0.0,<3.0.0" },
@@ -850,16 +850,16 @@ wheels = [
 
 [[package]]
 name = "nemo-switchyard"
-version = "0.4.0"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/41/58/3ed7c3249ef8f0c2137cbe4c014b1b243af925c74a4c0b6f5cd5519e6a20/nemo_switchyard-0.4.0.tar.gz", hash = "sha256:76a5d28786fe101db02f572848c686477390213625d21816e469507f8184b716", size = 830622, upload-time = "2026-11-23T23:46:09.426Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ae/35/144fd29999c9ca74a71653d2d0b8491e45f8f3ad8ea79d86f31573767e4d/nemo_switchyard-0.5.0.tar.gz", hash = "sha256:1208f9cd821efb15bac3e4ea2124c83f76669ad6fe5fe7be41babb253fd00109", size = 1032191, upload-time = "2026-12-18T22:44:12.963Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a2/c6/4a8521a376fe9ec8e5cc191714724b6eaa8f610b61ae81d6178d7c98e9d7/nemo_switchyard-0.4.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:5e52c2bf9fb4e96cb0305ca9743297a640d8c8ae951a39a3cfef86aa5c9bce9f", size = 9560806, upload-time = "2026-11-23T23:45:55.266Z" },
-    { url = "https://files.pythonhosted.org/packages/ed/d1/a729ad1cb83c1a37acf1951fdaa389b5218c8c6e9ac9c29090ea7e5ff3b3/nemo_switchyard-0.4.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:c7da0a1b21fa1d4b1312559abfaf528c908b1e863b435397640af7b0d868150e", size = 9226854, upload-time = "2026-11-23T23:45:57.649Z" },
-    { url = "https://files.pythonhosted.org/packages/f4/3b/febc40d301611445f6f9582adc451bd62fc72f1ea76389f61c27e634f53e/nemo_switchyard-0.4.0-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:d2eadf53bac3c80b2ddf87e1d94e3fa38b80f60f399713b6761474b0fa082212", size = 10324755, upload-time = "2026-11-23T23:45:59.936Z" },
-    { url = "https://files.pythonhosted.org/packages/21/6c/45ccf8ce570bfd0ecfe64021d603feedfbcc6ade4e97e507f86c77906464/nemo_switchyard-0.4.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:303fcb2f10011485a33a96035c5d960f114b701bffc7ece52e77b723ea8e232e", size = 10165035, upload-time = "2026-11-23T23:46:02.23Z" },
-    { url = "https://files.pythonhosted.org/packages/3e/4f/8f114327c03b79690b7c1b15888da646424326808ce1ab076e6ab8d3af64/nemo_switchyard-0.4.0-cp310-abi3-win_amd64.whl", hash = "sha256:880fbb2784303130e82ebca82532f4bd2da94b275f1e9b9e2bc8fcba1b7a0984", size = 8693230, upload-time = "2026-11-23T23:46:05.413Z" },
-    { url = "https://files.pythonhosted.org/packages/9b/a2/b7cab88032495571e0e7b790b9374a7118fbebaa4002489baca3b82194b5/nemo_switchyard-0.4.0-cp310-abi3-win_arm64.whl", hash = "sha256:f71cc0dc4f0b43b7a107b7ecc41b7570eb36cdaf3cb4f5334750b3d1f142226b", size = 8334937, upload-time = "2026-11-23T23:46:07.879Z" },
+    { url = "https://files.pythonhosted.org/packages/53/8c/79238c64c2c8475c695633adba0571577660bdfe6a36e399a3e07c4075e0/nemo_switchyard-0.5.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:663aed4f4e264ee4ac6527e8e8e59a472921dfe78e66ad869ad23824a7d49cc6", size = 11159136, upload-time = "2026-12-18T22:43:58.641Z" },
+    { url = "https://files.pythonhosted.org/packages/67/35/69bef9907c329f8d70002f026996761843b4b359e7df43b0c7c48a71a922/nemo_switchyard-0.5.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:6594f8939f47976d06ecd8452b0cf0d3551a2ea8f295b96d84594e5a58e75a13", size = 10792390, upload-time = "2026-12-18T22:44:00.985Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/f0/f4c7859e86be65936d7f4373967e310043e8380693f202ebdc407f6eb116/nemo_switchyard-0.5.0-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:874f83fe22c7068035f724664b0142ded5c8fb0cdc89d7e4bf58c4e698e68a44", size = 11994241, upload-time = "2026-12-18T22:44:03.583Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/6b/82edb7e5b6f9a7207ff9561faa992893d095cc2f22911d869235894aea79/nemo_switchyard-0.5.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:ef8d4fd600fac7a2f795aa4f9b02492e4f7737c213e712d250cc990b9f8054c0", size = 11846055, upload-time = "2026-12-18T22:44:05.964Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/b9/26ae2cabe5cbc6eb22c2243f8fb633e2f9c6618db081bb622dd7073b8916/nemo_switchyard-0.5.0-cp310-abi3-win_amd64.whl", hash = "sha256:df2c2e45749975cf8d6f3b13e4c248be525c64c1bb3af75d711fe631f5312d17", size = 10266888, upload-time = "2026-12-18T22:44:08.217Z" },
+    { url = "https://files.pythonhosted.org/packages/00/e1/57bc6eac483e60dccf4ea27450f5237b691650cfb14bfa0439a877ae69fa/nemo_switchyard-0.5.0-cp310-abi3-win_arm64.whl", hash = "sha256:095a593840e8fd1140b67dc5a62d424ac5436de0f980cf5d7bd938ac0477e53f", size = 9824920, upload-time = "2026-12-18T22:44:11.307Z" },
 ]
 
 [[package]]
