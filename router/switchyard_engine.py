@@ -1116,7 +1116,7 @@ class SwitchyardEngine:
         try:
             await self._usage_set_fn(clean_sid, payload, self._ratchet_ttl_seconds)
         except Exception as exc:
-            logger.warning("Switchyard usage persist failed for session=%s (%s); kept in-memory", clean_sid, exc)
+            logger.warning("Switchyard usage persist failed (%s); kept in-memory", type(exc).__name__)
 
     async def _lookup_session_usage(self, session_id: str) -> SessionUsageSnapshot | None:
         if self._ratchet_ttl_seconds <= 0:
@@ -1129,7 +1129,7 @@ class SwitchyardEngine:
         try:
             remote = await self._usage_get_fn(session_id)
         except Exception as exc:
-            logger.warning("Switchyard usage lookup failed for session=%s (%s); continuing", session_id, exc)
+            logger.warning("Switchyard usage lookup failed (%s); continuing", type(exc).__name__)
             return None
         snap = parse_session_usage_snapshot(remote)
         if snap is not None:
