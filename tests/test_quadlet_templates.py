@@ -50,7 +50,15 @@ def test_quadlet_container_healthcmds_and_aligned_versions():
     postgres = (QUADLETS / "llm-routing-postgres.container").read_text()
     assert "Image=POSTGRES_IMAGE_PLACEHOLDER" in postgres
     assert "Label=wud.tag.exclude=.*(trixie|bookworm|bullseye).*" in postgres
-    assert "Exec=postgres -c log_checkpoints=off -c log_min_messages=warning" in postgres
+    assert (
+        "Volume=HOME_PLACEHOLDER/prod/infra/bin/log-priority-splitter.sh:/usr/local/bin/log-priority-splitter.sh:ro,z"
+        in postgres
+    )
+    assert "Entrypoint=/usr/local/bin/log-priority-splitter.sh" in postgres
+    assert (
+        "Exec=/usr/local/bin/docker-entrypoint.sh postgres -c log_checkpoints=off -c log_min_messages=warning"
+        in postgres
+    )
 
     assert "Label=wud.tag.include=^RELEASE[.][0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z$" in minio
     assert "Label=wud.tag.exclude=.*-cpu.*" in minio
@@ -327,7 +335,20 @@ def test_postgres_checkpoint_logging_suppressed():
     assert "- log_min_messages=warning" in pod_yaml
 
     postgres = (QUADLETS / "llm-routing-postgres.container").read_text()
-    assert "Exec=postgres -c log_checkpoints=off -c log_min_messages=warning" in postgres
+    assert (
+        "Volume=HOME_PLACEHOLDER/prod/infra/bin/log-priority-splitter.sh:/usr/local/bin/log-priority-splitter.sh:ro,z"
+        in postgres
+    )
+    assert "Entrypoint=/usr/local/bin/log-priority-splitter.sh" in postgres
+    assert (
+        "Exec=/usr/local/bin/docker-entrypoint.sh postgres -c log_checkpoints=off -c log_min_messages=warning"
+        in postgres
+    )
+    assert ":ro,Z" not in next(line for line in postgres.splitlines() if "log-priority-splitter.sh" in line)
+
+    assert "    - /usr/local/bin/log-priority-splitter.sh\n" in pod_yaml
+    assert "    - /usr/local/bin/docker-entrypoint.sh\n" in pod_yaml
+    assert "      path: HOME_PLACEHOLDER/prod/infra/bin/log-priority-splitter.sh\n" in pod_yaml
 
     script = (ROOT / "start-stack.sh").read_text()
     assert "ALTER SYSTEM SET log_checkpoints = 'off'" in script

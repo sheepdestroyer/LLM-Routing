@@ -239,3 +239,103 @@ def test_ensure_password_fails_loudly_when_reset_fails(tmp_path):
     assert result.returncode == 1
     assert "clients cannot log in" in result.stderr
     assert len(calls) == 2
+
+
+def _run_collation(
+    tmp_path: Path, exit_codes: list[int], query_stdout: str = ""
+) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run ensure_postgres_collation_version against a fake podman."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    log = tmp_path / "calls.log"
+    state = tmp_path / "n"
+    state.write_text("0")
+    out_file = tmp_path / "query.out"
+    out_file.write_text(query_stdout)
+    codes = " ".join(str(c) for c in exit_codes)
+    fake = bindir / "podman"
+    fake.write_text(
+        "#!/bin/bash\n"
+        f'n=$(cat "{state}"); echo $((n + 1)) > "{state}"\n'
+        f'echo "ARGV:$* STDIN=$(cat | tr "\\n" " ")" >> "{log}"\n'
+        f'if [ "$n" -eq 0 ] && [ -s "{out_file}" ]; then cat "{out_file}"; fi\n'
+        f"codes=({codes}); exit ${{codes[$n]}}\n"
+    )
+    fake.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "POD_NAME": "t-pod",
+        "POSTGRES_PORT": "5442",
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "set -euo pipefail\n"
+            + _function("ensure_postgres_collation_version")
+            + "ensure_postgres_collation_version",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    return result, log.read_text().splitlines()
+
+
+def test_collation_check_is_wired_after_password_check():
+    health = _function("verify_stack_health")
+    pw = "if ! ensure_postgres_password; then\n                return 1\n            fi"
+    coll = "if ! ensure_postgres_collation_version; then\n                return 1\n            fi"
+    assert pw in health
+    assert coll in health
+    assert health.index(pw) < health.index(coll)
+
+
+def test_collation_check_noop_when_up_to_date(tmp_path):
+    result, calls = _run_collation(tmp_path, [0], query_stdout="")
+    assert result.returncode == 0
+    assert "collation versions up to date" in result.stdout
+    assert len(calls) == 1
+    assert "exec -u postgres t-pod-postgres-db psql -tAq" in calls[0]
+
+
+def test_collation_check_reindexes_and_refreshes_mismatched_dbs(tmp_path):
+    rows = "template1\t2.36\t2.41\nlangfuse\t2.36\t2.41\npostgres\t2.36\t2.41\n"
+    result, calls = _run_collation(tmp_path, [0, 0, 0, 0], query_stdout=rows)
+    assert result.returncode == 0
+    assert len(calls) == 4
+    assert 'REINDEX DATABASE :"db"; ALTER DATABASE :"db" REFRESH COLLATION VERSION;' in calls[1]
+    assert "-v db=template1" in calls[1]
+    assert (
+        'REINDEX DATABASE CONCURRENTLY :"db"; REINDEX SYSTEM :"db"; ALTER DATABASE :"db" REFRESH COLLATION VERSION;'
+        in calls[2]
+    )
+    assert "-v db=langfuse" in calls[2]
+    assert (
+        'REINDEX DATABASE CONCURRENTLY :"db"; REINDEX SYSTEM :"db"; ALTER DATABASE :"db" REFRESH COLLATION VERSION;'
+        in calls[3]
+    )
+    assert "-v db=postgres" in calls[3]
+    assert "Refreshed collation version on 'template1' (2.36 -> 2.41)" in result.stdout
+    assert "Refreshed collation version on 'langfuse' (2.36 -> 2.41)" in result.stdout
+    assert "Refreshed collation version on 'postgres' (2.36 -> 2.41)" in result.stdout
+
+
+def test_collation_check_fails_loudly_on_query_or_reindex_error(tmp_path):
+    res_q, _ = _run_collation(tmp_path / "q", [1])
+    assert res_q.returncode == 1
+    assert "Failed to query PostgreSQL collation versions" in res_q.stderr
+
+    res_t, calls_t = _run_collation(tmp_path / "t", [0, 1], query_stdout="template1\t2.36\t2.41\n")
+    assert res_t.returncode == 1
+    assert len(calls_t) == 2
+    assert "ON_ERROR_STOP=1" in calls_t[1]
+    assert "Failed to reindex/refresh collation for database 'template1'" in res_t.stderr
+
+    res_d, calls_d = _run_collation(tmp_path / "d", [0, 1], query_stdout="langfuse\t2.36\t2.41\n")
+    assert res_d.returncode == 1
+    assert len(calls_d) == 2
+    assert "ON_ERROR_STOP=1" in calls_d[1]
+    assert "Failed to reindex/refresh collation for database 'langfuse'" in res_d.stderr

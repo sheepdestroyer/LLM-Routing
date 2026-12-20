@@ -626,6 +626,56 @@ SQL
     return 1
 }
 
+# ── PostgreSQL collation version check (e.g. Debian bookworm->trixie glibc bumps) ──
+# Detects databases whose recorded datcollversion differs from the container OS's
+# current collation version, rebuilds their indexes (online for active DBs), and
+# refreshes the recorded version. If REINDEX fails, ON_ERROR_STOP aborts before
+# REFRESH COLLATION VERSION so index corruption is never silently masked.
+ensure_postgres_collation_version() {
+    local ctr="${POD_NAME}-postgres-db"
+    local mismatches
+    if ! mismatches="$(podman exec -u postgres "$ctr" \
+        psql -tAq -F $'\t' -v ON_ERROR_STOP=1 -U postgres -p "${POSTGRES_PORT}" -d postgres \
+        -c "SELECT datname, datcollversion, pg_database_collation_actual_version(oid) FROM pg_database WHERE datallowconn AND datcollversion IS NOT NULL AND datcollversion IS DISTINCT FROM pg_database_collation_actual_version(oid) ORDER BY CASE WHEN datname = 'template1' THEN 0 ELSE 1 END, datname;")"; then
+        echo "   ❌ Failed to query PostgreSQL collation versions" >&2
+        return 1
+    fi
+    if [ -z "$mismatches" ]; then
+        echo "   ✓ PostgreSQL collation versions up to date"
+        return 0
+    fi
+
+    local db old_ver actual_ver
+    while IFS=$'\t' read -r db old_ver actual_ver; do
+        [ -n "$db" ] || continue
+        echo "   🔄 PostgreSQL collation mismatch on '${db}' (${old_ver} -> ${actual_ver}); reindexing and refreshing..."
+        if [ "$db" = "template1" ]; then
+            if ! podman exec -u postgres -i "$ctr" \
+                psql -v ON_ERROR_STOP=1 -q -v db="$db" -U postgres -p "${POSTGRES_PORT}" -d "$db" >/dev/null << 'SQL'
+REINDEX DATABASE :"db";
+ALTER DATABASE :"db" REFRESH COLLATION VERSION;
+SQL
+            then
+                echo "   ❌ Failed to reindex/refresh collation for database '${db}'" >&2
+                return 1
+            fi
+        else
+            if ! podman exec -u postgres -i "$ctr" \
+                psql -v ON_ERROR_STOP=1 -q -v db="$db" -U postgres -p "${POSTGRES_PORT}" -d "$db" >/dev/null << 'SQL'
+REINDEX DATABASE CONCURRENTLY :"db";
+REINDEX SYSTEM :"db";
+ALTER DATABASE :"db" REFRESH COLLATION VERSION;
+SQL
+            then
+                echo "   ❌ Failed to reindex/refresh collation for database '${db}'" >&2
+                return 1
+            fi
+        fi
+        echo "   ✓ Refreshed collation version on '${db}' (${old_ver} -> ${actual_ver})"
+    done <<< "$mismatches"
+    return 0
+}
+
 # ── Post-deploy health verification ──
 # Waits for critical services to become healthy and verifies the
 # full routing pipeline works through the entry point.
@@ -658,6 +708,10 @@ verify_stack_health() {
             fi
             # Clients log in with the .env password over scram-sha-256 loopback.
             if ! ensure_postgres_password; then
+                return 1
+            fi
+            # Rebuild indexes and refresh collation versions after OS/glibc upgrades.
+            if ! ensure_postgres_collation_version; then
                 return 1
             fi
             # Reload ClickHouse configuration so logger level overrides take effect immediately

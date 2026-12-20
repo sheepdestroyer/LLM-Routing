@@ -184,7 +184,10 @@ spec:
       name: env-file
       subPath: effective.env
   # PostgreSQL — Langfuse + LiteLLM metadata store
-  - args:
+  - command:
+    - /usr/local/bin/log-priority-splitter.sh
+    args:
+    - /usr/local/bin/docker-entrypoint.sh
     - postgres
     - -c
     - log_checkpoints=off
@@ -242,6 +245,9 @@ spec:
     - mountPath: /etc/postgresql/pg_hba.conf
       name: postgres-hba-config
       subPath: pg_hba.conf
+      readOnly: true
+    - mountPath: /usr/local/bin/log-priority-splitter.sh
+      name: log-priority-splitter
       readOnly: true
   # ClickHouse — Langfuse v3 OLAP trace/observation store
   - env:
@@ -555,3 +561,7 @@ spec:
       path: DATA_ROOT_PLACEHOLDER/clickhouse-config
       type: DirectoryOrCreate
     name: clickhouse-port-config
+  - hostPath:
+      path: HOME_PLACEHOLDER/prod/infra/bin/log-priority-splitter.sh
+      type: File
+    name: log-priority-splitter
