@@ -10,6 +10,9 @@ PodName=POD_NAME_PLACEHOLDER
 Network=host
 DNS=none
 Volume=/etc/resolv.conf:/etc/resolv.conf:ro
+# Avoid pod-lock contention in Podman's stopIfOnlyInfraRemains during parallel
+# container teardown (prevents systemd TimeoutStopFailureMode=abort coredumps).
+ExitPolicy=continue
 
 [Install]
 WantedBy=default.target

@@ -824,7 +824,7 @@ safe_pod_teardown() {
         local owner_unit="${ownership#quadlet:}"
         echo "🛑 Reconciling Quadlet-owned stack (unit may be active, inactive, or failed)..."
         systemctl --user stop "$owner_unit" 2>/dev/null || true
-        systemctl --user reset-failed "$owner_unit" 2>/dev/null || true
+        systemctl --user reset-failed "$owner_unit" "${QUADLET_NAMESPACE}-*.service" 2>/dev/null || true
         podman pod rm -f "${POD_NAME}" 2>/dev/null || true
         cleanup_zombie_ports
         echo "✓ Quadlet stack stopped, state reconciled, ports cleaned"
