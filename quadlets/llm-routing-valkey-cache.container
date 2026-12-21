@@ -26,6 +26,8 @@ HealthStartPeriod=5s
 [Service]
 Restart=always
 TimeoutStartSec=90
+TimeoutStopSec=90s
+TimeoutStopFailureMode=terminate
 
 [Install]
 WantedBy=default.target llm-routing-pod.service
