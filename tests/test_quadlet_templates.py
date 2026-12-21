@@ -117,7 +117,10 @@ def test_router_graceful_shutdown_bounds_sigterm_stop():
     assert "ExitPolicy=continue" in pod
 
     postgres = (QUADLETS / "llm-routing-postgres.container").read_text()
+    assert "StartLimitIntervalSec=0" in postgres
+    assert "Volume=DATA_ROOT_PLACEHOLDER/postgres-data:/var/lib/postgresql:Z" in postgres
     assert "RestartSec=2s" in postgres
+    assert "TimeoutStopFailureMode=terminate" in postgres
 
     script = (ROOT / "start-stack.sh").read_text()
     assert 'systemctl --user reset-failed "$owner_unit" "${QUADLET_NAMESPACE}-*.service"' in script
