@@ -58,6 +58,7 @@ HealthStartPeriod=60s
 Restart=always
 RestartSec=2s
 TimeoutStartSec=120
+TimeoutStopSec=90s
 TimeoutStopFailureMode=terminate
 
 [Install]
