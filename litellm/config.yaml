@@ -62,6 +62,9 @@ litellm_settings:
   # free-cloud-auto: strictly free overflow — fall back to local-llm, NEVER paid OpenRouter.
   - free-cloud-auto:
     - local-llm
+  # openrouter-auto-code: fall back to openrouter-auto when Auto Code returns 503 (no eligible models).
+  - openrouter-auto-code:
+    - openrouter-auto
 
 # ================================================================================
 # MINIMAL SAFETY-NET BOOTSTRAP MODEL LIST
