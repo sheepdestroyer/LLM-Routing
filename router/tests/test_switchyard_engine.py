@@ -227,15 +227,17 @@ def test_normalize_openai_messages():
 @pytest.mark.asyncio
 async def test_switchyard_engine_decide_all_routes_and_guards():
     engine = SwitchyardEngine(litellm_url="http://127.0.0.1:4010", router_url="http://127.0.0.1:5010")
+    from router.switchyard_engine import LAN_AUTO_ROUTE
+
     # Cached algorithms path
-    assert set(engine._get_algorithms()) == set(SWITCHYARD_ROUTES)
+    assert set(engine._get_algorithms()) == set(SWITCHYARD_ROUTES) | {LAN_AUTO_ROUTE}
     assert engine._get_algorithms() is engine._get_algorithms()
 
     # Unknown target falls back to raw key
     assert engine._resolve_target_model({}, "custom-model") == "custom-model"
     assert engine._resolve_target_model({"t": {"id": ""}}, "t") == "t"
 
-    # Fail-closed LAN privacy guard skips Switchyard/decision calls completely
+    # Fail-closed LAN privacy guard skips cloud decision calls and runs strictly-LAN 2-tier stage_router
     called = False
 
     async def fail_if_called(_req):
@@ -251,8 +253,8 @@ async def test_switchyard_engine_decide_all_routes_and_guards():
     )
     assert not called
     assert lan_dec.lan_only is True
-    assert lan_dec.selected_model == "local-llm"
-    assert lan_dec.algorithm == "lan_privacy_guard"
+    assert lan_dec.selected_model == "local-llm-x570"
+    assert lan_dec.algorithm == "lan_stage_router"
 
     # Unknown route
     unknown = await engine.decide("route/does-not-exist", {"messages": [{"role": "user", "content": "hi"}]})
@@ -848,8 +850,8 @@ async def test_switchyard_design_a_targets_and_session_escalation_ratchet(monkey
         session_id="sess-ratchet-1",
         decision_fn=capable_dec,
     )
-    assert lan_override.selected_model == "local-llm"
-    assert lan_override.algorithm == "lan_privacy_guard"
+    assert lan_override.selected_model == "local-llm-x570"
+    assert lan_override.algorithm == "lan_stage_router"
     assert lan_override.lan_only is True
 
     # Local-llm decision does NOT latch
@@ -1331,3 +1333,310 @@ async def test_switchyard_v050_3tier_pool_monotonic_ratchet_tool_semantics_and_o
         "u-off", model="openrouter-auto", prompt_tokens=50, cached_tokens=25, completion_tokens=5
     )
     assert await off_u_engine._lookup_session_usage("u-off") is None
+
+
+@pytest.mark.asyncio
+async def test_plan_execute_one_shot_step_down_and_option_7a_lan_and_4tier(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from switchyard.libsy import Step
+
+    from router.switchyard_engine import (
+        LAN_AUTO_ROUTE,
+        PLAN_EXECUTE_REESCALATED_PREFIX,
+        PLAN_EXECUTE_STEPPED_DOWN_PREFIX,
+        resolve_local_capability_config,
+    )
+
+    # 1. AAII capability config defaults and env overrides
+    monkeypatch.delenv("X570_LLM_AAII_SCORE", raising=False)
+    monkeypatch.delenv("GX10_LLM_AAII_SCORE", raising=False)
+    monkeypatch.delenv("SWITCHYARD_LOCAL_TIER_MIN_AAII_GAP", raising=False)
+    cfg_default = resolve_local_capability_config()
+    assert cfg_default["x570_aaii_score"] == 31.0
+    assert cfg_default["gx10_aaii_score"] == 33.0
+    assert cfg_default["local_aaii_gap"] == 2.0
+    assert cfg_default["four_tier_active"] is False
+
+    monkeypatch.setenv("X570_LLM_AAII_SCORE", "31.0")
+    monkeypatch.setenv("GX10_LLM_AAII_SCORE", "42.0")
+    monkeypatch.setenv("SWITCHYARD_LOCAL_TIER_MIN_AAII_GAP", "5.0")
+    cfg_wide = resolve_local_capability_config()
+    assert cfg_wide["local_aaii_gap"] == 11.0
+    assert cfg_wide["four_tier_active"] is True
+
+    # Invalid/negative env falls back cleanly
+    monkeypatch.setenv("X570_LLM_AAII_SCORE", "-5")
+    monkeypatch.setenv("GX10_LLM_AAII_SCORE", "bad")
+    monkeypatch.setenv("SWITCHYARD_LOCAL_TIER_MIN_AAII_GAP", "0")
+    cfg_invalid = resolve_local_capability_config()
+    assert cfg_invalid["x570_aaii_score"] == 31.0
+    assert cfg_invalid["gx10_aaii_score"] == 33.0
+    assert cfg_invalid["min_aaii_gap"] == 5.0
+    monkeypatch.delenv("X570_LLM_AAII_SCORE", raising=False)
+    monkeypatch.delenv("GX10_LLM_AAII_SCORE", raising=False)
+    monkeypatch.delenv("SWITCHYARD_LOCAL_TIER_MIN_AAII_GAP", raising=False)
+
+    # 2. _is_valid_ratchet_pin edge cases
+    assert SwitchyardEngine._is_valid_ratchet_pin("route/auto", "   ") is False
+    assert SwitchyardEngine._is_valid_ratchet_pin("lan:route/auto", "local-llm-gx10") is True
+    assert SwitchyardEngine._is_valid_ratchet_pin("lan:route/auto", "local-llm-x570") is False
+    assert SwitchyardEngine._is_valid_ratchet_pin("route/plan-execute", "stepped_down:local-llm") is True
+    assert SwitchyardEngine._is_valid_ratchet_pin("route/plan-execute", "stepped_down:") is False
+    assert SwitchyardEngine._is_valid_ratchet_pin("route/plan-execute", "re_escalated:openrouter-auto-code") is True
+    assert SwitchyardEngine._is_valid_ratchet_pin("route/plan-execute", "re_escalated:local-llm") is False
+
+    # 3. route/plan-execute 3-tier pool & one-shot step-down latch lifecycle
+    persisted: dict[tuple[str, str], str] = {}
+
+    async def _pin_get(r: str, s: str) -> str | None:
+        return persisted.get((r, s))
+
+    async def _pin_set(r: str, s: str, m: str, _ttl: int) -> None:
+        persisted[(r, s)] = m
+
+    engine = SwitchyardEngine(
+        litellm_url="http://127.0.0.1:4000",
+        router_url="http://127.0.0.1:5000",
+        ratchet_ttl_seconds=300,
+        ratchet_get_fn=_pin_get,
+        ratchet_set_fn=_pin_set,
+    )
+    assert "[routes.plan_execute.pool]" in engine.toml
+    assert "[routes.plan_execute.tool_semantics]" in engine.toml
+    assert f'id = "{LAN_AUTO_ROUTE}"' in engine.toml
+
+    def _tool_msgs(tool_name: str, count: int, content: str = "ok") -> list[dict]:
+        msgs: list[dict] = [{"role": "user", "content": "implement feature"}]
+        for idx in range(count):
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": f"c{idx}", "type": "function", "function": {"name": tool_name, "arguments": "{}"}}
+                    ],
+                }
+            )
+            msgs.append({"role": "tool", "tool_call_id": f"c{idx}", "content": content})
+        return msgs
+
+    # Turn 0: planning starts on openrouter-auto-code (Tier 2)
+    p0 = await engine.decide(
+        "route/plan-execute",
+        {"messages": [{"role": "user", "content": "design plan"}]},
+        session_id="sess-pe-1",
+    )
+    assert p0.selected_model == "openrouter-auto-code"
+    assert persisted[("route/plan-execute", "sess-pe-1")] == "openrouter-auto-code"
+
+    # Separate session staying on Tier 2 when Turn 1 hits hard failure before any step-down
+    hard_err_msgs = _tool_msgs("bash", 3, "Traceback (most recent call last):\nRuntimeError: boom\nExit code: 1")
+    await engine.decide(
+        "route/plan-execute",
+        {"messages": [{"role": "user", "content": "design plan"}]},
+        session_id="sess-pe-stay",
+    )
+    p_stay_t2 = await engine.decide(
+        "route/plan-execute",
+        {"messages": hard_err_msgs},
+        session_id="sess-pe-stay",
+    )
+    assert p_stay_t2.selected_model == "openrouter-auto-code"
+    assert persisted[("route/plan-execute", "sess-pe-stay")] == "openrouter-auto-code"
+
+    # Turn 1 on sess-pe-1: clean execution phase -> steps down ONCE to openrouter-auto and latches stepped_down
+    edit_msgs = _tool_msgs("edit_file", 3, "Successfully edited file")
+    p_step = await engine.decide(
+        "route/plan-execute",
+        {"messages": edit_msgs},
+        session_id="sess-pe-1",
+    )
+    assert p_step.selected_model == "openrouter-auto"
+    assert p_step.algorithm == "plan_execute_step_down"
+    assert persisted[("route/plan-execute", "sess-pe-1")] == f"{PLAN_EXECUTE_STEPPED_DOWN_PREFIX}openrouter-auto"
+
+    # Turn 3: follow-up clean turn stays latched on openrouter-auto (zero flip-flopping)
+    p_latch = await engine.decide(
+        "route/plan-execute",
+        {"messages": [{"role": "user", "content": "continue edits"}]},
+        session_id="sess-pe-1",
+    )
+    assert p_latch.selected_model == "openrouter-auto"
+    assert p_latch.algorithm == "plan_execute_latch"
+
+    # Turn 4: hard failure/override -> re-escalates to Tier 2 and latches re_escalated:openrouter-auto-code
+    p_reesc = await engine.decide(
+        "route/plan-execute",
+        {"messages": hard_err_msgs},
+        session_id="sess-pe-1",
+    )
+    assert p_reesc.selected_model == "openrouter-auto-code"
+    assert p_reesc.algorithm == "plan_execute_re_escalate"
+    assert persisted[("route/plan-execute", "sess-pe-1")] == f"{PLAN_EXECUTE_REESCALATED_PREFIX}openrouter-auto-code"
+
+    # Turn 5: after re-escalation, short-circuits directly to Tier 2 (one-shot step-down never repeats)
+    p_final = await engine.decide(
+        "route/plan-execute",
+        {"messages": edit_msgs},
+        session_id="sess-pe-1",
+    )
+    assert p_final.selected_model == "openrouter-auto-code"
+    assert p_final.algorithm == "session_ratchet"
+
+    # 4. Option 7A: X-Lan-Only 2-tier escalation (local-llm-x570 -> local-llm-gx10) + LAN ratchet + fail-closed guards
+    lan_t0 = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "private case review"}]},
+        headers={"X-Lan-Only": "true"},
+        session_id="sess-lan-1",
+    )
+    assert lan_t0.selected_model == "local-llm-x570"
+    assert lan_t0.algorithm == "lan_stage_router"
+    assert lan_t0.lan_only is True
+
+    # Repeated failures escalate strictly within LAN to local-llm-gx10 and latch!
+    lan_t1 = await engine.decide(
+        "route/auto",
+        {"messages": hard_err_msgs},
+        headers={"X-Lan-Only": "true"},
+        session_id="sess-lan-1",
+    )
+    assert lan_t1.selected_model == "local-llm-gx10"
+    assert lan_t1.algorithm == "lan_stage_router"
+    assert lan_t1.lan_only is True
+    assert persisted[("lan:route/auto", "sess-lan-1")] == "local-llm-gx10"
+
+    # Next turn on same LAN session short-circuits via lan_session_ratchet!
+    lan_t2 = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "follow-up"}]},
+        headers={"X-Lan-Only": "true"},
+        session_id="sess-lan-1",
+    )
+    assert lan_t2.selected_model == "local-llm-gx10"
+    assert lan_t2.algorithm == "lan_session_ratchet"
+    assert lan_t2.lan_only is True
+
+    # Stateless X-Lan-Only escalation (no session_id) does not latch
+    lan_stateless = await engine.decide(
+        "route/auto",
+        {"messages": hard_err_msgs},
+        headers={"X-Lan-Only": "true"},
+    )
+    assert lan_stateless.selected_model == "local-llm-gx10"
+    assert lan_stateless.lan_only is True
+
+    # Fail-closed LAN edge cases: missing route/lan-auto, CallDecision rejected, CallModel coercion, unknown step, empty stream, exception
+    with patch.object(engine, "_get_algorithms", return_value={}):
+        lan_missing = await engine.decide(
+            "route/auto", {"messages": [{"role": "user", "content": "hi"}]}, headers={"X-Lan-Only": "true"}
+        )
+        assert lan_missing.selected_model == "local-llm-x570"
+        assert lan_missing.algorithm == "lan_privacy_guard"
+
+    class _FakeDecCall:
+        def __init__(self):
+            self.failed = False
+
+        async def fail(self, _err):
+            self.failed = True
+
+    fake_dec_call = _FakeDecCall()
+
+    class _FakeCallDecStep:
+        def __init__(self):
+            self.call = fake_dec_call
+
+    class _FakeCallModelStep:
+        def __init__(self, models):
+            self.call = SimpleNamespace(models=models, algorithm="passthrough")
+
+    class _UnknownStep:
+        pass
+
+    async def _lan_mixed_stream(*_a, **_kw):
+        yield _FakeCallDecStep()
+        yield _UnknownStep()
+        yield _FakeCallModelStep(["openrouter-auto-code"])  # cloud model MUST be coerced to local-llm-x570
+
+    fake_lan_algo = MagicMock()
+    fake_lan_algo.target_models.return_value = {"openrouter-auto-code": {"id": "openrouter-auto-code"}}
+    fake_lan_algo.run_stream = _lan_mixed_stream
+    with (
+        patch.object(engine, "_get_algorithms", return_value={LAN_AUTO_ROUTE: fake_lan_algo}),
+        patch.object(Step, "CallDecision", _FakeCallDecStep),
+        patch.object(Step, "CallModel", _FakeCallModelStep),
+    ):
+        lan_coerced = await engine.decide(
+            "route/auto", {"messages": [{"role": "user", "content": "hi"}]}, headers={"X-Lan-Only": "true"}
+        )
+        assert fake_dec_call.failed is True
+        assert lan_coerced.selected_model == "local-llm-x570"
+        assert lan_coerced.lan_only is True
+
+    async def _lan_empty_stream(*_a, **_kw):
+        if False:
+            yield None
+
+    fake_lan_algo.run_stream = _lan_empty_stream
+    with patch.object(engine, "_get_algorithms", return_value={LAN_AUTO_ROUTE: fake_lan_algo}):
+        lan_empty = await engine.decide(
+            "route/auto", {"messages": [{"role": "user", "content": "hi"}]}, headers={"X-Lan-Only": "true"}
+        )
+        assert lan_empty.selected_model == "local-llm-x570"
+        assert lan_empty.algorithm == "lan_privacy_guard"
+
+    with patch.object(engine, "_get_algorithms", side_effect=RuntimeError("boom")):
+        lan_err = await engine.decide(
+            "route/auto", {"messages": [{"role": "user", "content": "hi"}]}, headers={"X-Lan-Only": "true"}
+        )
+        assert lan_err.selected_model == "local-llm-x570"
+        assert lan_err.algorithm == "lan_privacy_guard"
+
+    # 5. Option 7A 4-tier Turn-0 probability banding when GX10 - X570 AAII gap >= 5.0
+    monkeypatch.setenv("X570_LLM_AAII_SCORE", "31.0")
+    monkeypatch.setenv("GX10_LLM_AAII_SCORE", "42.0")
+    monkeypatch.setenv("SWITCHYARD_LOCAL_TIER_MIN_AAII_GAP", "5.0")
+
+    async def _prob_dec(p_cap: float):
+        return {
+            "answers": {
+                "route": {
+                    "value": {
+                        "type": "choice",
+                        "data": {
+                            "selected": "capable" if p_cap >= 0.75 else "efficient",
+                            "probabilities": {"capable": p_cap, "efficient": round(1.0 - p_cap, 4)},
+                        },
+                    }
+                }
+            }
+        }
+
+    # p_capable = 0.30 (< 0.75 - 0.20 = 0.55) -> local-llm-x570
+    d_low = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "easy"}]},
+        decision_fn=lambda _r: _prob_dec(0.30),
+    )
+    assert d_low.selected_model == "local-llm-x570"
+    assert d_low.evidence.get("local_tier_band") == "x570"
+
+    # p_capable = 0.62 in [0.55, 0.75) -> local-llm-gx10
+    d_mid = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "medium hard"}]},
+        decision_fn=lambda _r: _prob_dec(0.62),
+    )
+    assert d_mid.selected_model == "local-llm-gx10"
+    assert d_mid.evidence.get("local_tier_band") == "gx10"
+
+    # p_capable = 0.85 (>= 0.75) -> openrouter-auto
+    d_high = await engine.decide(
+        "route/auto",
+        {"messages": [{"role": "user", "content": "very hard"}]},
+        decision_fn=lambda _r: _prob_dec(0.85),
+    )
+    assert d_high.selected_model == "openrouter-auto"

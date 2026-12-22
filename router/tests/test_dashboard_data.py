@@ -12,16 +12,29 @@ async def test_get_dashboard_data_structure():
     backend_probe = {
         "x570_llm": {
             "online": True,
-            "port": ":8087",
-            "detail": "strata · 256k ctx",
-            "slots": [{"id": 0, "is_processing": False, "n_ctx": 262144, "n_prompt_tokens": 53}],
             "loaded": True,
+            "status": "online",
+            "port": ":8087",
+            "detail": "llama-server · 1M ctx (q8_0 KV)",
+            "model_label": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL",
+            "max_context": 1048576,
+            "context_label": "1M ctx",
+            "kv_format": "q8_0",
+            "slots": [{"id": 0, "is_processing": False, "n_ctx": 1048576, "n_prompt_tokens": 53}],
+            "live_slots": 8,
         },
         "gx10_llm": {
             "online": True,
-            "port": "192.168.0.31:8080",
-            "detail": "basalt · 256k ctx",
             "loaded": True,
+            "status": "online",
+            "port": "192.168.0.31:8080",
+            "detail": "basalt · 1M ctx (int8 KV)",
+            "model_label": "Mistral-5-Nano-95B-A7B-MXFP4",
+            "max_context": 1048576,
+            "context_label": "1M ctx",
+            "kv_format": "int8",
+            "slots": [{"id": 0, "is_processing": True, "n_ctx": 1048576, "n_prompt_tokens": 1200, "tok_s": 54.2}],
+            "live_slots": 8,
         },
         "local_embed": {"online": True, "port": ":8083", "detail": "llama-router"},
         "local_classifier": {"online": True, "port": ":8086", "detail": "system-one"},
@@ -82,13 +95,47 @@ async def test_get_dashboard_data_structure():
         ],
     }
 
+    local_db_mock = {
+        "available": True,
+        "x570_24h": {
+            "calls": 80,
+            "errors": 1,
+            "error_rate_pct": 1.2,
+            "prompt_tokens": 100000,
+            "completion_tokens": 5000,
+            "cached_tokens": 90000,
+            "cache_hit_pct": 90.0,
+            "avg_latency_ms": 4200.0,
+        },
+        "gx10_24h": {
+            "calls": 20,
+            "errors": 0,
+            "error_rate_pct": 0.0,
+            "prompt_tokens": 40000,
+            "completion_tokens": 2000,
+            "cached_tokens": 35000,
+            "cache_hit_pct": 87.5,
+            "avg_latency_ms": 18000.0,
+        },
+        "x570_7d": {"calls": 400, "errors": 2, "error_rate_pct": 0.5},
+        "gx10_7d": {"calls": 100, "errors": 1, "error_rate_pct": 1.0},
+        "total_calls_24h": 100,
+        "total_calls_7d": 500,
+        "x570_pct_24h": 80.0,
+        "gx10_pct_24h": 20.0,
+        "x570_pct_7d": 80.0,
+        "gx10_pct_7d": 20.0,
+    }
+
     with (
         patch("router.main.sync_stats_from_valkey", new_callable=AsyncMock) as mock_sync_stats,
         patch("router.main.sync_cooldowns_from_valkey", new_callable=AsyncMock) as mock_sync,
         patch("router.main.sync_switchyard_config_from_valkey", new_callable=AsyncMock),
+        patch("router.main.sync_local_pool_config_from_valkey", new_callable=AsyncMock),
         patch("router.main.check_tcp_port", new_callable=AsyncMock, return_value=True) as mock_tcp,
         patch("router.main.check_http_endpoint", new_callable=AsyncMock, return_value=True) as mock_http,
         patch("router.main.probe_backend_health", new_callable=AsyncMock, return_value=backend_probe) as mock_probe,
+        patch("router.main.get_local_backend_usage_from_db", new_callable=AsyncMock, return_value=local_db_mock),
         patch("router.main.get_openrouter_spend_snapshot", new_callable=AsyncMock, return_value=spend_mock),
         patch("router.main.load_google_ultra_quota", return_value=quota_mock),
         patch("router.main.stats", mock_stats_dict),
@@ -110,7 +157,11 @@ async def test_get_dashboard_data_structure():
         assert data["switchyard"]["local_pct"] == 80.0
         assert len(data["health_groups"]) == 3
         assert data["local_pool"]["hosts"][0]["online"] is True
+        assert data["local_pool"]["hosts"][0]["model_label"] == "Muse-Glimmer-1.5-30B-UD-Q4_K_XL"
+        assert data["local_pool"]["hosts"][1]["model_label"] == "Mistral-5-Nano-95B-A7B-MXFP4"
         assert len(data["local_pool"]["hosts"][0]["slots"]) == 1
+        assert len(data["local_pool"]["hosts"][1]["slots"]) == 1
+        assert data["local_pool"]["db_usage"]["x570_pct_24h"] == 80.0
         assert data["openrouter_spend"]["monthly_usd"] == 3.4
         assert data["google_ultra_quota"]["used_pct"] == 4.6
         assert len(data["recent_activity"]) == 1
@@ -120,3 +171,4 @@ async def test_get_dashboard_data_structure():
         assert mock_tcp.called
         assert mock_http.called
         assert mock_probe.called
+        main.sticky_qfn_router.reset()

@@ -900,12 +900,14 @@ async def test_dashboard_and_resolve_external_urls_branches():
         patch("router.main.sync_stats_from_valkey", new=AsyncMock()),
         patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
         patch("router.main.sync_switchyard_config_from_valkey", new=AsyncMock()),
+        patch("router.main.sync_local_pool_config_from_valkey", new=AsyncMock()),
         patch("router.main.check_tcp_port", side_effect=RuntimeError("valkey down")),
         patch(
             "router.main.check_http_endpoint",
             side_effect=[RuntimeError("litellm down"), RuntimeError("langfuse down")],
         ),
         patch("router.main.probe_backend_health", side_effect=RuntimeError("probe down")),
+        patch("router.main.get_local_backend_usage_from_db", side_effect=RuntimeError("db down")),
         patch("router.main.get_openrouter_spend_snapshot", side_effect=RuntimeError("spend down")),
         patch("router.main.load_google_ultra_quota", side_effect=RuntimeError("quota down")),
     ):
@@ -914,6 +916,7 @@ async def test_dashboard_and_resolve_external_urls_branches():
         assert data["litellm_status"] is False
         assert data["langfuse_status"] is False
         assert data["llama_server_status"] is False
+        assert data["local_pool"]["db_usage"]["available"] is False
         assert data["openrouter_spend"]["available"] is False
         assert data["google_ultra_quota"]["available"] is False
         assert "best_free_model" not in data
