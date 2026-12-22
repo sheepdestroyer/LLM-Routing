@@ -317,6 +317,22 @@
             font-size: 10px;
             letter-spacing: 0.04em;
         }
+        .chip-optin {
+            background: rgba(148, 163, 184, 0.1);
+            color: var(--text-secondary);
+            border-color: rgba(148, 163, 184, 0.24);
+            font-size: 10px;
+            letter-spacing: 0.03em;
+            text-transform: uppercase;
+        }
+        .route-name-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .route-row-optin {
+            opacity: 0.78;
+        }
         .arrow {
             color: var(--text-muted);
             font-size: 12px;
@@ -429,6 +445,114 @@
             flex-wrap: wrap;
             gap: 8px;
             margin-bottom: 14px;
+        }
+
+        .pool-split-panel {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            padding: 12px 14px;
+            margin-bottom: 14px;
+            border-radius: var(--radius-md);
+            background: rgba(255, 255, 255, 0.02);
+            border: 1px solid var(--border-subtle);
+        }
+        .pool-split-row {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        .pool-split-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+            font-size: 12px;
+        }
+        .pool-split-label {
+            font-weight: 600;
+            color: var(--text-primary);
+        }
+        .pool-split-counts {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+        }
+        .split-bar-x570 { background: var(--accent-emerald); height: 100%; }
+        .split-bar-gx10 { background: var(--accent-cyan); height: 100%; }
+
+        .pool-model-name {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--accent-indigo);
+            margin-top: 2px;
+            word-break: break-word;
+        }
+
+        .pool-usage-grid {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            padding: 8px 10px;
+            border-radius: var(--radius-sm);
+            background: rgba(11, 15, 25, 0.42);
+            border: 1px solid var(--border-subtle);
+        }
+        .pool-usage-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 7px;
+            font-size: 11px;
+        }
+        .pool-usage-win {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 10px;
+            font-weight: 700;
+            text-transform: uppercase;
+            color: var(--text-muted);
+            min-width: 22px;
+        }
+        .err-pill {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 10px;
+            font-weight: 700;
+            padding: 1px 6px;
+            border-radius: 999px;
+            border: 1px solid transparent;
+        }
+        .err-pill-ok {
+            background: rgba(52, 211, 153, 0.1);
+            color: var(--accent-emerald);
+            border-color: rgba(52, 211, 153, 0.25);
+        }
+        .err-pill-warn {
+            background: rgba(251, 191, 36, 0.14);
+            color: var(--accent-amber);
+            border-color: rgba(251, 191, 36, 0.35);
+        }
+
+        .pool-origins-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+        .origin-tag {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 10px;
+            color: var(--text-muted);
+            background: rgba(255, 255, 255, 0.02);
+            border: 1px solid var(--border-subtle);
+            border-radius: 6px;
+            padding: 2px 6px;
+        }
+        .origin-tag strong {
+            color: var(--text-primary);
+            font-variant-numeric: tabular-nums;
         }
 
         .meta-pill {
@@ -731,6 +855,11 @@
             background: rgba(52, 211, 153, 0.12);
             color: var(--accent-emerald);
             border: 1px solid rgba(52, 211, 153, 0.3);
+        }
+        .badge-warn {
+            background: rgba(251, 191, 36, 0.14);
+            color: var(--accent-amber);
+            border: 1px solid rgba(251, 191, 36, 0.35);
         }
         .badge-offline {
             background: rgba(251, 113, 133, 0.14);

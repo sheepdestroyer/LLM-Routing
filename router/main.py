@@ -37,14 +37,22 @@ except ImportError:  # pragma: no cover
     from circuit_breaker import get_breaker  # type: ignore[no-redef]
 try:
     from router.dashboard_telemetry import (
+        DEFAULT_GX10_MODEL_LABEL,
+        DEFAULT_X570_MODEL_LABEL,
         MAX_RECENT_ACTIVITY,
         MAX_RECENT_DECISIONS,
         build_health_groups,
+        default_local_pool_usage,
         default_switchyard_stats,
+        direct_local_host_for_model,
+        ensure_local_pool_usage,
         ensure_switchyard_stats,
+        get_local_backend_usage_from_db,
         get_openrouter_spend_snapshot,
         load_google_ultra_quota,
+        origin_for_sticky_reason,
         probe_backend_health,
+        record_local_backend_dispatch,
         record_recent_activity,
         record_switchyard_decision,
         resolve_console_links,
@@ -57,9 +65,12 @@ try:
         CHAT_POOL_FIXED_PRIMARY,
         CHAT_POOL_MODELS,
         HASS_POOL_MODEL,
+        MAX_PRIMARY_MAX_SLOTS,
+        MIN_PRIMARY_MAX_SLOTS,
         StickyQfnRouter,
         is_transient_status,
         make_pin_session_key,
+        parse_primary_max_slots,
     )
     from router.switchyard_engine import (
         MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
@@ -78,20 +89,29 @@ try:
         is_lan_only_request,
         parse_switchyard_auto_base_threshold,
         parse_switchyard_cache_aware_max_penalty,
+        resolve_local_capability_config,
         resolve_openrouter_auto_allowed_models,
         resolve_switchyard_auto_base_threshold,
         resolve_switchyard_cache_aware_max_penalty,
     )
 except ImportError:  # pragma: no cover
     from dashboard_telemetry import (  # type: ignore[no-redef]
+        DEFAULT_GX10_MODEL_LABEL,
+        DEFAULT_X570_MODEL_LABEL,
         MAX_RECENT_ACTIVITY,
         MAX_RECENT_DECISIONS,
         build_health_groups,
+        default_local_pool_usage,
         default_switchyard_stats,
+        direct_local_host_for_model,
+        ensure_local_pool_usage,
         ensure_switchyard_stats,
+        get_local_backend_usage_from_db,
         get_openrouter_spend_snapshot,
         load_google_ultra_quota,
+        origin_for_sticky_reason,
         probe_backend_health,
+        record_local_backend_dispatch,
         record_recent_activity,
         record_switchyard_decision,
         resolve_console_links,
@@ -104,9 +124,12 @@ except ImportError:  # pragma: no cover
         CHAT_POOL_FIXED_PRIMARY,
         CHAT_POOL_MODELS,
         HASS_POOL_MODEL,
+        MAX_PRIMARY_MAX_SLOTS,
+        MIN_PRIMARY_MAX_SLOTS,
         StickyQfnRouter,
         is_transient_status,
         make_pin_session_key,
+        parse_primary_max_slots,
     )
     from switchyard_engine import (  # type: ignore[no-redef]
         MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
@@ -125,6 +148,7 @@ except ImportError:  # pragma: no cover
         is_lan_only_request,
         parse_switchyard_auto_base_threshold,
         parse_switchyard_cache_aware_max_penalty,
+        resolve_local_capability_config,
         resolve_openrouter_auto_allowed_models,
         resolve_switchyard_auto_base_threshold,
         resolve_switchyard_cache_aware_max_penalty,
@@ -252,6 +276,7 @@ VALKEY_SWITCHYARD_THRESHOLD_KEY = "router:switchyard_auto_base_threshold"
 VALKEY_SWITCHYARD_CACHE_PENALTY_KEY = "router:switchyard_cache_aware_max_penalty"
 VALKEY_SWITCHYARD_RATCHET_PREFIX = "router:switchyard_ratchet:"
 VALKEY_SWITCHYARD_USAGE_PREFIX = "router:switchyard_usage:"
+VALKEY_LOCAL_POOL_SPILLOVER_KEY = "router:local_pool_primary_max_slots"
 _switchyard_engine: SwitchyardEngine | None = None
 _switchyard_threshold_override: float | None = None
 _switchyard_cache_penalty_override: float | None = None
@@ -354,6 +379,7 @@ def get_switchyard_threshold_state() -> dict[str, Any]:
         active_pen = pen_env_default
         pen_source = "default"
 
+    local_cap = resolve_local_capability_config()
     return {
         "auto_base_threshold": active,
         "source": source,
@@ -365,6 +391,9 @@ def get_switchyard_threshold_state() -> dict[str, Any]:
         "cache_aware_env_default": pen_env_default,
         "cache_aware_min": MIN_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
         "cache_aware_max": MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
+        "local_aaii_gap": local_cap["local_aaii_gap"],
+        "four_tier_active": local_cap["four_tier_active"],
+        "local_capability": local_cap,
     }
 
 
@@ -499,6 +528,83 @@ async def update_switchyard_cache_aware_max_penalty(
             logger.warning("Failed to persist Switchyard cache-aware penalty to Valkey: %s", exc)
     get_switchyard_engine().set_cache_aware_max_penalty(parsed)
     return get_switchyard_threshold_state()
+
+
+def get_local_pool_spillover_state() -> dict[str, Any]:
+    """Return active local pool primary spillover threshold, source, bounds, and live slot counts."""
+    env_raw = os.getenv("LOCAL_LLM_PRIMARY_MAX_SLOTS") or os.getenv("LOCAL_QWEN_PRIMARY_MAX_SLOTS")
+    env_parsed = parse_primary_max_slots(env_raw)
+    env_default = sticky_qfn_router.primary_max_slots_env_default()
+    override = sticky_qfn_router._primary_max_slots_override
+    if override is not None:
+        active = override
+        source = "valkey"
+    elif env_parsed is not None:
+        active = env_parsed
+        source = "env"
+    else:
+        active = env_default
+        source = "default"
+    return {
+        "primary_max_slots": active,
+        "source": source,
+        "env_default": env_default,
+        "min": MIN_PRIMARY_MAX_SLOTS,
+        "max": MAX_PRIMARY_MAX_SLOTS,
+        "effective_x570_max_slots": sticky_qfn_router.effective_max_slots("x570"),
+        "x570_live_slots": sticky_qfn_router.get_host_live_slots("x570"),
+        "gx10_live_slots": sticky_qfn_router.get_host_live_slots("gx10"),
+    }
+
+
+async def sync_local_pool_config_from_valkey() -> None:
+    """Synchronize persisted local pool spillover threshold override from Valkey."""
+    redis = get_redis()
+    if not redis:
+        return
+    try:
+        raw = await redis.get(VALKEY_LOCAL_POOL_SPILLOVER_KEY)
+    except Exception as exc:
+        logger.warning("Failed to sync local pool spillover threshold from Valkey: %s", exc)
+        return
+    if raw is None:
+        sticky_qfn_router.set_primary_max_slots_override(None)
+        return
+    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+    parsed = parse_primary_max_slots(text)
+    if parsed is None:
+        logger.warning("Ignoring invalid Valkey local pool spillover threshold %r", text)
+        return
+    sticky_qfn_router.set_primary_max_slots_override(parsed)
+
+
+async def update_local_pool_primary_max_slots(
+    *, primary_max_slots: int | None = None, reset: bool = False
+) -> dict[str, Any]:
+    """Update or reset local pool primary spillover threshold, persisting override in Valkey."""
+    redis = get_redis()
+    if reset:
+        sticky_qfn_router.set_primary_max_slots_override(None)
+        if redis:
+            try:
+                await redis.delete(VALKEY_LOCAL_POOL_SPILLOVER_KEY)
+            except Exception as exc:
+                logger.warning("Failed to clear local pool spillover threshold in Valkey: %s", exc)
+        return get_local_pool_spillover_state()
+
+    parsed = parse_primary_max_slots(primary_max_slots)
+    if parsed is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"primary_max_slots must be an integer between {MIN_PRIMARY_MAX_SLOTS} and {MAX_PRIMARY_MAX_SLOTS}",
+        )
+    sticky_qfn_router.set_primary_max_slots_override(parsed)
+    if redis:
+        try:
+            await redis.set(VALKEY_LOCAL_POOL_SPILLOVER_KEY, str(parsed))
+        except Exception as exc:
+            logger.warning("Failed to persist local pool spillover threshold to Valkey: %s", exc)
+    return get_local_pool_spillover_state()
 
 
 def get_classifier_protocol() -> str:
@@ -862,6 +968,18 @@ async def sync_stats_from_valkey() -> None:
                 if isinstance(val_activity, list) and val_activity and not stats.get("recent_activity"):
                     stats["recent_activity"] = val_activity[-MAX_RECENT_ACTIVITY:]
 
+                # Merge persistent per-host local pool dispatch origin counters (element-wise max)
+                val_pool_usage = val.get("local_pool_usage")
+                if isinstance(val_pool_usage, dict):
+                    local_usage = ensure_local_pool_usage(stats)
+                    for host_key, host_origins in local_usage.items():
+                        remote_bucket = val_pool_usage.get(host_key)
+                        if isinstance(remote_bucket, dict):
+                            for origin_key in host_origins:
+                                rval = remote_bucket.get(origin_key)
+                                if isinstance(rval, int) and not isinstance(rval, bool):
+                                    host_origins[origin_key] = max(host_origins[origin_key], rval)
+
         raw_timeline = await redis.get("router:timeline")
         if raw_timeline:
             tl = orjson.loads(raw_timeline)
@@ -899,6 +1017,7 @@ async def save_stats_to_valkey() -> None:
             "routing_paths": stats.get("routing_paths", {}),
             "switchyard": stats.get("switchyard", default_switchyard_stats(SWITCHYARD_ROUTES)),
             "recent_activity": stats.get("recent_activity", []),
+            "local_pool_usage": ensure_local_pool_usage(stats),
         }
         await redis.set("router:stats", orjson.dumps(data_to_store))
         if stats.get("timeline"):
@@ -1511,6 +1630,9 @@ async def _execute_with_sticky_qfn(
 ) -> Any:
     """Dispatch pooled LAN models via StickyQfnRouter or forward directly otherwise."""
     if not (sticky_qfn_router.enabled and (target_model in CHAT_POOL_MODELS or target_model == HASS_POOL_MODEL)):
+        direct_host = direct_local_host_for_model(target_model)
+        if direct_host is not None:
+            record_local_backend_dispatch(stats, host=direct_host, origin="direct")
         if base_response_headers:
             return await execute_fn(target_model, extra_response_headers=base_response_headers)
         return await execute_fn(target_model)
@@ -1580,11 +1702,21 @@ async def _execute_with_sticky_qfn(
             if is_transient_status(fb_exc.status_code):
                 sticky_qfn_router.mark_transient_failure(decision.fallback_host)
             raise
+        record_local_backend_dispatch(
+            stats,
+            host=decision.fallback_host,
+            origin="failover" if is_chat_pool else "hass",
+        )
         if is_chat_pool:
             await _finalize_success_pin(decision.fallback_host, release_fallback)
         else:
             sticky_qfn_router.record_hass_failover()
         return resp
+    record_local_backend_dispatch(
+        stats,
+        host=decision.primary_host,
+        origin=origin_for_sticky_reason(decision.reason),
+    )
     if is_chat_pool and decision.reason == "failover_cooldown":
         await _finalize_success_pin(decision.primary_host, release_primary)
     return resp
@@ -1844,6 +1976,7 @@ stats: dict[str, Any] = {
     "timeline": [],
     "switchyard": default_switchyard_stats(SWITCHYARD_ROUTES),
     "recent_activity": [],
+    "local_pool_usage": default_local_pool_usage(),
 }
 
 sticky_qfn_router = StickyQfnRouter()
@@ -2316,6 +2449,7 @@ async def lifespan(app: FastAPI):
     await sync_stats_from_valkey()
     await sync_cooldowns_from_valkey()
     await sync_switchyard_config_from_valkey()
+    await sync_local_pool_config_from_valkey()
 
     litellm_ready_url = f"{LITELLM_URL}/health/readiness"
     litellm_master_key = os.getenv("LITELLM_MASTER_KEY", "")
@@ -2839,17 +2973,17 @@ async def health():
 # max_tokens to what is left. Unlisted models get DEFAULT_ROUTER_CONTEXT_LIMIT. /v1/models never
 # advertises more than these configured router limits.
 ROUTER_CONTEXT_LIMITS: dict[str, int] = {
-    "local-llm": 262144,
-    "local-llm-x570": 262144,
-    "local-llm-gx10": 262144,
-    "local-llm-vl": 262144,
-    "local-llm-hass": 262144,
-    "x570-llm": 262144,
-    "x570-llm-vl": 262144,
-    "x570-llm-hass": 262144,
-    "gx10-llm": 262144,
-    "gx10-llm-vl": 262144,
-    "gx10-llm-hass": 262144,
+    "local-llm": 1048576,
+    "local-llm-x570": 1048576,
+    "local-llm-gx10": 1048576,
+    "local-llm-vl": 1048576,
+    "local-llm-hass": 1048576,
+    "x570-llm": 1048576,
+    "x570-llm-vl": 1048576,
+    "x570-llm-hass": 1048576,
+    "gx10-llm": 1048576,
+    "gx10-llm-vl": 1048576,
+    "gx10-llm-hass": 1048576,
     "local-classifier": 8192,
     "local-embed": 8192,
     "local-stt": 32768,
@@ -4247,16 +4381,19 @@ async def get_dashboard_data():
         _,  # sync_stats_from_valkey
         _,  # sync_cooldowns_from_valkey
         _,  # sync_switchyard_config_from_valkey
+        _,  # sync_local_pool_config_from_valkey
         valkey_status,
         litellm_status,
         langfuse_status,
         backend_health,
+        local_db_usage,
         openrouter_spend,
         google_ultra_quota,
     ) = await asyncio.gather(
         asyncio.wait_for(sync_stats_from_valkey(), timeout=2.0),
         asyncio.wait_for(sync_cooldowns_from_valkey(), timeout=2.0),
         asyncio.wait_for(sync_switchyard_config_from_valkey(), timeout=2.0),
+        asyncio.wait_for(sync_local_pool_config_from_valkey(), timeout=2.0),
         check_tcp_port("127.0.0.1", valkey_port),
         check_http_endpoint(f"http://127.0.0.1:{litellm_port}/"),
         check_http_endpoint(f"http://127.0.0.1:{langfuse_port}"),
@@ -4264,6 +4401,7 @@ async def get_dashboard_data():
             probe_backend_health(get_llama_client, get_http_client, endpoints=backend_endpoints),
             timeout=5.0,
         ),
+        asyncio.wait_for(get_local_backend_usage_from_db(), timeout=3.0),
         asyncio.wait_for(
             get_openrouter_spend_snapshot(get_http_client, allowed_models=allowed_models),
             timeout=4.0,
@@ -4288,6 +4426,22 @@ async def get_dashboard_data():
     if isinstance(backend_health, Exception):
         logger.warning(f"Backend health probe failed: {backend_health}")
         backend_health = {}
+
+    if isinstance(local_db_usage, Exception):
+        logger.warning(f"Local backend DB usage query failed: {local_db_usage}")
+        local_db_usage = {
+            "available": False,
+            "x570_24h": {},
+            "gx10_24h": {},
+            "x570_7d": {},
+            "gx10_7d": {},
+            "total_calls_24h": 0,
+            "total_calls_7d": 0,
+            "x570_pct_24h": 0.0,
+            "gx10_pct_24h": 0.0,
+            "x570_pct_7d": 0.0,
+            "gx10_pct_7d": 0.0,
+        }
 
     if isinstance(openrouter_spend, Exception):
         logger.warning(f"OpenRouter spend check failed: {openrouter_spend}")
@@ -4319,15 +4473,38 @@ async def get_dashboard_data():
 
     llama_server_status = bool(backend_health.get("local_embed", {}).get("online", False))
 
-    # Merge live engine probe details into sticky local pool snapshot
+    # Feed probed live engine slots into StickyQfnRouter before building snapshot
+    for host_name, probe_key in (("x570", "x570_llm"), ("gx10", "gx10_llm")):
+        probe_info = backend_health.get(probe_key)
+        if isinstance(probe_info, Mapping) and "live_slots" in probe_info:
+            sticky_qfn_router.set_host_live_slots(host_name, probe_info["live_slots"])
+
+    # Merge live engine probe details, 24h/7d DB usage, and persistent dispatch origins into local pool snapshot
+    pool_origins = ensure_local_pool_usage(stats)
     local_pool = sticky_qfn_router.dashboard_snapshot()
+    local_pool["db_usage"] = local_db_usage
+    local_pool["origins"] = {h: dict(pool_origins[h]) for h in ("x570", "gx10")}
+    local_pool["spillover"] = get_local_pool_spillover_state()
     for host_row in local_pool["hosts"]:
-        probe_key = "x570_llm" if host_row["host"] == "x570" else "gx10_llm"
+        h_name = host_row["host"]
+        probe_key = "x570_llm" if h_name == "x570" else "gx10_llm"
         probe_info = backend_health.get(probe_key) or {}
-        host_row["online"] = bool(probe_info.get("online", False))
-        host_row["port"] = probe_info.get("port") or (":8087" if host_row["host"] == "x570" else "192.168.0.31:8080")
-        host_row["detail"] = probe_info.get("detail") or ("llama-server" if host_row["host"] == "x570" else "basalt")
+        host_online = bool(probe_info.get("online", False))
+        host_row["online"] = host_online
+        host_row["loaded"] = bool(probe_info.get("loaded", host_online))
+        host_row["status"] = str(probe_info.get("status") or ("online" if host_online else "offline"))
+        host_row["port"] = probe_info.get("port") or (":8087" if h_name == "x570" else "192.168.0.31:8080")
+        host_row["detail"] = probe_info.get("detail") or ("llama-server" if h_name == "x570" else "basalt")
+        host_row["model_label"] = probe_info.get("model_label") or (
+            DEFAULT_X570_MODEL_LABEL if h_name == "x570" else DEFAULT_GX10_MODEL_LABEL
+        )
+        host_row["max_context"] = probe_info.get("max_context")
+        host_row["context_label"] = probe_info.get("context_label") or ""
+        host_row["kv_format"] = probe_info.get("kv_format")
         host_row["slots"] = list(probe_info.get("slots") or [])
+        host_row["usage_24h"] = local_db_usage.get(f"{h_name}_24h") or {}
+        host_row["usage_7d"] = local_db_usage.get(f"{h_name}_7d") or {}
+        host_row["origins"] = dict(pool_origins[h_name])
 
     health_groups = build_health_groups(
         core_statuses={
@@ -4378,6 +4555,8 @@ async def get_dashboard_data():
         "switchyard_threshold_source": sy_state["source"],
         "switchyard_threshold_env_default": sy_state["env_default"],
         "switchyard_cache_aware_max_penalty": sy_state["cache_aware_max_penalty"],
+        "switchyard_local_aaii_gap": sy_state["local_aaii_gap"],
+        "switchyard_four_tier_active": sy_state["four_tier_active"],
         "switchyard_decision_backend": get_decision_backend(),
         "switchyard_decision_model": sy_or_cfg["model"],
         "openrouter_allowed_models": allowed_models,
@@ -4760,6 +4939,36 @@ async def dashboard_update_switchyard_config(payload: SwitchyardConfigUpdate, re
     await _authenticate_admin_request(request)
     state = await _apply_switchyard_config_update(payload)
     return JSONResponse({"status": "ok", **state, "switchyard": state})
+
+
+class LocalPoolSpilloverUpdate(BaseModel):
+    """Pydantic payload for updating local pool primary spillover threshold dynamically."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    primary_max_slots: int | None = None
+    reset: bool = False
+
+
+@app.get("/api/dashboard/local-pool/spillover")
+async def dashboard_get_local_pool_spillover():
+    """Return active local pool spillover threshold and live engine slot caps."""
+    await sync_local_pool_config_from_valkey()
+    state = get_local_pool_spillover_state()
+    return JSONResponse({"status": "ok", **state, "spillover": state})
+
+
+@app.post("/api/dashboard/local-pool/spillover")
+async def dashboard_update_local_pool_spillover(payload: LocalPoolSpilloverUpdate, request: Request):
+    """Update or reset local pool primary spillover threshold dynamically (admin auth)."""
+    await _authenticate_admin_request(request)
+    if payload.reset:
+        state = await update_local_pool_primary_max_slots(reset=True)
+    elif payload.primary_max_slots is None:
+        raise HTTPException(status_code=422, detail="Provide primary_max_slots or reset=true")
+    else:
+        state = await update_local_pool_primary_max_slots(primary_max_slots=payload.primary_max_slots)
+    return JSONResponse({"status": "ok", **state, "spillover": state})
 
 
 @app.get("/admin/switchyard-config")

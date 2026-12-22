@@ -346,8 +346,8 @@ async def test_chat_completions_switchyard_route_and_lan_guard(monkeypatch):
                 json={"model": "route/plan-execute", "messages": [{"role": "user", "content": "case note"}]},
             )
             assert resp_lan.status_code == 200
-            assert resp_lan.headers["X-Switchyard-Selected"] == "local-llm"
-            assert resp_lan.headers["X-Switchyard-Algorithm"] == "lan_privacy_guard"
+            assert resp_lan.headers["X-Switchyard-Selected"] == "local-llm-x570"
+            assert resp_lan.headers["X-Switchyard-Algorithm"] == "lan_stage_router"
             assert resp_lan.headers["X-Switchyard-Lan-Only"] == "true"
 
             resp_plan = await client.post(
@@ -834,7 +834,7 @@ async def test_chat_completions_omitted_model_defaults_to_route_auto(monkeypatch
             )
             assert resp.status_code == 200
             assert resp.headers["X-Switchyard-Route"] == "route/auto"
-            assert resp.headers["X-Switchyard-Selected"] == "local-llm"
+            assert resp.headers["X-Switchyard-Selected"] == "local-llm-x570"
             assert resp.headers["X-Switchyard-Lan-Only"] == "true"
 
 
@@ -1470,6 +1470,7 @@ async def test_switchyard_cache_aware_valkey_usage_dashboard_endpoints_and_usage
     monkeypatch.setattr(main, "_switchyard_engine", None)
     monkeypatch.setattr(main, "_switchyard_threshold_override", None)
     monkeypatch.setattr(main, "_switchyard_cache_penalty_override", None)
+
     eng = main.get_switchyard_engine()
     eng.reset_ratchet()
 
@@ -1539,3 +1540,133 @@ async def test_switchyard_cache_aware_valkey_usage_dashboard_endpoints_and_usage
     monkeypatch.setattr(main, "_switchyard_engine", None)
     monkeypatch.setattr(main, "_switchyard_threshold_override", None)
     monkeypatch.setattr(main, "_switchyard_cache_penalty_override", None)
+
+
+@pytest.mark.asyncio
+async def test_local_pool_spillover_endpoints_valkey_sync_and_origin_counters(monkeypatch):
+    monkeypatch.delenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", raising=False)
+    monkeypatch.delenv("LOCAL_QWEN_PRIMARY_MAX_SLOTS", raising=False)
+    monkeypatch.setenv("ROUTER_API_KEY", "admin-secret")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-master")
+    main.sticky_qfn_router.reset()
+
+    try:
+        # 1. Default / env / valkey spillover state
+        assert main.get_local_pool_spillover_state()["source"] == "default"
+        assert main.get_local_pool_spillover_state()["primary_max_slots"] == 8
+
+        monkeypatch.setenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", "3")
+        assert main.get_local_pool_spillover_state()["source"] == "env"
+        assert main.get_local_pool_spillover_state()["primary_max_slots"] == 3
+
+        # Valkey absent -> sync & update still work fail-open
+        with patch("router.main.get_redis", return_value=None):
+            await main.sync_local_pool_config_from_valkey()
+            st_no_redis = await main.update_local_pool_primary_max_slots(primary_max_slots=2)
+            assert st_no_redis["primary_max_slots"] == 2
+            assert st_no_redis["source"] == "valkey"
+            st_reset_no_redis = await main.update_local_pool_primary_max_slots(reset=True)
+            assert st_reset_no_redis["primary_max_slots"] == 3
+
+        # Valkey sync branches: bytes, str, invalid, None, exception
+        kv_store: dict[str, object] = {main.VALKEY_LOCAL_POOL_SPILLOVER_KEY: b"4"}
+        kv_redis = AsyncMock()
+        kv_redis.get.side_effect = lambda k: kv_store.get(k)
+        kv_redis.set.side_effect = lambda k, v, **_kw: kv_store.__setitem__(k, v)
+        kv_redis.delete.side_effect = lambda k: kv_store.pop(k, None)
+
+        with patch("router.main.get_redis", return_value=kv_redis):
+            await main.sync_local_pool_config_from_valkey()
+            assert main.sticky_qfn_router.primary_max_slots() == 4
+            kv_store[main.VALKEY_LOCAL_POOL_SPILLOVER_KEY] = "2"
+            await main.sync_local_pool_config_from_valkey()
+            assert main.sticky_qfn_router.primary_max_slots() == 2
+            kv_store[main.VALKEY_LOCAL_POOL_SPILLOVER_KEY] = "invalid"
+            await main.sync_local_pool_config_from_valkey()
+            assert main.sticky_qfn_router.primary_max_slots() == 2
+            kv_store.pop(main.VALKEY_LOCAL_POOL_SPILLOVER_KEY)
+            await main.sync_local_pool_config_from_valkey()
+            assert main.sticky_qfn_router.primary_max_slots() == 3
+
+        err_redis = AsyncMock()
+        err_redis.get.side_effect = RuntimeError("valkey read err")
+        err_redis.set.side_effect = RuntimeError("valkey write err")
+        err_redis.delete.side_effect = RuntimeError("valkey del err")
+        with patch("router.main.get_redis", return_value=err_redis):
+            await main.sync_local_pool_config_from_valkey()
+            await main.update_local_pool_primary_max_slots(primary_max_slots=2)
+            assert main.sticky_qfn_router.primary_max_slots() == 2
+            await main.update_local_pool_primary_max_slots(reset=True)
+            assert main.sticky_qfn_router.primary_max_slots() == 3
+
+        # 2. GET / POST /api/dashboard/local-pool/spillover endpoints
+        transport = httpx.ASGITransport(app=main.app)
+        with patch("router.main.get_redis", return_value=kv_redis):
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                r_get = await client.get("/api/dashboard/local-pool/spillover")
+                assert r_get.status_code == 200
+                assert r_get.json()["primary_max_slots"] == 3
+
+                r_unauth = await client.post("/api/dashboard/local-pool/spillover", json={"primary_max_slots": 2})
+                assert r_unauth.status_code in (401, 403)
+
+                r_empty = await client.post(
+                    "/api/dashboard/local-pool/spillover",
+                    json={},
+                    headers={"Authorization": "Bearer admin-secret"},
+                )
+                assert r_empty.status_code == 422
+
+                r_bad = await client.post(
+                    "/api/dashboard/local-pool/spillover",
+                    json={"primary_max_slots": 99},
+                    headers={"Authorization": "Bearer admin-secret"},
+                )
+                assert r_bad.status_code == 422
+
+                r_ok = await client.post(
+                    "/api/dashboard/local-pool/spillover",
+                    json={"primary_max_slots": 2},
+                    headers={"Authorization": "Bearer admin-secret"},
+                )
+                assert r_ok.status_code == 200
+                assert r_ok.json()["primary_max_slots"] == 2
+                assert kv_store[main.VALKEY_LOCAL_POOL_SPILLOVER_KEY] == "2"
+
+                r_rst = await client.post(
+                    "/api/dashboard/local-pool/spillover",
+                    json={"reset": True},
+                    headers={"Authorization": "Bearer admin-secret"},
+                )
+                assert r_rst.status_code == 200
+                assert r_rst.json()["primary_max_slots"] == 3
+                assert main.VALKEY_LOCAL_POOL_SPILLOVER_KEY not in kv_store
+
+        # 3. Valkey sync/save merges local_pool_usage element-wise max (ignoring invalid buckets/values)
+        orig_pool_usage = main.stats.get("local_pool_usage")
+        try:
+            main.stats["local_pool_usage"] = {
+                "x570": {"direct": 2, "pooled": 5, "overflow": 0, "failover": 0, "hass": 0},
+                "gx10": {"direct": 1, "pooled": 0, "overflow": 1, "failover": 0, "hass": 0},
+            }
+            fake_redis = AsyncMock()
+            fake_redis.get.side_effect = [
+                json.dumps(
+                    {
+                        "local_pool_usage": {
+                            "x570": {"direct": 10, "pooled": 3, "overflow": True, "failover": "bad"},
+                            "gx10": "not-a-dict",
+                        }
+                    }
+                ),
+                None,
+            ]
+            with patch("router.main.get_redis", return_value=fake_redis):
+                await main.sync_stats_from_valkey()
+            assert main.stats["local_pool_usage"]["x570"]["direct"] == 10
+            assert main.stats["local_pool_usage"]["x570"]["pooled"] == 5
+            assert main.stats["local_pool_usage"]["gx10"]["direct"] == 1
+        finally:
+            main.stats["local_pool_usage"] = orig_pool_usage
+    finally:
+        main.sticky_qfn_router.reset()
