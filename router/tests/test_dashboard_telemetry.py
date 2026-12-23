@@ -83,13 +83,13 @@ def test_resolve_monthly_budget_usd():
     with patch.dict(os.environ, {"OPENROUTER_MONTHLY_BUDGET_USD": "25.5"}):
         assert resolve_monthly_budget_usd() == 25.5
     with patch.dict(os.environ, {"OPENROUTER_MONTHLY_BUDGET_USD": "invalid"}):
-        assert resolve_monthly_budget_usd(datetime(2026, 12, 18, tzinfo=UTC)) == 15.0
+        assert resolve_monthly_budget_usd(datetime(2026, 12, 18, tzinfo=UTC)) == 20.0
         assert resolve_monthly_budget_usd(datetime(2027, 1, 1, tzinfo=UTC)) == 10.0
     with patch.dict(os.environ, {"OPENROUTER_MONTHLY_BUDGET_USD": "0"}):
         assert resolve_monthly_budget_usd(datetime(2027, 2, 1, tzinfo=UTC)) == 10.0
     with patch.dict(os.environ, {}, clear=False):
         os.environ.pop("OPENROUTER_MONTHLY_BUDGET_USD", None)
-        assert resolve_monthly_budget_usd(datetime(2026, 12, 31, tzinfo=UTC)) == 15.0
+        assert resolve_monthly_budget_usd(datetime(2026, 12, 31, tzinfo=UTC)) == 20.0
         assert resolve_monthly_budget_usd(datetime(2027, 1, 1, tzinfo=UTC)) == 10.0
 
 

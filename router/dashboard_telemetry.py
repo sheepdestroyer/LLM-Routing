@@ -134,7 +134,7 @@ def _as_non_negative_float(value: Any) -> float | None:
 
 
 def resolve_monthly_budget_usd(now_utc: datetime | None = None) -> float:
-    """Return active OpenRouter monthly guardrail cap ($15 in Dec 2026, $10 thereafter unless overridden)."""
+    """Return active OpenRouter monthly guardrail cap ($20 in Dec 2026, $10 thereafter unless overridden)."""
     raw = os.getenv("OPENROUTER_MONTHLY_BUDGET_USD")
     if raw is not None and raw.strip():
         parsed = _as_non_negative_float(raw.strip())
@@ -142,7 +142,7 @@ def resolve_monthly_budget_usd(now_utc: datetime | None = None) -> float:
             return round(parsed, 2)
     now = now_utc or datetime.now(UTC)
     if now.year == 2026 and now.month == 12:
-        return 15.0
+        return 20.0
     return 10.0
 
 

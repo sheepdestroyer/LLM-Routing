@@ -26,7 +26,7 @@ A stack whose `postgres-data` directory is empty, and that has no salt-key secre
 
 ## Changing the salt key: two boots
 
-LiteLLM v1.108.0 has one supported way to move stored values to another key: its boot-time migration (`litellm/proxy/db/master_key_migration.py`). With `LITELLM_MIGRATE_FROM_MASTER_KEY` set, a new `LITELLM_MASTER_KEY` and no `LITELLM_SALT_KEY`, the boot re-encrypts every value that decrypts under the old key with the master key, before it serves.
+LiteLLM (v1.108.0+; live `1.114.0`) has one supported way to move stored values to another key: its boot-time migration (`litellm/proxy/db/master_key_migration.py`). With `LITELLM_MIGRATE_FROM_MASTER_KEY` set, a new `LITELLM_MASTER_KEY` and no `LITELLM_SALT_KEY`, the boot re-encrypts every value that decrypts under the old key with the master key, before it serves.
 
 Take a database backup first (`scripts/backup.sh`), and keep it with the old salt key until the change is verified.
 
