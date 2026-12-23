@@ -41,6 +41,8 @@ HASS_TARGETS: dict[str, str] = {
 
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+MIN_PRIMARY_MAX_SLOTS = 1
+MAX_PRIMARY_MAX_SLOTS = 16
 _ROUTE_REASONS: tuple[str, ...] = (
     "pinned",
     "primary",
@@ -50,6 +52,27 @@ _ROUTE_REASONS: tuple[str, ...] = (
     "hass_primary",
     "hass_failover",
 )
+
+
+def parse_primary_max_slots(raw: Any) -> int | None:
+    """Parse and validate a runtime override for LOCAL_LLM_PRIMARY_MAX_SLOTS in [1, 16]."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            val = int(stripped)
+        except ValueError:
+            return None
+    else:
+        return None
+    if MIN_PRIMARY_MAX_SLOTS <= val <= MAX_PRIMARY_MAX_SLOTS:
+        return val
+    return None
 
 
 def make_pin_session_key(session_id: str | None, tenant: object = None) -> str | None:
@@ -114,10 +137,12 @@ class StickyQfnRouter:
     """Tracks per-host in-flight slots, cooldowns, and session pins for QFN."""
 
     def __init__(self, max_local_pins: int = 4096) -> None:
-        """Initialize empty slot counters, cooldowns, local pin cache, and metrics."""
+        """Initialize empty slot counters, cooldowns, live-slot caps, local pin cache, and metrics."""
         self._max_local_pins = max_local_pins
         self._inflight: dict[str, int] = {h: 0 for h in HOSTS}
         self._cooldown_until: dict[str, float] = {h: 0.0 for h in HOSTS}
+        self._live_slots: dict[str, int | None] = {h: None for h in HOSTS}
+        self._primary_max_slots_override: int | None = None
         self._local_pins: dict[str, tuple[str, float]] = {}
         self.metrics: dict[str, int] = {reason: 0 for reason in _ROUTE_REASONS}
 
@@ -125,6 +150,8 @@ class StickyQfnRouter:
         """Reset all mutable routing state (primarily for tests)."""
         self._inflight = {h: 0 for h in HOSTS}
         self._cooldown_until = {h: 0.0 for h in HOSTS}
+        self._live_slots = {h: None for h in HOSTS}
+        self._primary_max_slots_override = None
         self._local_pins.clear()
         self.metrics = {reason: 0 for reason in _ROUTE_REASONS}
 
@@ -133,17 +160,54 @@ class StickyQfnRouter:
         """Return whether sticky primary+overflow LAN LLM routing is enabled."""
         return _env_bool("LOCAL_LLM_STICKY_ROUTING", True, legacy_name="LOCAL_QWEN_STICKY_ROUTING")
 
+    def set_host_live_slots(self, host: str, count: int | None) -> None:
+        """Record live engine slot count probed from backend health/slots (None clears override)."""
+        if host not in HOSTS:
+            return
+        self._live_slots[host] = None if count is None else max(0, int(count))
+
+    def get_host_live_slots(self, host: str) -> int | None:
+        """Return last known live engine slot count for host, or None if unknown."""
+        return self._live_slots.get(host)
+
+    def set_primary_max_slots_override(self, value: int | None) -> int:
+        """Set or clear runtime spillover threshold override for primary x570 host."""
+        if value is None:
+            self._primary_max_slots_override = None
+            return self.primary_max_slots()
+        parsed = parse_primary_max_slots(value)
+        if parsed is None:
+            raise ValueError(
+                f"primary_max_slots must be an integer in [{MIN_PRIMARY_MAX_SLOTS}, {MAX_PRIMARY_MAX_SLOTS}]"
+            )
+        self._primary_max_slots_override = parsed
+        return parsed
+
+    def primary_max_slots_env_default(self) -> int:
+        """Return env-configured (or default 8) primary x570 spillover slot cap."""
+        return _env_pos_int("LOCAL_LLM_PRIMARY_MAX_SLOTS", 8, legacy_name="LOCAL_QWEN_PRIMARY_MAX_SLOTS")
+
     def primary_max_slots(self) -> int:
         """Return max concurrent chat slots on primary x570 before overflowing to gx10."""
-        return _env_pos_int("LOCAL_LLM_PRIMARY_MAX_SLOTS", 8, legacy_name="LOCAL_QWEN_PRIMARY_MAX_SLOTS")
+        if self._primary_max_slots_override is not None:
+            return self._primary_max_slots_override
+        return self.primary_max_slots_env_default()
 
     def gx10_max_slots(self) -> int:
         """Return max concurrent chat slots on GX10 before overflowing to x570."""
         return _env_pos_int("LOCAL_LLM_GX10_MAX_SLOTS", 8)
 
     def host_max_slots(self, host: str) -> int:
-        """Return max concurrent chat slots configured for the given host."""
+        """Return configured max concurrent chat slots for the given host."""
         return self.gx10_max_slots() if host == "gx10" else self.primary_max_slots()
+
+    def effective_max_slots(self, host: str) -> int:
+        """Return effective slot cap = min(configured, live_slots) when live slots are known."""
+        configured = self.host_max_slots(host)
+        live = self._live_slots.get(host)
+        if live is not None:
+            return min(configured, live)
+        return configured
 
     def sticky_ttl_seconds(self) -> int:
         """Return sliding session pin TTL in seconds."""
@@ -235,10 +299,10 @@ class StickyQfnRouter:
     ) -> tuple[RouteDecision, str | None, str]:
         if pinned is not None:
             fb = _peer(pinned)
-            if not self.is_cooled_down(pinned):
+            if not self.is_cooled_down(pinned) and self.effective_max_slots(pinned) > 0:
                 decision = RouteDecision(pinned, fb, CHAT_TARGETS[pinned], CHAT_TARGETS[fb], "pinned")
                 return decision, pinned, "pinned"
-            # Pinned host is cooled down: try peer first without overwriting pin until fallback succeeds.
+            # Pinned host is cooled down or unloaded (0 live slots): try peer without overwriting pin until success.
             decision = RouteDecision(fb, pinned, CHAT_TARGETS[fb], CHAT_TARGETS[pinned], "failover_cooldown")
             return decision, None, "failover_cooldown"
 
@@ -246,12 +310,15 @@ class StickyQfnRouter:
         secondary = _peer(primary)
         primary_cooled = self.is_cooled_down(primary)
         secondary_cooled = self.is_cooled_down(secondary)
-        primary_avail = not primary_cooled and self._inflight[primary] < self.host_max_slots(primary)
+        primary_cap = self.effective_max_slots(primary)
+        secondary_cap = self.effective_max_slots(secondary)
+        primary_unavail = primary_cooled or primary_cap == 0
+        primary_avail = not primary_cooled and self._inflight[primary] < primary_cap
 
         if primary_avail:
             chosen, fallback, reason = primary, secondary, "primary"
-        elif not secondary_cooled:
-            reason = "failover_cooldown" if primary_cooled else "overflow"
+        elif not secondary_cooled and (secondary_cap > 0 or primary_unavail):
+            reason = "failover_cooldown" if primary_unavail else "overflow"
             chosen, fallback = secondary, primary
         else:
             chosen, fallback, reason = primary, secondary, "primary"
@@ -324,10 +391,12 @@ class StickyQfnRouter:
         self.metrics["failover"] += 1
 
     def select_hass_route(self) -> RouteDecision:
-        """Select primary and fallback HASS targets honoring cooldowns."""
+        """Select primary and fallback HASS targets honoring cooldowns and live engine slots."""
         primary = self.hass_primary()
         fallback = _peer(primary)
-        if self.is_cooled_down(primary) and not self.is_cooled_down(fallback):
+        primary_unavail = self.is_cooled_down(primary) or self.effective_max_slots(primary) == 0
+        fallback_ready = not self.is_cooled_down(fallback) and self.effective_max_slots(fallback) > 0
+        if primary_unavail and fallback_ready:
             self.metrics["hass_failover"] += 1
             return RouteDecision(fallback, primary, HASS_TARGETS[fallback], HASS_TARGETS[primary], "hass_failover")
         self.metrics["hass_primary"] += 1
@@ -352,7 +421,9 @@ class StickyQfnRouter:
                     "host": host,
                     "model": CHAT_TARGETS[host],
                     "inflight": self._inflight[host],
-                    "max_slots": self.host_max_slots(host),
+                    "max_slots": self.effective_max_slots(host),
+                    "configured_max_slots": self.host_max_slots(host),
+                    "live_slots": self._live_slots[host],
                     "cooldown_remaining_s": remaining,
                     "active_pins": pin_counts[host],
                 }
@@ -362,6 +433,8 @@ class StickyQfnRouter:
             "sticky_ttl_seconds": self.sticky_ttl_seconds(),
             "cooldown_seconds": self.cooldown_seconds(),
             "hass_primary": self.hass_primary(),
+            "primary_max_slots": self.primary_max_slots(),
+            "primary_max_slots_override": self._primary_max_slots_override,
             "hosts": hosts_info,
             "metrics": dict(self.metrics),
         }

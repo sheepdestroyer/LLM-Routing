@@ -9,9 +9,19 @@
             <span class="service-port">{{ svc.port }}</span>
             {% if svc.detail %}<span class="service-detail">{{ svc.detail }}</span>{% endif %}
         </div>
+        {% if svc.status == 'unloaded' %}
+        <span id="{{ svc.id }}" class="badge badge-warn">
+            <span class="pulse-dot"></span>Unloaded
+        </span>
+        {% elif svc.status == 'loading' %}
+        <span id="{{ svc.id }}" class="badge badge-warn">
+            <span class="pulse-dot"></span>Loading
+        </span>
+        {% else %}
         <span id="{{ svc.id }}" class="badge {% if svc.online %}badge-online{% else %}badge-offline{% endif %}">
             <span class="pulse-dot"></span>{% if svc.online %}Online{% else %}Offline{% endif %}
         </span>
+        {% endif %}
     </div>
     {% endfor %}
 </div>

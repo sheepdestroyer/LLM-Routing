@@ -1,32 +1,81 @@
 {% set pool = data.local_pool|default({}) %}
 {% set hosts = pool.hosts|default([]) %}
 {% set metrics = pool.metrics|default({}) %}
+{% set db = pool.db_usage|default({}) %}
 <div class="pool-meta-strip">
     <span class="meta-pill">Sticky: <strong>{% if pool.enabled|default(true) %}ON{% else %}OFF{% endif %}</strong></span>
+    <span class="meta-pill">Spillover: <strong>x570 &le; {{ pool.primary_max_slots|default(8) }}</strong></span>
     <span class="meta-pill">Pin TTL: <strong>{{ pool.sticky_ttl_seconds|default(1800) }}s</strong></span>
     <span class="meta-pill">HASS Primary: <strong>{{ pool.hass_primary|default('x570') }}</strong></span>
 </div>
 
+{% if db.available %}
+<div class="pool-split-panel">
+    <div class="pool-split-row">
+        <div class="pool-split-head">
+            <span class="pool-split-label">24h Host Split <span class="mono-dim">({{ "{:,}".format(db.total_calls_24h|default(0)) }} calls)</span></span>
+            <span class="pool-split-counts">
+                <span class="text-emerald">x570 {{ "%.1f"|format(db.x570_pct_24h|default(0.0)) }}%</span>
+                <span class="sep">·</span>
+                <span class="text-cyan">gx10 {{ "%.1f"|format(db.gx10_pct_24h|default(0.0)) }}%</span>
+            </span>
+        </div>
+        <div class="split-bar" role="img" aria-label="24h local pool split: {{ '%.1f'|format(db.x570_pct_24h|default(0.0)) }}% x570, {{ '%.1f'|format(db.gx10_pct_24h|default(0.0)) }}% gx10">
+            {% if db.total_calls_24h|default(0) > 0 %}
+            <div class="split-bar-x570" style="width: {{ '%.1f'|format(db.x570_pct_24h|default(0.0)) }}%;"></div>
+            <div class="split-bar-gx10" style="width: {{ '%.1f'|format(db.gx10_pct_24h|default(0.0)) }}%;"></div>
+            {% endif %}
+        </div>
+    </div>
+    <div class="pool-split-row">
+        <div class="pool-split-head">
+            <span class="pool-split-label">7d Host Split <span class="mono-dim">({{ "{:,}".format(db.total_calls_7d|default(0)) }} calls)</span></span>
+            <span class="pool-split-counts">
+                <span class="text-emerald">x570 {{ "%.1f"|format(db.x570_pct_7d|default(0.0)) }}%</span>
+                <span class="sep">·</span>
+                <span class="text-cyan">gx10 {{ "%.1f"|format(db.gx10_pct_7d|default(0.0)) }}%</span>
+            </span>
+        </div>
+        <div class="split-bar" role="img" aria-label="7d local pool split: {{ '%.1f'|format(db.x570_pct_7d|default(0.0)) }}% x570, {{ '%.1f'|format(db.gx10_pct_7d|default(0.0)) }}% gx10">
+            {% if db.total_calls_7d|default(0) > 0 %}
+            <div class="split-bar-x570" style="width: {{ '%.1f'|format(db.x570_pct_7d|default(0.0)) }}%;"></div>
+            <div class="split-bar-gx10" style="width: {{ '%.1f'|format(db.gx10_pct_7d|default(0.0)) }}%;"></div>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endif %}
+
 <div class="pool-hosts-grid">
     {% for h in hosts %}
     {% set util_pct = ((h.inflight / h.max_slots) * 100.0) if h.max_slots > 0 else 0.0 %}
+    {% set u24 = h.usage_24h|default({}) %}
+    {% set u7 = h.usage_7d|default({}) %}
+    {% set orig = h.origins|default({}) %}
     <article class="pool-host-card">
         <div class="pool-host-head">
             <div>
                 <div class="pool-host-title">{{ h.model }}</div>
+                {% if h.model_label %}<div class="pool-model-name">{{ h.model_label }}</div>{% endif %}
                 <div class="pool-host-sub">{{ h.detail }} · <span class="mono-dim">{{ h.port }}</span></div>
             </div>
-            <span class="badge {% if h.online %}badge-online{% else %}badge-offline{% endif %}">
-                <span class="pulse-dot"></span>{% if h.online %}Online{% else %}Offline{% endif %}
-            </span>
+            {% if h.status == 'unloaded' %}
+            <span class="badge badge-warn"><span class="pulse-dot"></span>Unloaded (GPU Lease)</span>
+            {% elif h.status == 'loading' %}
+            <span class="badge badge-warn"><span class="pulse-dot"></span>Loading</span>
+            {% elif h.online %}
+            <span class="badge badge-online"><span class="pulse-dot"></span>Online</span>
+            {% else %}
+            <span class="badge badge-offline"><span class="pulse-dot"></span>Offline</span>
+            {% endif %}
         </div>
 
         <div class="pool-stat-row">
             <span>In-flight slots</span>
-            <strong class="mono-val">{{ h.inflight }} / {{ h.max_slots }}</strong>
+            <strong class="mono-val">{{ h.inflight }} / {{ h.max_slots }}{% if h.configured_max_slots is defined and h.configured_max_slots != h.max_slots %} <span class="mono-dim">(cfg {{ h.configured_max_slots }})</span>{% endif %}</strong>
         </div>
         <div class="meter-track">
-            <div class="meter-fill {% if h.inflight >= h.max_slots and h.max_slots > 0 %}meter-amber{% else %}meter-emerald{% endif %}" style="width: {{ '%.0f'|format([util_pct, 100.0]|min) }}%;"></div>
+            <div class="meter-fill {% if h.inflight >= h.max_slots and h.max_slots > 0 %}meter-amber{% elif h.host == 'gx10' %}meter-cyan{% else %}meter-emerald{% endif %}" style="width: {{ '%.0f'|format([util_pct, 100.0]|min) }}%;"></div>
         </div>
 
         <div class="pool-badges-row">
@@ -38,11 +87,42 @@
             {% endif %}
         </div>
 
+        {% if db.available %}
+        <div class="pool-usage-grid">
+            <div class="pool-usage-row">
+                <span class="pool-usage-win">24h</span>
+                <span class="mono-val"><strong>{{ "{:,}".format(u24.calls|default(0)) }}</strong> calls</span>
+                <span class="err-pill {% if u24.errors|default(0) > 0 %}err-pill-warn{% else %}err-pill-ok{% endif %}">{{ "%.1f"|format(u24.error_rate_pct|default(0.0)) }}% err</span>
+                <span class="mono-dim">{{ "{:,}".format((u24.prompt_tokens|default(0)) + (u24.completion_tokens|default(0))) }} tok</span>
+                <span class="mono-dim">{{ "%.1f"|format(u24.cache_hit_pct|default(0.0)) }}% KV</span>
+                <span class="mono-dim">{{ "%.1f"|format((u24.avg_latency_ms|default(0.0)) / 1000.0) }}s avg</span>
+            </div>
+            <div class="pool-usage-row">
+                <span class="pool-usage-win">7d</span>
+                <span class="mono-val"><strong>{{ "{:,}".format(u7.calls|default(0)) }}</strong> calls</span>
+                <span class="err-pill {% if u7.errors|default(0) > 0 %}err-pill-warn{% else %}err-pill-ok{% endif %}">{{ "%.1f"|format(u7.error_rate_pct|default(0.0)) }}% err</span>
+                <span class="mono-dim">{{ "{:,}".format((u7.prompt_tokens|default(0)) + (u7.completion_tokens|default(0))) }} tok</span>
+                <span class="mono-dim">{{ "%.1f"|format(u7.cache_hit_pct|default(0.0)) }}% KV</span>
+                <span class="mono-dim">{{ "%.1f"|format((u7.avg_latency_ms|default(0.0)) / 1000.0) }}s avg</span>
+            </div>
+        </div>
+        {% endif %}
+
+        {% if orig %}
+        <div class="pool-origins-row" aria-label="Persistent dispatch origins for {{ h.model }}">
+            <span class="origin-tag">direct <strong>{{ orig.direct|default(0) }}</strong></span>
+            <span class="origin-tag">pooled <strong>{{ orig.pooled|default(0) }}</strong></span>
+            <span class="origin-tag">overflow <strong>{{ orig.overflow|default(0) }}</strong></span>
+            <span class="origin-tag">failover <strong>{{ orig.failover|default(0) }}</strong></span>
+            <span class="origin-tag">hass <strong>{{ orig.hass|default(0) }}</strong></span>
+        </div>
+        {% endif %}
+
         {% if h.slots %}
         <div class="slot-pills">
             {% for s in h.slots %}
             <span class="slot-pill {% if s.is_processing %}slot-busy{% else %}slot-idle{% endif %}">
-                Slot {{ s.id }}: {% if s.is_processing %}Busy{% else %}Idle{% endif %}{% if s.n_prompt_tokens %} · {{ "{:,}".format(s.n_prompt_tokens) }} tok{% endif %}
+                Slot {{ s.id }}: {% if s.is_processing %}Busy{% else %}Idle{% endif %}{% if s.n_prompt_tokens %} · {{ "{:,}".format(s.n_prompt_tokens) }} tok{% endif %}{% if s.is_processing and s.tok_s is defined and s.tok_s is not none and s.tok_s > 0 %} · {{ "%.1f"|format(s.tok_s) }} tok/s{% endif %}
             </span>
             {% endfor %}
         </div>
