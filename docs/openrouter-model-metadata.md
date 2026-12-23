@@ -6,7 +6,7 @@ LLM-Routing enriches OpenRouter-backed LiteLLM database deployments from the pub
 
 Clients keep calling the deployment's public `model_name`, such as `litellm-divorce-ia`. An administrator can change `litellm_params.model` to another underlying OpenRouter model while keeping the alias and deployment ID. Metadata refresh never changes that target, alias, credential, reasoning setting, API base, access group, or fallback policy.
 
-Identity matching is exact: `openrouter/openai/gpt-6.1-sol` maps to catalog ID `openai/gpt-6.1-sol`. Nested IDs and suffixes are retained; no nearest-version substitution is attempted.
+Identity matching is exact: `openrouter/openai/gpt-6.2-sol` maps to catalog ID `openai/gpt-6.2-sol`. Nested IDs and suffixes are retained; no nearest-version substitution is attempted.
 
 The initial scope is OpenRouter database deployments. YAML-only deployments are not edited through the API. Other providers are not automatically enriched. An owned deployment leaving OpenRouter must be reported as outside scope/stale rather than retain a misleading current-source status.
 
@@ -46,7 +46,7 @@ Mode must be supported by catalog evidence; an unsupported modality must not be 
 
 Base prompt, completion and cache prices are validated as finite, nonnegative per-token rates. Optional unknown prices are not replaced with zero.
 
-OpenRouter threshold overrides are translated into stock LiteLLM's `litellm_params.tiered_pricing` range tables. A field appearing in API JSON is not proof it affects billing: arbitrary flat threshold fields in `litellm_params` are not registered by LiteLLM 1.104.2, while pricing fields sent only in `model_info` are stripped by the management API. The supported range-table representation has been qualified through actual PATCH, raw database persistence and the stock cost calculator, including an arbitrary 272001-token threshold and cached-token/output accounting.
+OpenRouter threshold overrides are translated into stock LiteLLM's `litellm_params.tiered_pricing` range tables. A field appearing in API JSON is not proof it affects billing: arbitrary flat threshold fields in `litellm_params` are not registered by LiteLLM (1.104.2+; live `1.114.0`), while pricing fields sent only in `model_info` are stripped by the management API. The supported range-table representation has been qualified through actual PATCH, raw database persistence and the stock cost calculator, including an arbitrary 272001-token threshold and cached-token/output accounting.
 
 One range is selected by total prompt tokens and its rates apply to the request, rather than charging graduated slices. Matching is `range_start < prompt_tokens <= range_end`, preserving OpenRouter's strict-greater threshold semantics without rounding to thousands. Effective override rates are folded in catalog order. Tables are replaced as a whole: a known target without overrides uses `tiered_pricing: []`, removing the previous automatically owned table without deleting individual flat keys or setting paid rates to zero. Deliberate table overrides remain preserved.
 
@@ -57,7 +57,7 @@ Unsupported pricing conditions, such as unqualified time-window rules, are repor
 - Invalid, empty, oversized or ambiguous catalog snapshots must not replace a usable cache.
 - Provider outages/throttling use bounded retry behavior and stale/error reporting.
 - Unknown new targets retain explicitly marked unresolved/stale owned fields; old model values are not claimed to describe the new model.
-- Supported PATCH updates preserve unrelated fields. Explicit null deletion is restricted to certain fields in stock LiteLLM 1.104.2; most stored limits/capabilities and arbitrary tier keys cannot be reset with null.
+- Supported PATCH updates preserve unrelated fields. Explicit null deletion is restricted to certain fields in stock LiteLLM (1.104.2+; live `1.114.0`); most stored limits/capabilities and arbitrary tier keys cannot be reset with null.
 - The lock serializes this reconciler's writers. Stock LiteLLM lacks conditional model updates, so concurrent Admin-UI saves remain a residual lost-update race. Read-back can detect mismatches but cannot prevent every race.
 - Success is reported only after reading back the exact deployment and verifying its target and written values. A failed verification is not a transactional rollback.
 
