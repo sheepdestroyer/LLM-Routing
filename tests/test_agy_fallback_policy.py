@@ -80,6 +80,10 @@ def test_local_llm_fallback_closure_stays_local():
                 assert dep["litellm_params"]["api_base"] in LOCAL_API_BASES
     assert "free-cloud-auto" in config["litellm_settings"]["public_model_groups"]
     assert "free-cloud-auto" not in _fallback_closure(config, "local-llm-vl")
+    fallbacks = {name: targets for entry in config["litellm_settings"]["fallbacks"] for name, targets in entry.items()}
+    assert fallbacks["openrouter-auto"] == ["local-llm"]
+    assert fallbacks["openrouter-muse-ember"] == ["local-llm"]
+    assert fallbacks["openrouter-auto-code"] == ["openrouter-auto", "local-llm"]
 
 
 def test_local_llm_retry_and_cooldown_policy():

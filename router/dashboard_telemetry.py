@@ -20,18 +20,72 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import asyncpg
+
 logger = logging.getLogger("llm-routing-dashboard")
 
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 OPENROUTER_SPEND_CACHE_TTL = 60.0
 BACKEND_HEALTH_CACHE_TTL = 10.0
+LOCAL_BACKEND_USAGE_CACHE_TTL = 60.0
 MAX_RECENT_DECISIONS = 15
 MAX_RECENT_ACTIVITY = 25
 LOCAL_MODEL_PREFIXES: tuple[str, ...] = ("local-", "x570-", "gx10-")
+LOCAL_POOL_HOSTS: tuple[str, str] = ("x570", "gx10")
+LOCAL_POOL_ORIGINS: tuple[str, ...] = ("direct", "pooled", "overflow", "failover", "hass")
+DEFAULT_X570_MODEL_LABEL = "Muse-Glimmer-1.5-30B-UD-Q4_K_XL"
+DEFAULT_GX10_MODEL_LABEL = "Mistral-5-Nano-95B-A7B-MXFP4"
 DEFAULT_GOOGLE_ULTRA_QUOTA_LOG = "/config/google-ultra-quota/quota.jsonl"
 
 _openrouter_spend_cache: dict[str, Any] = {"data": None, "fetched_at": 0.0}
 _backend_health_cache: dict[str, Any] = {"data": None, "fetched_at": 0.0}
+_local_backend_usage_cache: dict[str, Any] = {"data": None, "fetched_at": 0.0}
+
+_LOCAL_BACKEND_USAGE_SQL = """
+SELECT
+    CASE
+        WHEN model LIKE '%x570%' OR model_group LIKE 'x570-%' THEN 'x570'
+        WHEN model LIKE '%gx10%' OR model_group LIKE 'gx10-%' THEN 'gx10'
+    END AS host,
+    COUNT(*) FILTER (WHERE "startTime" >= NOW() - INTERVAL '24 hours')::bigint AS calls_24h,
+    COUNT(*) FILTER (
+        WHERE "startTime" >= NOW() - INTERVAL '24 hours'
+          AND COALESCE(status, 'success') != 'success'
+    )::bigint AS errors_24h,
+    COALESCE(SUM(prompt_tokens) FILTER (WHERE "startTime" >= NOW() - INTERVAL '24 hours'), 0)::bigint AS prompt_tokens_24h,
+    COALESCE(SUM(completion_tokens) FILTER (WHERE "startTime" >= NOW() - INTERVAL '24 hours'), 0)::bigint AS completion_tokens_24h,
+    COALESCE(
+        SUM(COALESCE((metadata->'usage_object'->'prompt_tokens_details'->>'cached_tokens')::bigint, 0))
+        FILTER (WHERE "startTime" >= NOW() - INTERVAL '24 hours'),
+        0
+    )::bigint AS cached_tokens_24h,
+    COALESCE(
+        AVG(COALESCE(request_duration_ms::double precision, EXTRACT(EPOCH FROM ("endTime" - "startTime")) * 1000.0))
+        FILTER (WHERE "startTime" >= NOW() - INTERVAL '24 hours'),
+        0.0
+    )::double precision AS avg_latency_ms_24h,
+    COUNT(*)::bigint AS calls_7d,
+    COUNT(*) FILTER (WHERE COALESCE(status, 'success') != 'success')::bigint AS errors_7d,
+    COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens_7d,
+    COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens_7d,
+    COALESCE(
+        SUM(COALESCE((metadata->'usage_object'->'prompt_tokens_details'->>'cached_tokens')::bigint, 0)),
+        0
+    )::bigint AS cached_tokens_7d,
+    COALESCE(
+        AVG(COALESCE(request_duration_ms::double precision, EXTRACT(EPOCH FROM ("endTime" - "startTime")) * 1000.0)),
+        0.0
+    )::double precision AS avg_latency_ms_7d
+FROM "LiteLLM_SpendLogs"
+WHERE "startTime" >= NOW() - INTERVAL '7 days'
+  AND (
+      model LIKE '%x570%'
+      OR model LIKE '%gx10%'
+      OR model_group LIKE 'x570-%'
+      OR model_group LIKE 'gx10-%'
+  )
+GROUP BY 1
+"""
 
 
 def reset_telemetry_caches() -> None:
@@ -40,6 +94,8 @@ def reset_telemetry_caches() -> None:
     _openrouter_spend_cache["fetched_at"] = 0.0
     _backend_health_cache["data"] = None
     _backend_health_cache["fetched_at"] = 0.0
+    _local_backend_usage_cache["data"] = None
+    _local_backend_usage_cache["fetched_at"] = 0.0
 
 
 def is_local_model(model: str) -> bool:
@@ -88,6 +144,187 @@ def resolve_monthly_budget_usd(now_utc: datetime | None = None) -> float:
     if now.year == 2026 and now.month == 12:
         return 15.0
     return 10.0
+
+
+def default_local_pool_usage() -> dict[str, dict[str, int]]:
+    """Build an empty persistent dispatch-origin counter map for x570 and gx10."""
+    return {host: {origin: 0 for origin in LOCAL_POOL_ORIGINS} for host in LOCAL_POOL_HOSTS}
+
+
+def ensure_local_pool_usage(stats: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """Ensure ``stats['local_pool_usage']`` has normalized per-host dispatch origin counters."""
+    raw = stats.get("local_pool_usage")
+    if not isinstance(raw, dict):
+        raw = default_local_pool_usage()
+        stats["local_pool_usage"] = raw
+    for host in LOCAL_POOL_HOSTS:
+        bucket = raw.get(host)
+        if not isinstance(bucket, dict):
+            raw[host] = {origin: 0 for origin in LOCAL_POOL_ORIGINS}
+        else:
+            for origin in LOCAL_POOL_ORIGINS:
+                val = bucket.get(origin)
+                if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                    bucket[origin] = 0
+    return raw
+
+
+def record_local_backend_dispatch(stats: dict[str, Any], *, host: str, origin: str) -> None:
+    """Increment persistent Valkey-backed dispatch origin counter for a local inference host."""
+    if host not in LOCAL_POOL_HOSTS or origin not in LOCAL_POOL_ORIGINS:
+        return
+    usage = ensure_local_pool_usage(stats)
+    usage[host][origin] += 1
+
+
+def direct_local_host_for_model(model: str) -> str | None:
+    """Return 'x570' or 'gx10' for direct single-host / local-llm-vl targets, else None."""
+    cleaned = model.strip()
+    if cleaned.startswith("x570-"):
+        return "x570"
+    if cleaned.startswith("gx10-") or cleaned == "local-llm-vl":
+        return "gx10"
+    return None
+
+
+def origin_for_sticky_reason(reason: str) -> str:
+    """Map a StickyQfnRouter route reason into a persistent dispatch origin bucket."""
+    if reason in ("primary", "pinned"):
+        return "pooled"
+    if reason == "overflow":
+        return "overflow"
+    if reason.startswith("hass_"):
+        return "hass"
+    return "failover"
+
+
+def _empty_backend_window() -> dict[str, Any]:
+    return {
+        "calls": 0,
+        "errors": 0,
+        "error_rate_pct": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "avg_latency_ms": 0.0,
+    }
+
+
+def _empty_local_backend_usage(*, available: bool = False) -> dict[str, Any]:
+    return {
+        "available": available,
+        "x570_24h": _empty_backend_window(),
+        "gx10_24h": _empty_backend_window(),
+        "x570_7d": _empty_backend_window(),
+        "gx10_7d": _empty_backend_window(),
+        "total_calls_24h": 0,
+        "total_calls_7d": 0,
+        "x570_pct_24h": 0.0,
+        "gx10_pct_24h": 0.0,
+        "x570_pct_7d": 0.0,
+        "gx10_pct_7d": 0.0,
+    }
+
+
+def _build_backend_window(
+    *,
+    calls: int,
+    errors: int,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cached_tokens: int,
+    avg_latency_ms: float,
+) -> dict[str, Any]:
+    calls_i = max(0, int(calls))
+    errors_i = max(0, int(errors))
+    prompt_i = max(0, int(prompt_tokens))
+    comp_i = max(0, int(completion_tokens))
+    cached_i = max(0, int(cached_tokens))
+    err_pct = round((errors_i / calls_i) * 100.0, 1) if calls_i > 0 else 0.0
+    cache_pct = round(min(100.0, (cached_i / prompt_i) * 100.0), 1) if prompt_i > 0 else 0.0
+    return {
+        "calls": calls_i,
+        "errors": errors_i,
+        "error_rate_pct": err_pct,
+        "prompt_tokens": prompt_i,
+        "completion_tokens": comp_i,
+        "cached_tokens": cached_i,
+        "cache_hit_pct": cache_pct,
+        "avg_latency_ms": round(max(0.0, float(avg_latency_ms)), 1),
+    }
+
+
+async def get_local_backend_usage_from_db(
+    database_url: str | None = None,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Query 24h and 7d per-host (x570 vs gx10) usage from LiteLLM_SpendLogs (fail-open, 60s TTL)."""
+    url = (database_url if database_url is not None else os.getenv("DATABASE_URL") or "").strip()
+    if not url:
+        return _empty_local_backend_usage(available=False)
+
+    now = time.monotonic()
+    cached = _local_backend_usage_cache["data"]
+    if (
+        not force_refresh
+        and cached is not None
+        and (now - _local_backend_usage_cache["fetched_at"] < LOCAL_BACKEND_USAGE_CACHE_TTL)
+    ):
+        return dict(cached)
+
+    try:
+        conn = await asyncpg.connect(url, timeout=2.0)
+        try:
+            rows = await conn.fetch(_LOCAL_BACKEND_USAGE_SQL)
+        finally:
+            try:
+                await conn.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.debug("Local backend DB usage query failed (non-fatal): %s", type(exc).__name__)
+        if cached is not None:
+            return dict(cached)
+        return _empty_local_backend_usage(available=False)
+
+    result = _empty_local_backend_usage(available=True)
+    for row in rows:
+        host = row.get("host")
+        if host not in LOCAL_POOL_HOSTS:
+            continue
+        result[f"{host}_24h"] = _build_backend_window(
+            calls=row.get("calls_24h") or 0,
+            errors=row.get("errors_24h") or 0,
+            prompt_tokens=row.get("prompt_tokens_24h") or 0,
+            completion_tokens=row.get("completion_tokens_24h") or 0,
+            cached_tokens=row.get("cached_tokens_24h") or 0,
+            avg_latency_ms=row.get("avg_latency_ms_24h") or 0.0,
+        )
+        result[f"{host}_7d"] = _build_backend_window(
+            calls=row.get("calls_7d") or 0,
+            errors=row.get("errors_7d") or 0,
+            prompt_tokens=row.get("prompt_tokens_7d") or 0,
+            completion_tokens=row.get("completion_tokens_7d") or 0,
+            cached_tokens=row.get("cached_tokens_7d") or 0,
+            avg_latency_ms=row.get("avg_latency_ms_7d") or 0.0,
+        )
+
+    tot_24h = result["x570_24h"]["calls"] + result["gx10_24h"]["calls"]
+    tot_7d = result["x570_7d"]["calls"] + result["gx10_7d"]["calls"]
+    result["total_calls_24h"] = tot_24h
+    result["total_calls_7d"] = tot_7d
+    if tot_24h > 0:
+        result["x570_pct_24h"] = round((result["x570_24h"]["calls"] / tot_24h) * 100.0, 1)
+        result["gx10_pct_24h"] = round((result["gx10_24h"]["calls"] / tot_24h) * 100.0, 1)
+    if tot_7d > 0:
+        result["x570_pct_7d"] = round((result["x570_7d"]["calls"] / tot_7d) * 100.0, 1)
+        result["gx10_pct_7d"] = round((result["gx10_7d"]["calls"] / tot_7d) * 100.0, 1)
+
+    _local_backend_usage_cache["data"] = result
+    _local_backend_usage_cache["fetched_at"] = now
+    return dict(result)
 
 
 def default_switchyard_stats(routes: Sequence[str]) -> dict[str, Any]:
@@ -457,9 +694,17 @@ async def _probe_json_health(client: Any, url: str) -> tuple[bool, dict[str, Any
         return False, {}
 
 
-async def _probe_strata_slots(client: Any, base_url: str) -> list[dict[str, Any]]:
+async def _probe_strata_slots(
+    client: Any,
+    base_url: str,
+    *,
+    model_query: str | None = None,
+) -> list[dict[str, Any]]:
+    """Probe llama-server (with ?model=... fallback on HTTP 400) or Basalt /slots."""
     try:
         resp = await client.get(f"{base_url}/slots", timeout=2.0)
+        if resp.status_code == 400 and model_query:
+            resp = await client.get(f"{base_url}/slots?model={model_query}", timeout=2.0)
         if resp.status_code != 200:
             return []
         payload = resp.json()
@@ -469,17 +714,111 @@ async def _probe_strata_slots(client: Any, base_url: str) -> list[dict[str, Any]
         for item in payload:
             if not isinstance(item, Mapping):
                 continue
+            raw_tok_s = _as_non_negative_float(item.get("tok_s"))
             slots.append(
                 {
                     "id": item.get("id", 0),
                     "is_processing": bool(item.get("is_processing", False)),
                     "n_ctx": int(item.get("n_ctx", 0) or 0),
-                    "n_prompt_tokens": int(item.get("n_prompt_tokens", 0) or 0),
+                    "n_prompt_tokens": int(item.get("n_prompt_tokens") or item.get("prompt_tokens") or 0),
+                    "n_prompt_tokens_cache": int(item.get("n_prompt_tokens_cache") or item.get("reused") or 0),
+                    "tok_s": round(raw_tok_s, 1) if raw_tok_s is not None else None,
                 }
             )
         return slots
     except Exception:
         return []
+
+
+def _parse_cli_flag(args: Sequence[Any], flag: str) -> str | None:
+    """Return the string argument immediately following ``flag`` in a CLI args list."""
+    for idx, token in enumerate(args[:-1]):
+        if token == flag and isinstance(args[idx + 1], str) and args[idx + 1].strip():
+            return str(args[idx + 1]).strip()
+    return None
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+async def _probe_models_metadata(client: Any, base_url: str) -> dict[str, Any]:
+    """Probe /v1/models on llama-server router mode or Basalt for true loaded state and metadata."""
+    ok, payload = await _probe_json_health(client, f"{base_url}/v1/models")
+    if not ok:
+        return {}
+    raw_data = payload.get("data")
+    if not isinstance(raw_data, list):
+        return {}
+    entries = [item for item in raw_data if isinstance(item, Mapping)]
+    if not entries:
+        return {}
+
+    chosen = entries[0]
+    for entry in entries:
+        st = entry.get("status")
+        if isinstance(st, Mapping) and str(st.get("value") or "").strip().lower() == "loaded":
+            chosen = entry
+            break
+
+    status_obj = chosen.get("status")
+    status_val: str | None = None
+    args: Sequence[Any] = ()
+    if isinstance(status_obj, Mapping):
+        raw_st = str(status_obj.get("value") or "").strip().lower()
+        status_val = raw_st or None
+        raw_args = status_obj.get("args")
+        if isinstance(raw_args, list):
+            args = raw_args
+
+    meta_obj = chosen.get("meta")
+    basalt_obj = chosen.get("basalt")
+    max_ctx = (
+        _parse_positive_int(chosen.get("context_length"))
+        or (_parse_positive_int(meta_obj.get("n_ctx")) if isinstance(meta_obj, Mapping) else None)
+        or _parse_positive_int(_parse_cli_flag(args, "--ctx-size"))
+    )
+    kv_format: str | None = None
+    if isinstance(basalt_obj, Mapping) and isinstance(basalt_obj.get("kv"), str) and basalt_obj["kv"].strip():
+        kv_format = basalt_obj["kv"].strip()
+    else:
+        kv_format = _parse_cli_flag(args, "--cache-type-k")
+
+    total_slots = (
+        _parse_positive_int(basalt_obj.get("slots")) if isinstance(basalt_obj, Mapping) else None
+    ) or _parse_positive_int(_parse_cli_flag(args, "--parallel"))
+    model_path = _parse_cli_flag(args, "--model")
+    model_label = Path(model_path).stem if model_path else None
+    model_id = str(chosen.get("id") or "").strip() or None
+
+    return {
+        "model_id": model_id,
+        "status_value": status_val,
+        "max_context": max_ctx,
+        "kv_format": kv_format,
+        "total_slots": total_slots,
+        "model_label": model_label,
+    }
+
+
+async def _probe_x570_props(client: Any, base_url: str, model_id: str) -> dict[str, Any]:
+    """Probe llama-server /props?model=... to extract human model filename stem and total_slots."""
+    ok, payload = await _probe_json_health(client, f"{base_url}/props?model={model_id}")
+    if not ok:
+        return {}
+    raw_path = payload.get("model_path")
+    model_label = Path(raw_path).stem if isinstance(raw_path, str) and raw_path.strip() else None
+    total_slots = _parse_positive_int(payload.get("total_slots"))
+    return {
+        "model_label": model_label,
+        "total_slots": total_slots,
+    }
 
 
 def _is_engine_loaded(ok: bool, payload: Mapping[str, Any]) -> bool:
@@ -498,14 +837,54 @@ def _is_engine_loaded(ok: bool, payload: Mapping[str, Any]) -> bool:
     return True
 
 
-def _format_engine_detail(payload: Mapping[str, Any], *, fallback: str = "") -> str:
+def _resolve_backend_state(
+    health_ok: bool,
+    health_payload: Mapping[str, Any],
+    models_status_value: str | None,
+) -> tuple[bool, str]:
+    """Return ``(loaded, status)`` where status is 'online', 'unloaded', 'loading', or 'offline'."""
+    if not health_ok:
+        return False, "offline"
+    if models_status_value in ("unloaded", "loading"):
+        return False, models_status_value
+    if models_status_value == "loaded":
+        return True, "online"
+    if health_payload.get("loading") is True:
+        return False, "loading"
+    if _is_engine_loaded(health_ok, health_payload):
+        return True, "online"
+    return False, "unloaded"
+
+
+def _format_context_label(max_ctx: int | None) -> str:
+    """Format a context window token count as '1M ctx' (exact MiB >= 1048576) or '{n}k ctx'."""
+    if not isinstance(max_ctx, int) or max_ctx <= 0:
+        return ""
+    if max_ctx >= 1_048_576 and max_ctx % 1_048_576 == 0:
+        return f"{max_ctx // 1_048_576}M ctx"
+    return f"{max_ctx // 1024}k ctx"
+
+
+def _format_engine_detail(
+    payload: Mapping[str, Any],
+    *,
+    fallback: str = "",
+    max_context: int | None = None,
+    kv_format: str | None = None,
+) -> str:
     parts: list[str] = []
     service = payload.get("service") or payload.get("engine")
     if isinstance(service, str) and service.strip():
         parts.append(service.strip())
-    max_ctx = payload.get("max_context")
-    if isinstance(max_ctx, int) and max_ctx > 0:
-        parts.append(f"{max_ctx // 1024}k ctx")
+    elif fallback:
+        parts.append(fallback)
+    ctx_val = _parse_positive_int(payload.get("max_context")) or _parse_positive_int(max_context)
+    ctx_label = _format_context_label(ctx_val)
+    if ctx_label:
+        if kv_format:
+            parts.append(f"{ctx_label} ({kv_format} KV)")
+        else:
+            parts.append(ctx_label)
     return " · ".join(parts) if parts else fallback
 
 
@@ -537,7 +916,7 @@ async def probe_backend_health(
     free_base = strip_v1_suffix(endpoints["freellmapi"])
     hindsight_base = strip_v1_suffix(endpoints["hindsight"])
 
-    health_results, x570_slots = await asyncio.gather(
+    health_results, x570_models, gx10_models, gx10_slots_raw = await asyncio.gather(
         asyncio.gather(
             _probe_json_health(llama_client, f"{x570_base}/health"),
             _probe_json_health(llama_client, f"{gx10_base}/health"),
@@ -547,7 +926,9 @@ async def probe_backend_health(
             _probe_json_health(http_client, f"{free_base}/"),
             _probe_json_health(http_client, f"{hindsight_base}/health"),
         ),
-        _probe_strata_slots(llama_client, x570_base),
+        _probe_models_metadata(llama_client, x570_base),
+        _probe_models_metadata(llama_client, gx10_base),
+        _probe_strata_slots(llama_client, gx10_base),
     )
     (
         (x570_ok, x570_payload),
@@ -559,22 +940,85 @@ async def probe_backend_health(
         (hindsight_ok, hindsight_payload),
     ) = health_results
 
-    x570_ready = _is_engine_loaded(x570_ok, x570_payload)
-    gx10_ready = _is_engine_loaded(gx10_ok, gx10_payload)
+    x570_ready, x570_status = _resolve_backend_state(x570_ok, x570_payload, x570_models.get("status_value"))
+    gx10_ready, gx10_status = _resolve_backend_state(gx10_ok, gx10_payload, gx10_models.get("status_value"))
+
+    x570_model_id = str(x570_models.get("model_id") or "x570-llm")
+    if x570_ready:
+        x570_slots, x570_props = await asyncio.gather(
+            _probe_strata_slots(llama_client, x570_base, model_query=x570_model_id),
+            _probe_x570_props(llama_client, x570_base, x570_model_id),
+        )
+    else:
+        x570_slots, x570_props = [], {}
+
+    gx10_slots = gx10_slots_raw if gx10_ready else []
+
+    x570_slot_ctx = _parse_positive_int(x570_slots[0]["n_ctx"]) if x570_slots else None
+    gx10_slot_ctx = _parse_positive_int(gx10_slots[0]["n_ctx"]) if gx10_slots else None
+    x570_max_ctx = (
+        _parse_positive_int(x570_payload.get("max_context")) or x570_models.get("max_context") or x570_slot_ctx
+    )
+    gx10_max_ctx = (
+        _parse_positive_int(gx10_payload.get("max_context")) or gx10_models.get("max_context") or gx10_slot_ctx
+    )
+
+    x570_label = (
+        x570_props.get("model_label")
+        or x570_models.get("model_label")
+        or (os.getenv("X570_LLM_MODEL_LABEL") or "").strip()
+        or DEFAULT_X570_MODEL_LABEL
+    )
+    gx10_label = (
+        gx10_models.get("model_label") or (os.getenv("GX10_LLM_MODEL_LABEL") or "").strip() or DEFAULT_GX10_MODEL_LABEL
+    )
+
+    x570_kv = x570_models.get("kv_format")
+    gx10_kv = gx10_models.get("kv_format")
+
+    x570_live_slots: int | None = (
+        len(x570_slots)
+        if x570_ready and x570_slots
+        else (x570_props.get("total_slots") or x570_models.get("total_slots"))
+        if x570_ready
+        else 0
+    )
+    gx10_live_slots: int | None = (
+        len(gx10_slots) if gx10_ready and gx10_slots else gx10_models.get("total_slots") if gx10_ready else 0
+    )
 
     result: dict[str, Any] = {
         "x570_llm": {
             "online": x570_ready,
-            "port": extract_port_label(x570_base, ":8087"),
-            "detail": _format_engine_detail(x570_payload, fallback="llama-server"),
-            "slots": x570_slots,
             "loaded": x570_ready,
+            "status": x570_status,
+            "port": extract_port_label(x570_base, ":8087"),
+            "detail": _format_engine_detail(
+                x570_payload, fallback="llama-server", max_context=x570_max_ctx, kv_format=x570_kv
+            ),
+            "model_label": x570_label,
+            "active_model_id": x570_model_id,
+            "max_context": x570_max_ctx,
+            "context_label": _format_context_label(x570_max_ctx),
+            "kv_format": x570_kv,
+            "slots": x570_slots,
+            "live_slots": x570_live_slots,
         },
         "gx10_llm": {
             "online": gx10_ready,
-            "port": extract_port_label(gx10_base, "192.168.0.31:8080"),
-            "detail": _format_engine_detail(gx10_payload, fallback="basalt"),
             "loaded": gx10_ready,
+            "status": gx10_status,
+            "port": extract_port_label(gx10_base, "192.168.0.31:8080"),
+            "detail": _format_engine_detail(
+                gx10_payload, fallback="basalt", max_context=gx10_max_ctx, kv_format=gx10_kv
+            ),
+            "model_label": gx10_label,
+            "active_model_id": str(gx10_models.get("model_id") or "gx10-llm"),
+            "max_context": gx10_max_ctx,
+            "context_label": _format_context_label(gx10_max_ctx),
+            "kv_format": gx10_kv,
+            "slots": gx10_slots,
+            "live_slots": gx10_live_slots,
         },
         "local_embed": {
             "online": embed_ok,
@@ -615,23 +1059,26 @@ def build_health_groups(
 ) -> list[dict[str, Any]]:
     """Build grouped System Health Map rows for rendering and polling updates."""
 
-    def _entry(key: str, default_port: str, default_detail: str) -> tuple[bool, str, str]:
+    def _entry(key: str, default_port: str, default_detail: str) -> tuple[bool, str, str, str]:
         info = backend_health.get(key)
         if isinstance(info, Mapping):
+            online = bool(info.get("online", False))
+            status = str(info.get("status") or ("online" if online else "offline"))
             return (
-                bool(info.get("online", False)),
+                online,
                 str(info.get("port") or default_port),
                 str(info.get("detail") or default_detail),
+                status,
             )
-        return False, default_port, default_detail
+        return False, default_port, default_detail, "offline"
 
-    x570_ok, x570_port, x570_detail = _entry("x570_llm", ":8087", "llama-server")
-    gx10_ok, gx10_port, gx10_detail = _entry("gx10_llm", "192.168.0.31:8080", "basalt")
-    embed_ok, embed_port, embed_detail = _entry("local_embed", ":8083", "llama-router")
-    clf_ok, clf_port, clf_detail = _entry("local_classifier", ":8086", "system-one")
-    stt_ok, stt_port, stt_detail = _entry("local_stt", ":8084", "whisper")
-    free_ok, free_port, free_detail = _entry("freellmapi", ":3015", "free overflow")
-    hs_ok, hs_port, hs_detail = _entry("hindsight", ":8888", "memory API")
+    x570_ok, x570_port, x570_detail, x570_status = _entry("x570_llm", ":8087", "llama-server")
+    gx10_ok, gx10_port, gx10_detail, gx10_status = _entry("gx10_llm", "192.168.0.31:8080", "basalt")
+    embed_ok, embed_port, embed_detail, _ = _entry("local_embed", ":8083", "llama-router")
+    clf_ok, clf_port, clf_detail, _ = _entry("local_classifier", ":8086", "system-one")
+    stt_ok, stt_port, stt_detail, _ = _entry("local_stt", ":8084", "whisper")
+    free_ok, free_port, free_detail, _ = _entry("freellmapi", ":3015", "free overflow")
+    hs_ok, hs_port, hs_detail, _ = _entry("hindsight", ":8888", "memory API")
 
     return [
         {
@@ -676,6 +1123,7 @@ def build_health_groups(
                     "port": x570_port,
                     "detail": x570_detail,
                     "online": x570_ok,
+                    "status": x570_status,
                 },
                 {
                     "id": "gx10-llm-status",
@@ -683,6 +1131,7 @@ def build_health_groups(
                     "port": gx10_port,
                     "detail": gx10_detail,
                     "online": gx10_ok,
+                    "status": gx10_status,
                 },
                 {
                     "id": "llama-server-status",

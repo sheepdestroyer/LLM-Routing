@@ -101,23 +101,30 @@ def test_router_graceful_shutdown_bounds_sigterm_stop():
 
     # Langfuse web/worker drain longer than the 10s default and expose no
     # shutdown-timeout knob; StopTimeout= is the template-side mitigation.
-    # All three long-draining units also override Fedora's 45s
-    # TimeoutStopFailureMode=abort drop-in so planned stops never dump core.
+    # Every container template overrides Fedora's 45s TimeoutStopFailureMode=abort
+    # drop-in so planned pod stops/restarts never dump podman/conmon core.
+    for container in sorted(QUADLETS.glob("*.container")):
+        text = container.read_text()
+        assert "TimeoutStopSec=90s" in text, container.name
+        assert "TimeoutStopFailureMode=terminate" in text, container.name
+
     for name in (
         "llm-routing-router.container",
+        "llm-routing-litellm.container",
         "llm-routing-langfuse-web.container",
         "llm-routing-langfuse-worker.container",
     ):
         text = (QUADLETS / name).read_text()
         assert "StopTimeout=30" in text, name
-        assert "TimeoutStopSec=90s" in text, name
-        assert "TimeoutStopFailureMode=terminate" in text, name
 
     pod = (QUADLETS / "llm-routing.pod").read_text()
     assert "ExitPolicy=continue" in pod
 
     postgres = (QUADLETS / "llm-routing-postgres.container").read_text()
+    assert "StartLimitIntervalSec=0" in postgres
+    assert "Volume=DATA_ROOT_PLACEHOLDER/postgres-data:/var/lib/postgresql:Z" in postgres
     assert "RestartSec=2s" in postgres
+    assert "TimeoutStopFailureMode=terminate" in postgres
 
     script = (ROOT / "start-stack.sh").read_text()
     assert 'systemctl --user reset-failed "$owner_unit" "${QUADLET_NAMESPACE}-*.service"' in script

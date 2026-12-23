@@ -22,9 +22,13 @@
 
 <div class="route-list">
     {% for r in sy_routes %}
-    <div class="route-row">
+    {% set is_optin = r.route in ('route/plan-execute', 'route/free-overflow') %}
+    <div class="route-row{% if is_optin and r.total == 0 %} route-row-optin{% endif %}">
         <div class="route-row-head">
-            <code class="route-name">{{ r.route }}</code>
+            <span class="route-name-wrap">
+                <code class="route-name">{{ r.route }}</code>
+                {% if is_optin %}<span class="chip chip-optin">opt-in</span>{% endif %}
+            </span>
             <span class="route-counts">
                 <span class="text-emerald">{{ r.local }} local</span>
                 <span class="sep">·</span>

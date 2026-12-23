@@ -375,11 +375,12 @@ async def test_probe_backend_health_and_health_groups():
     res1 = await probe_backend_health(lambda: mock_llama, lambda: mock_http, endpoints=endpoints)
     assert res1["x570_llm"]["online"] is True
     assert res1["x570_llm"]["loaded"] is True
-    assert res1["x570_llm"]["detail"] == "llama-server"
+    assert res1["x570_llm"]["detail"] == "llama-server · 256k ctx"
     assert len(res1["x570_llm"]["slots"]) == 1
     assert res1["gx10_llm"]["online"] is True
     assert res1["gx10_llm"]["loaded"] is True
     assert res1["gx10_llm"]["port"] == "192.168.0.31:8080"
+    assert len(res1["gx10_llm"]["slots"]) == 1
     assert res1["local_stt"]["detail"] == "parakeet-tdt"
     assert res1["freellmapi"]["online"] is True
     assert res1["hindsight"]["detail"] == "healthy"
@@ -629,3 +630,402 @@ async def test_main_valkey_switchyard_sync_client_label_and_backfill_activity():
         assert rm.stats["recent_activity"][-1]["served_model"] == "meta/muse-ember-1.1"
     finally:
         rm.stats = orig_stats
+
+
+@pytest.mark.asyncio
+async def test_local_pool_usage_db_stats_slots_models_and_gpu_lease_states():
+    from router.dashboard_telemetry import (
+        _format_context_label,
+        _parse_cli_flag,
+        _parse_positive_int,
+        _probe_models_metadata,
+        _probe_x570_props,
+        _resolve_backend_state,
+        default_local_pool_usage,
+        direct_local_host_for_model,
+        ensure_local_pool_usage,
+        get_local_backend_usage_from_db,
+        origin_for_sticky_reason,
+        record_local_backend_dispatch,
+    )
+
+    # 1. Local pool dispatch origin helpers + corruption recovery
+    st: dict = {}
+    u = ensure_local_pool_usage(st)
+    assert u == default_local_pool_usage()
+    corrupt = {"local_pool_usage": {"x570": "bad", "gx10": {"direct": True, "pooled": -1, "overflow": 3}}}
+    fixed = ensure_local_pool_usage(corrupt)
+    assert fixed["x570"]["direct"] == 0
+    assert fixed["gx10"]["direct"] == 0
+    assert fixed["gx10"]["pooled"] == 0
+    assert fixed["gx10"]["overflow"] == 3
+
+    record_local_backend_dispatch(st, host="invalid", origin="direct")
+    record_local_backend_dispatch(st, host="x570", origin="invalid")
+    record_local_backend_dispatch(st, host="x570", origin="pooled")
+    record_local_backend_dispatch(st, host="gx10", origin="overflow")
+    assert st["local_pool_usage"]["x570"]["pooled"] == 1
+    assert st["local_pool_usage"]["gx10"]["overflow"] == 1
+
+    assert direct_local_host_for_model("x570-llm") == "x570"
+    assert direct_local_host_for_model("gx10-llm-vl") == "gx10"
+    assert direct_local_host_for_model("local-llm-vl") == "gx10"
+    assert direct_local_host_for_model("openrouter-auto") is None
+
+    assert origin_for_sticky_reason("primary") == "pooled"
+    assert origin_for_sticky_reason("pinned") == "pooled"
+    assert origin_for_sticky_reason("overflow") == "overflow"
+    assert origin_for_sticky_reason("hass_primary") == "hass"
+    assert origin_for_sticky_reason("failover_cooldown") == "failover"
+
+    # 2. DB usage stats: missing URL, success + 60s cache + zero calls + unknown host + error/stale + close error
+    with patch.dict(os.environ, {"DATABASE_URL": ""}):
+        empty_db = await get_local_backend_usage_from_db()
+        assert empty_db["available"] is False
+
+    fake_conn = AsyncMock()
+    fake_conn.fetch.return_value = [
+        {"host": "other", "calls_24h": 5, "calls_7d": 5},
+        {
+            "host": "x570",
+            "calls_24h": 150,
+            "errors_24h": 3,
+            "prompt_tokens_24h": 1_000_000,
+            "completion_tokens_24h": 50_000,
+            "cached_tokens_24h": 920_000,
+            "avg_latency_ms_24h": 8500.0,
+            "calls_7d": 750,
+            "errors_7d": 6,
+            "prompt_tokens_7d": 5_000_000,
+            "completion_tokens_7d": 250_000,
+            "cached_tokens_7d": 4_500_000,
+            "avg_latency_ms_7d": 9100.0,
+        },
+        {
+            "host": "gx10",
+            "calls_24h": 50,
+            "errors_24h": 0,
+            "prompt_tokens_24h": 500_000,
+            "completion_tokens_24h": 25_000,
+            "cached_tokens_24h": 450_000,
+            "avg_latency_ms_24h": 42000.0,
+            "calls_7d": 250,
+            "errors_7d": 5,
+            "prompt_tokens_7d": 2_000_000,
+            "completion_tokens_7d": 100_000,
+            "cached_tokens_7d": 1_800_000,
+            "avg_latency_ms_7d": 45000.0,
+        },
+    ]
+    with patch("router.dashboard_telemetry.asyncpg.connect", new=AsyncMock(return_value=fake_conn)) as mock_conn:
+        db1 = await get_local_backend_usage_from_db("postgresql://test/postgres")
+        assert db1["available"] is True
+        assert db1["total_calls_24h"] == 200
+        assert db1["x570_pct_24h"] == 75.0
+        assert db1["gx10_pct_24h"] == 25.0
+        assert db1["x570_24h"]["cache_hit_pct"] == 92.0
+        assert db1["x570_24h"]["error_rate_pct"] == 2.0
+        assert db1["total_calls_7d"] == 1000
+        assert mock_conn.await_count == 1
+
+        # Cache hit
+        db2 = await get_local_backend_usage_from_db("postgresql://test/postgres")
+        assert db2["total_calls_24h"] == 200
+        assert mock_conn.await_count == 1
+
+        # Zero-row DB query (covers tot_24h == 0 / tot_7d == 0 branches) + close exception
+        fake_conn.fetch.return_value = []
+        fake_conn.close.side_effect = RuntimeError("close err")
+        db_zero = await get_local_backend_usage_from_db("postgresql://test/postgres", force_refresh=True)
+        assert db_zero["available"] is True
+        assert db_zero["total_calls_24h"] == 0
+        assert db_zero["x570_pct_24h"] == 0.0
+
+    # Failure with warm cache returns stale cache
+    with patch("router.dashboard_telemetry.asyncpg.connect", new=AsyncMock(side_effect=RuntimeError("pg down"))):
+        db_stale = await get_local_backend_usage_from_db("postgresql://test/postgres", force_refresh=True)
+        assert db_stale["available"] is True
+
+    # Failure with empty cache returns unavailable
+    reset_telemetry_caches()
+    with patch("router.dashboard_telemetry.asyncpg.connect", new=AsyncMock(side_effect=RuntimeError("pg down"))):
+        db_fail = await get_local_backend_usage_from_db("postgresql://test/postgres")
+        assert db_fail["available"] is False
+
+    # 3. Formatting, CLI flag, positive int, backend state helpers
+    assert _parse_cli_flag(["--ctx-size", "1048576", "--parallel"], "--ctx-size") == "1048576"
+    assert _parse_cli_flag(["--parallel"], "--parallel") is None
+    assert _parse_positive_int(True) is None
+    assert _parse_positive_int("bad") is None
+    assert _parse_positive_int(0) is None
+    assert _parse_positive_int("1048576") == 1048576
+
+    assert _format_context_label(None) == ""
+    assert _format_context_label(0) == ""
+    assert _format_context_label(1_048_576) == "1M ctx"
+    assert _format_context_label(524_288) == "512k ctx"
+    assert _format_engine_detail({}, fallback="") == ""
+    assert (
+        _format_engine_detail({"service": "basalt"}, max_context=1_048_576, kv_format="int8")
+        == "basalt · 1M ctx (int8 KV)"
+    )
+
+    assert _resolve_backend_state(False, {}, None) == (False, "offline")
+    assert _resolve_backend_state(True, {"status": "ok"}, "unloaded") == (False, "unloaded")
+    assert _resolve_backend_state(True, {"status": "ok"}, "loading") == (False, "loading")
+    assert _resolve_backend_state(True, {"status": "ok"}, "loaded") == (True, "online")
+    assert _resolve_backend_state(True, {"loading": True, "loaded": False}, None) == (False, "loading")
+    assert _resolve_backend_state(True, {"loaded": False}, None) == (False, "unloaded")
+    assert _resolve_backend_state(True, {"status": "ok"}, None) == (True, "online")
+
+    # 4. _probe_strata_slots HTTP 400 -> ?model=... retry + Basalt fields + _probe_models_metadata + _probe_x570_props
+    mock_client = AsyncMock()
+
+    async def fake_slots_get(url: str, timeout: float = 2.0):
+        if url == "http://127.0.0.1:8087/slots":
+            return MagicMock(status_code=400)
+        if url == "http://127.0.0.1:8087/slots?model=x570-llm":
+            return MagicMock(
+                status_code=200,
+                json=lambda: [
+                    {
+                        "id": 0,
+                        "is_processing": True,
+                        "n_ctx": 1_048_576,
+                        "prompt_tokens": 4200,
+                        "reused": 3800,
+                        "tok_s": 64.44,
+                    }
+                ],
+            )
+        return MagicMock(status_code=404)
+
+    mock_client.get.side_effect = fake_slots_get
+    retried_slots = await _probe_strata_slots(mock_client, "http://127.0.0.1:8087", model_query="x570-llm")
+    assert len(retried_slots) == 1
+    assert retried_slots[0]["n_prompt_tokens"] == 4200
+    assert retried_slots[0]["n_prompt_tokens_cache"] == 3800
+    assert retried_slots[0]["tok_s"] == 64.4
+
+    # _probe_models_metadata edge cases
+    mock_client.get.side_effect = None
+    mock_client.get.return_value = MagicMock(status_code=503)
+    assert await _probe_models_metadata(mock_client, "http://127.0.0.1:8087") == {}
+    mock_client.get.return_value = MagicMock(status_code=200, json=lambda: {"data": "not-list"})
+    assert await _probe_models_metadata(mock_client, "http://127.0.0.1:8087") == {}
+    mock_client.get.return_value = MagicMock(status_code=200, json=lambda: {"data": ["not-dict"]})
+    assert await _probe_models_metadata(mock_client, "http://127.0.0.1:8087") == {}
+    mock_client.get.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "data": [
+                {"id": "x570-llm", "status": {"value": "unloaded"}},
+                {
+                    "id": "x570-llm-gpu0",
+                    "status": {
+                        "value": "loaded",
+                        "args": [
+                            "--ctx-size",
+                            "1048576",
+                            "--cache-type-k",
+                            "q8_0",
+                            "--parallel",
+                            "4",
+                            "--model",
+                            "/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+                        ],
+                    },
+                },
+            ]
+        },
+    )
+    meta_x570 = await _probe_models_metadata(mock_client, "http://127.0.0.1:8087")
+    assert meta_x570["model_id"] == "x570-llm-gpu0"
+    assert meta_x570["status_value"] == "loaded"
+    assert meta_x570["max_context"] == 1_048_576
+    assert meta_x570["kv_format"] == "q8_0"
+    assert meta_x570["total_slots"] == 4
+    assert meta_x570["model_label"] == "Muse-Glimmer-1.5-30B-UD-Q4_K_XL"
+
+    # Non-mapping status + Basalt kv/slots
+    mock_client.get.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "data": [
+                {
+                    "id": "gx10-llm",
+                    "status": "plain",
+                    "meta": {"n_ctx": 1_048_576},
+                    "basalt": {"kv": "int8", "slots": 8},
+                }
+            ]
+        },
+    )
+    meta_gx10 = await _probe_models_metadata(mock_client, "http://192.168.0.31:8080")
+    assert meta_gx10["kv_format"] == "int8"
+    assert meta_gx10["total_slots"] == 8
+    assert meta_gx10["status_value"] is None
+
+    # _probe_x570_props error + success
+    mock_client.get.return_value = MagicMock(status_code=503)
+    assert await _probe_x570_props(mock_client, "http://127.0.0.1:8087", "x570-llm") == {}
+    mock_client.get.return_value = MagicMock(
+        status_code=200,
+        json=lambda: {"model_path": "/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", "total_slots": 8},
+    )
+    props = await _probe_x570_props(mock_client, "http://127.0.0.1:8087", "x570-llm")
+    assert props == {"model_label": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL", "total_slots": 8}
+
+    # 5. Full probe_backend_health when x570 is unloaded (RomM GPU lease) and gx10 is loaded at 1M ctx
+    reset_telemetry_caches()
+    mock_llama = AsyncMock()
+    mock_http = AsyncMock()
+
+    async def fake_romm_llama(url: str, timeout: float = 2.0):
+        if url == "http://127.0.0.1:8087/health":
+            return MagicMock(status_code=200, json=lambda: {"status": "ok"})
+        if url == "http://127.0.0.1:8087/v1/models":
+            return MagicMock(
+                status_code=200, json=lambda: {"data": [{"id": "x570-llm", "status": {"value": "unloaded"}}]}
+            )
+        if url == "http://192.168.0.31:8080/health":
+            return MagicMock(
+                status_code=200, json=lambda: {"service": "basalt", "max_context": 1_048_576, "loaded": True}
+            )
+        if url == "http://192.168.0.31:8080/v1/models":
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "data": [
+                        {
+                            "id": "gx10-llm",
+                            "status": {"value": "loaded"},
+                            "context_length": 1_048_576,
+                            "basalt": {"kv": "int8", "slots": 8},
+                        }
+                    ]
+                },
+            )
+        if url == "http://192.168.0.31:8080/slots":
+            return MagicMock(
+                status_code=200,
+                json=lambda: [
+                    {"id": 0, "is_processing": True, "n_ctx": 1_048_576, "prompt_tokens": 500, "tok_s": 55.2}
+                ],
+            )
+        return MagicMock(status_code=200, json=lambda: {"status": "ok"})
+
+    mock_llama.get.side_effect = fake_romm_llama
+    mock_http.get.return_value = MagicMock(status_code=200, json=lambda: {"status": "ok"})
+    endpoints = {
+        "x570_llm": "http://127.0.0.1:8087",
+        "gx10_llm": "http://192.168.0.31:8080",
+        "local_embed": "http://127.0.0.1:8083",
+        "local_classifier": "http://127.0.0.1:8086/v1",
+        "local_stt": "http://127.0.0.1:8084/v1",
+        "freellmapi": "http://127.0.0.1:3015/v1",
+        "hindsight": "http://127.0.0.1:8888",
+    }
+    res_romm = await probe_backend_health(lambda: mock_llama, lambda: mock_http, endpoints=endpoints)
+    assert res_romm["x570_llm"]["online"] is False
+    assert res_romm["x570_llm"]["loaded"] is False
+    assert res_romm["x570_llm"]["status"] == "unloaded"
+    assert res_romm["x570_llm"]["live_slots"] == 0
+    assert res_romm["x570_llm"]["slots"] == []
+    assert res_romm["gx10_llm"]["online"] is True
+    assert res_romm["gx10_llm"]["context_label"] == "1M ctx"
+    assert res_romm["gx10_llm"]["detail"] == "basalt · 1M ctx (int8 KV)"
+    assert res_romm["gx10_llm"]["live_slots"] == 1
+    assert res_romm["gx10_llm"]["slots"][0]["tok_s"] == 55.2
+
+    # Verify Jinja partials render cleanly for unloaded/loading/online/opt-in states
+    import router.main as rm
+
+    rendered_pool = rm.templates.get_template("partials/local_pool.html").render(
+        {
+            "data": {
+                "local_pool": {
+                    "enabled": True,
+                    "primary_max_slots": 4,
+                    "sticky_ttl_seconds": 1800,
+                    "hass_primary": "x570",
+                    "db_usage": {
+                        "available": True,
+                        "total_calls_24h": 100,
+                        "total_calls_7d": 500,
+                        "x570_pct_24h": 70.0,
+                        "gx10_pct_24h": 30.0,
+                        "x570_pct_7d": 75.0,
+                        "gx10_pct_7d": 25.0,
+                    },
+                    "hosts": [
+                        {
+                            "host": "x570",
+                            "model": "x570-llm",
+                            "model_label": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL",
+                            "detail": "llama-server · 1M ctx (q8_0 KV)",
+                            "port": ":8087",
+                            "online": False,
+                            "status": "unloaded",
+                            "inflight": 0,
+                            "max_slots": 0,
+                            "configured_max_slots": 4,
+                            "active_pins": 0,
+                            "cooldown_remaining_s": 0,
+                            "usage_24h": {"calls": 70, "errors": 1, "error_rate_pct": 1.4},
+                            "usage_7d": {"calls": 375, "errors": 2, "error_rate_pct": 0.5},
+                            "origins": {"direct": 10, "pooled": 60, "overflow": 0, "failover": 0, "hass": 0},
+                            "slots": [],
+                        },
+                        {
+                            "host": "gx10",
+                            "model": "gx10-llm",
+                            "model_label": "Mistral-5-Nano-95B-A7B-MXFP4",
+                            "detail": "basalt · 1M ctx (int8 KV)",
+                            "port": "192.168.0.31:8080",
+                            "online": True,
+                            "status": "online",
+                            "inflight": 1,
+                            "max_slots": 8,
+                            "configured_max_slots": 8,
+                            "active_pins": 1,
+                            "cooldown_remaining_s": 0,
+                            "usage_24h": {"calls": 30, "errors": 0, "error_rate_pct": 0.0},
+                            "usage_7d": {"calls": 125, "errors": 0, "error_rate_pct": 0.0},
+                            "origins": {"direct": 5, "pooled": 0, "overflow": 15, "failover": 10, "hass": 0},
+                            "slots": [
+                                {"id": 0, "is_processing": True, "n_prompt_tokens": 2048, "tok_s": 55.2},
+                            ],
+                        },
+                    ],
+                    "metrics": {},
+                }
+            }
+        }
+    )
+    assert "Unloaded (GPU Lease)" in rendered_pool
+    assert "Muse-Glimmer-1.5-30B-UD-Q4_K_XL" in rendered_pool
+    assert "55.2 tok/s" in rendered_pool
+    assert "24h Host Split" in rendered_pool
+
+    rendered_sy = rm.templates.get_template("partials/switchyard_routes.html").render(
+        {
+            "data": {
+                "switchyard": {
+                    "routes": [
+                        {
+                            "route": "route/plan-execute",
+                            "total": 0,
+                            "local": 0,
+                            "escalated": 0,
+                            "lan_only": 0,
+                            "local_pct": 0.0,
+                            "escalated_pct": 0.0,
+                        }
+                    ],
+                    "recent_decisions": [],
+                }
+            }
+        }
+    )
+    assert "opt-in" in rendered_sy

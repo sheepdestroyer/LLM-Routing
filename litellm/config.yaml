@@ -62,6 +62,14 @@ litellm_settings:
   # free-cloud-auto: strictly free overflow — fall back to local-llm, NEVER paid OpenRouter.
   - free-cloud-auto:
     - local-llm
+  # openrouter routes: resilient cloud -> local-llm fallback when OpenRouter is unavailable/rate-limited/budget-capped.
+  - openrouter-auto:
+    - local-llm
+  - openrouter-muse-ember:
+    - local-llm
+  - openrouter-auto-code:
+    - openrouter-auto
+    - local-llm
 
 # ================================================================================
 # MINIMAL SAFETY-NET BOOTSTRAP MODEL LIST
@@ -91,7 +99,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
     # Deployment-level cooldown override: tolerate one failure so the retry policy below gets
     # a real second attempt, then cool down briefly and let the peer LAN host (gx10-llm) answer.
@@ -118,7 +126,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
     allowed_fails_policy:
       InternalServerErrorAllowedFails: 1
@@ -144,7 +152,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
     allowed_fails_policy:
       InternalServerErrorAllowedFails: 1
@@ -169,7 +177,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
 
 - litellm_params:
@@ -189,7 +197,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
 
 - litellm_params:
@@ -209,7 +217,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
 
 # --- Direct GX10 single-host endpoints (Mistral 5 Nano on Basalt, no cross-host fallback) ---
@@ -231,7 +239,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
 
 - litellm_params:
@@ -252,7 +260,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
 
 - litellm_params:
@@ -273,7 +281,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
 
 # --- Pooled LAN HASS (x570 primary + GX10 failover) & Vision (GX10 primary + x570 failover) ---
@@ -294,7 +302,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
     allowed_fails_policy:
       InternalServerErrorAllowedFails: 1
@@ -322,7 +330,7 @@ model_list:
     supports_function_calling: true
     mode: chat
     max_tokens: 262144
-    max_input_tokens: 262144
+    max_input_tokens: 1048576
     is_public_model_group: true
     allowed_fails_policy:
       InternalServerErrorAllowedFails: 1

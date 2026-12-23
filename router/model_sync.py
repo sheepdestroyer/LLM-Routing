@@ -344,7 +344,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -365,7 +365,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -385,7 +385,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -406,7 +406,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -427,7 +427,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -450,7 +450,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -477,7 +477,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -498,7 +498,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -519,7 +519,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -540,7 +540,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -563,7 +563,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 262144,
+                    "max_input_tokens": 1048576,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,

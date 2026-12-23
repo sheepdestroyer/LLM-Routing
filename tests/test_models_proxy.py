@@ -166,7 +166,7 @@ async def test_proxy_models_invalid_json():
 
 
 def test_litellm_config_local_model_context_limits():
-    """Verify local models in litellm/config.yaml have correct context limits (262144)."""
+    """Verify local models in litellm/config.yaml have 1M max_input_tokens and 256K max_tokens."""
     import yaml
     from pathlib import Path
 
@@ -178,6 +178,8 @@ def test_litellm_config_local_model_context_limits():
 
     for name in (
         "local-llm",
+        "local-llm-x570",
+        "local-llm-gx10",
         "local-llm-hass",
         "local-llm-vl",
         "x570-llm",
@@ -189,7 +191,7 @@ def test_litellm_config_local_model_context_limits():
     ):
         assert name in models_by_name
         assert models_by_name[name]["model_info"]["max_tokens"] == 262144
-        assert models_by_name[name]["model_info"]["max_input_tokens"] == 262144
+        assert models_by_name[name]["model_info"]["max_input_tokens"] == 1048576
         assert models_by_name[name]["model_info"]["supports_vision"] is True
 
     assert "local-classifier" in models_by_name

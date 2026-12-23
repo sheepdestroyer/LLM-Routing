@@ -537,7 +537,7 @@ def test_context_limits_and_litellm_fallback_contracts():
         "gx10-llm-hass",
         "gx10-llm-vl",
     ):
-        assert rm.ROUTER_CONTEXT_LIMITS[model] == 262144
+        assert rm.ROUTER_CONTEXT_LIMITS[model] == 1048576
 
     config = yaml.safe_load((Path(__file__).resolve().parents[1] / "litellm/config.yaml").read_text())
     fallbacks = {name: targets for entry in config["litellm_settings"]["fallbacks"] for name, targets in entry.items()}
@@ -880,3 +880,90 @@ async def test_chat_pool_gx10_primary_metadata_and_pin_isolation(monkeypatch):
         ][0]
         == "x570"
     )
+
+
+@pytest.mark.asyncio
+async def test_live_slot_cap_romm_unload_and_runtime_spillover_override(monkeypatch):
+    """Dynamic live_slots cap handles RomM full unload (0 slots) and single-GPU presets, plus runtime override."""
+    from router.sticky_qfn import parse_primary_max_slots
+
+    assert parse_primary_max_slots(None) is None
+    assert parse_primary_max_slots(True) is None
+    assert parse_primary_max_slots(0) is None
+    assert parse_primary_max_slots(17) is None
+    assert parse_primary_max_slots(1) == 1
+    assert parse_primary_max_slots(8) == 8
+    assert parse_primary_max_slots("") is None
+    assert parse_primary_max_slots("   ") is None
+    assert parse_primary_max_slots("bad") is None
+    assert parse_primary_max_slots("4") == 4
+    assert parse_primary_max_slots("99") is None
+    assert parse_primary_max_slots(["4"]) is None
+
+    qfn = StickyQfnRouter()
+    monkeypatch.delenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", raising=False)
+    monkeypatch.delenv("LOCAL_QWEN_PRIMARY_MAX_SLOTS", raising=False)
+
+    # Unknown host ignored; live slots update & clear cleanly
+    qfn.set_host_live_slots("unknown", 2)
+    assert qfn.get_host_live_slots("unknown") is None
+    assert qfn.effective_max_slots("x570") == 8
+
+    # Runtime override validation & reset
+    assert qfn.set_primary_max_slots_override(2) == 2
+    assert qfn.primary_max_slots() == 2
+    assert qfn.effective_max_slots("x570") == 2
+    with pytest.raises(ValueError, match="primary_max_slots must be"):
+        qfn.set_primary_max_slots_override(0)
+    assert qfn.set_primary_max_slots_override(None) == 8
+    assert qfn.primary_max_slots() == 8
+
+    # Single-GPU preset (e.g. 2 live slots on x570) clamps effective_max_slots to min(8, 2) = 2
+    qfn.set_host_live_slots("x570", 2)
+    qfn.set_host_live_slots("gx10", 8)
+    assert qfn.effective_max_slots("x570") == 2
+    rel1 = qfn.acquire("x570")
+    rel2 = qfn.acquire("x570")
+    try:
+        dec_over = await qfn.select_chat_route(None, "s-single-gpu")
+        assert dec_over.primary_host == "gx10"
+        assert dec_over.reason == "overflow"
+    finally:
+        rel1()
+        rel2()
+
+    # RomM GPU lease full unload (live_slots = 0 on x570) immediately routes unpinned, pinned, and HASS to gx10
+    await qfn.set_pin(None, "chat", "s-pinned-x570", "x570")
+    qfn.set_host_live_slots("x570", 0)
+    dec_unpinned = await qfn.select_chat_route(None, "s-new-during-romm")
+    assert dec_unpinned.primary_host == "gx10"
+    assert dec_unpinned.reason == "failover_cooldown"
+
+    dec_pinned = await qfn.select_chat_route(None, "s-pinned-x570")
+    assert dec_pinned.primary_host == "gx10"
+    assert dec_pinned.reason == "failover_cooldown"
+
+    dec_hass = qfn.select_hass_route()
+    assert dec_hass.primary_host == "gx10"
+    assert dec_hass.reason == "hass_failover"
+
+    # When x570 is full and gx10 has 0 live slots (offline/loading), stay on primary x570 rather than dead peer
+    qfn.set_host_live_slots("x570", 1)
+    qfn.set_host_live_slots("gx10", 0)
+    rel_x = qfn.acquire("x570")
+    try:
+        dec_stay = await qfn.select_chat_route(None, "s-gx10-offline")
+        assert dec_stay.primary_host == "x570"
+        assert dec_stay.reason == "primary"
+    finally:
+        rel_x()
+
+    snap = qfn.dashboard_snapshot()
+    assert snap["primary_max_slots"] == 8
+    by_host = {h["host"]: h for h in snap["hosts"]}
+    assert by_host["x570"]["max_slots"] == 1
+    assert by_host["x570"]["configured_max_slots"] == 8
+    assert by_host["x570"]["live_slots"] == 1
+    assert by_host["gx10"]["max_slots"] == 0
+    qfn.reset()
+    assert qfn.get_host_live_slots("x570") is None

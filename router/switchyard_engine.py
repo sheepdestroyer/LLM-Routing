@@ -22,6 +22,15 @@ SWITCHYARD_ROUTES: tuple[str, ...] = (
     "route/auto",
     "route/free-overflow",
 )
+LAN_AUTO_ROUTE = "route/lan-auto"
+LAN_RATCHET_ROUTE_PREFIX = "lan:"
+PLAN_EXECUTE_STEPPED_DOWN_PREFIX = "stepped_down:"
+PLAN_EXECUTE_REESCALATED_PREFIX = "re_escalated:"
+
+DEFAULT_X570_LLM_AAII_SCORE = 31.0
+DEFAULT_GX10_LLM_AAII_SCORE = 33.0
+DEFAULT_SWITCHYARD_LOCAL_TIER_MIN_AAII_GAP = 5.0
+_FOUR_TIER_LOCAL_BAND_WIDTH = 0.20
 
 _TRUTHY_STRINGS = frozenset({"1", "true", "yes"})
 _FALSY_STRINGS = frozenset({"0", "false", "no", "off"})
@@ -136,6 +145,32 @@ def resolve_pareto_config_from_env() -> dict[str, float]:
     return {
         "local_coding_score": local_score,
         "min_coding_score": min_coding_score,
+    }
+
+
+def resolve_local_capability_config() -> dict[str, Any]:
+    """Resolve AAII capability scores for x570 vs gx10 and the Option 7A 4-tier activation gate."""
+    x570_parsed = _parse_optional_float(os.getenv("X570_LLM_AAII_SCORE"))
+    gx10_parsed = _parse_optional_float(os.getenv("GX10_LLM_AAII_SCORE"))
+    gap_parsed = _parse_optional_float(os.getenv("SWITCHYARD_LOCAL_TIER_MIN_AAII_GAP"))
+    x570_score = (
+        round(x570_parsed, 2) if x570_parsed is not None and x570_parsed >= 0.0 else DEFAULT_X570_LLM_AAII_SCORE
+    )
+    gx10_score = (
+        round(gx10_parsed, 2) if gx10_parsed is not None and gx10_parsed >= 0.0 else DEFAULT_GX10_LLM_AAII_SCORE
+    )
+    min_gap = (
+        round(gap_parsed, 2)
+        if gap_parsed is not None and gap_parsed > 0.0
+        else DEFAULT_SWITCHYARD_LOCAL_TIER_MIN_AAII_GAP
+    )
+    local_gap = round(gx10_score - x570_score, 2)
+    return {
+        "x570_aaii_score": x570_score,
+        "gx10_aaii_score": gx10_score,
+        "min_aaii_gap": min_gap,
+        "local_aaii_gap": local_gap,
+        "four_tier_active": local_gap >= min_gap,
     }
 
 
@@ -559,6 +594,14 @@ timeout_ms = 5000
 id = "local-llm"
 llm_client = "litellm"
 
+[targets.local_x570]
+id = "local-llm-x570"
+llm_client = "litellm"
+
+[targets.local_gx10]
+id = "local-llm-gx10"
+llm_client = "litellm"
+
 [targets.capable]
 id = "{resolved_capable}"
 llm_client = "litellm"
@@ -603,6 +646,25 @@ efficient_target = "efficient"
 picker = "capable_first"
 confidence_threshold = 0.5
 recent_turn_window = 3
+
+[routes.plan_execute.pool]
+targets = ["efficient", "auto_capable", "capable"]
+positions = {positions_toml}
+
+[routes.plan_execute.tool_semantics]
+new = {new_tools_toml}
+
+[routes.lan_auto]
+id = "{LAN_AUTO_ROUTE}"
+type = "stage_router"
+capable_target = "local_gx10"
+efficient_target = "local_x570"
+picker = "efficient_first"
+confidence_threshold = 0.5
+recent_turn_window = 3
+
+[routes.lan_auto.tool_semantics]
+new = {new_tools_toml}
 
 [routes.auto]
 id = "route/auto"
@@ -1137,6 +1199,20 @@ class SwitchyardEngine:
             return snap
         return None
 
+    @staticmethod
+    def _is_valid_ratchet_pin(route: str, model: str) -> bool:
+        cleaned = model.strip()
+        if not cleaned:
+            return False
+        if route.startswith(LAN_RATCHET_ROUTE_PREFIX):
+            return cleaned == "local-llm-gx10"
+        if route == "route/plan-execute":
+            if cleaned.startswith(PLAN_EXECUTE_STEPPED_DOWN_PREFIX):
+                return bool(cleaned[len(PLAN_EXECUTE_STEPPED_DOWN_PREFIX) :])
+            if cleaned.startswith(PLAN_EXECUTE_REESCALATED_PREFIX):
+                return is_escalated_target(cleaned[len(PLAN_EXECUTE_REESCALATED_PREFIX) :])
+        return is_escalated_target(cleaned)
+
     async def _lookup_ratchet_pin(self, route: str, session_id: str) -> str | None:
         if self._ratchet_ttl_seconds <= 0:
             return None
@@ -1150,14 +1226,14 @@ class SwitchyardEngine:
         except Exception as exc:
             logger.warning("Switchyard ratchet lookup failed for route=%s (%s); continuing", route, exc)
             return None
-        if isinstance(remote, str) and is_escalated_target(remote):
+        if isinstance(remote, str) and self._is_valid_ratchet_pin(route, remote):
             cleaned = remote.strip()
             self._set_local_ratchet_pin(route, session_id, cleaned)
             return cleaned
         return None
 
     async def _latch_ratchet_pin(self, route: str, session_id: str, model: str) -> None:
-        if self._ratchet_ttl_seconds <= 0 or not is_escalated_target(model):
+        if self._ratchet_ttl_seconds <= 0 or not self._is_valid_ratchet_pin(route, model):
             return
         cleaned = model.strip()
         self._set_local_ratchet_pin(route, session_id, cleaned)
@@ -1224,14 +1300,68 @@ class SwitchyardEngine:
         evidence: dict[str, Any],
         outcome_id: str,
         fallbacks: tuple[str, ...],
+        capable_score: float | None = None,
     ) -> SwitchyardDecision:
-        """Apply route/auto initial Tier-1 mapping, monotonic ratchet, and Option 2B cache guard."""
-        if (
-            route == "route/auto"
-            and evidence.get("source") == "decision_classifier"
-            and evidence.get("verdict") == "capable"
-        ):
-            selected = self._resolved_auto_capable_target
+        """Apply plan-execute step-down latch, route/auto Tier-1/4-tier mapping, monotonic ratchet, and Option 2B."""
+        if route == "route/plan-execute" and locked_model is not None:
+            if locked_model.startswith(PLAN_EXECUTE_STEPPED_DOWN_PREFIX):
+                stepped_model = locked_model[len(PLAN_EXECUTE_STEPPED_DOWN_PREFIX) :]
+                if is_hard_escalation(evidence):
+                    target_cap = self._resolved_capable_target
+                    await self._latch_ratchet_pin(route, clean_sid, f"{PLAN_EXECUTE_REESCALATED_PREFIX}{target_cap}")
+                    return SwitchyardDecision(
+                        route=route,
+                        selected_model=target_cap,
+                        algorithm="plan_execute_re_escalate",
+                        evidence={
+                            **evidence,
+                            "re_escalated_from": stepped_model,
+                            "re_escalated_to": target_cap,
+                        },
+                        outcome_id=outcome_id,
+                        fallback_models=("local-llm",),
+                    )
+                await self._latch_ratchet_pin(route, clean_sid, locked_model)
+                return SwitchyardDecision(
+                    route=route,
+                    selected_model=stepped_model,
+                    algorithm="plan_execute_latch",
+                    evidence={
+                        **evidence,
+                        "source": "plan_execute_step_down_latch",
+                        "latched_model": stepped_model,
+                        "proposed_model": selected,
+                    },
+                    outcome_id=outcome_id,
+                    fallback_models=("local-llm",),
+                )
+            proposed_plan_rank = self._tier_rank(selected)
+            if locked_rank >= 2 and proposed_plan_rank < locked_rank and not is_hard_escalation(evidence):
+                await self._latch_ratchet_pin(route, clean_sid, f"{PLAN_EXECUTE_STEPPED_DOWN_PREFIX}{selected}")
+                return SwitchyardDecision(
+                    route=route,
+                    selected_model=selected,
+                    algorithm="plan_execute_step_down",
+                    evidence={
+                        **evidence,
+                        "stepped_down_from": locked_model,
+                        "stepped_down_to": selected,
+                    },
+                    outcome_id=outcome_id,
+                    fallback_models=fallbacks,
+                )
+
+        if route == "route/auto" and evidence.get("source") == "decision_classifier":
+            if evidence.get("verdict") == "capable":
+                selected = self._resolved_auto_capable_target
+            elif resolve_local_capability_config()["four_tier_active"] and capable_score is not None:
+                band_low = max(0.0, self.auto_base_threshold - _FOUR_TIER_LOCAL_BAND_WIDTH)
+                if capable_score >= band_low:
+                    selected = "local-llm-gx10"
+                    evidence = {**evidence, "local_tier_band": "gx10", "capable_score": capable_score}
+                else:
+                    selected = "local-llm-x570"
+                    evidence = {**evidence, "local_tier_band": "x570", "capable_score": capable_score}
 
         proposed_rank = self._tier_rank(selected)
         if locked_model is not None:
@@ -1289,6 +1419,108 @@ class SwitchyardEngine:
             fallback_models=fallbacks,
         )
 
+    async def _decide_lan_only(
+        self,
+        route: str,
+        body: Mapping[str, Any],
+        *,
+        clean_sid: str,
+    ) -> SwitchyardDecision:
+        """Strictly-LAN 2-tier escalation (local-llm-x570 -> local-llm-gx10) with zero cloud egress."""
+        lan_route_key = f"{LAN_RATCHET_ROUTE_PREFIX}{route}"
+        if clean_sid:
+            locked_lan = await self._lookup_ratchet_pin(lan_route_key, clean_sid)
+            if locked_lan == "local-llm-gx10":
+                return SwitchyardDecision(
+                    route=route,
+                    selected_model="local-llm-gx10",
+                    algorithm="lan_session_ratchet",
+                    evidence={"source": "lan_session_ratchet", "locked_model": "local-llm-gx10"},
+                    outcome_id="",
+                    lan_only=True,
+                    fallback_models=("x570-llm",),
+                )
+
+        try:
+            algo = self._get_algorithms().get(LAN_AUTO_ROUTE)
+            if algo is None:
+                return SwitchyardDecision(
+                    route=route,
+                    selected_model="local-llm-x570",
+                    algorithm="lan_privacy_guard",
+                    evidence={"source": "lan_only_override"},
+                    outcome_id="",
+                    lan_only=True,
+                    fallback_models=("gx10-llm",),
+                )
+
+            ir_request = normalize_openai_messages(body, self._translator)
+            target_map = algo.target_models()
+            run_headers = {"x-switchyard-session-id": clean_sid} if clean_sid else None
+            stream = algo.run_stream(ir_request, headers=run_headers, task_id=clean_sid or None)
+
+            while True:
+                try:
+                    step = await anext(stream)
+                except StopAsyncIteration:
+                    break
+
+                if isinstance(step, Step.CallDecision):
+                    await step.call.fail(RuntimeError("lan_only forbids external decision calls"))
+                    continue
+
+                if isinstance(step, Step.CallModel):
+                    raw_models = list(step.call.models)
+                    primary_key = str(raw_models[0]) if raw_models else "local_x570"
+                    resolved = self._resolve_target_model(target_map, primary_key)
+                    selected = resolved if resolved in ("local-llm-x570", "local-llm-gx10") else "local-llm-x570"
+                    evidence: dict[str, Any] = {"source": "call_model", "lan_only_route": LAN_AUTO_ROUTE}
+                    outcome_id = ""
+                elif isinstance(step, Step.Done):
+                    outcome = step.outcome
+                    raw_ids = list(outcome.selected_model_ids or ["local_x570"])
+                    resolved = self._resolve_target_model(target_map, str(raw_ids[0]))
+                    selected = resolved if resolved in ("local-llm-x570", "local-llm-gx10") else "local-llm-x570"
+                    meta = outcome.metadata
+                    evidence = {**dict(meta.evidence), "lan_only_route": LAN_AUTO_ROUTE}
+                    outcome_id = str(meta.outcome_id)
+                else:
+                    continue
+
+                if selected == "local-llm-gx10":
+                    if clean_sid:
+                        await self._latch_ratchet_pin(lan_route_key, clean_sid, "local-llm-gx10")
+                    return SwitchyardDecision(
+                        route=route,
+                        selected_model="local-llm-gx10",
+                        algorithm="lan_stage_router",
+                        evidence=evidence,
+                        outcome_id=outcome_id,
+                        lan_only=True,
+                        fallback_models=("x570-llm",),
+                    )
+                return SwitchyardDecision(
+                    route=route,
+                    selected_model="local-llm-x570",
+                    algorithm="lan_stage_router",
+                    evidence=evidence,
+                    outcome_id=outcome_id,
+                    lan_only=True,
+                    fallback_models=("gx10-llm",),
+                )
+        except Exception as exc:
+            logger.warning("LAN stage router failed for route=%s (%s); failing closed to local-llm-x570", route, exc)
+
+        return SwitchyardDecision(
+            route=route,
+            selected_model="local-llm-x570",
+            algorithm="lan_privacy_guard",
+            evidence={"source": "lan_only_override"},
+            outcome_id="",
+            lan_only=True,
+            fallback_models=("gx10-llm",),
+        )
+
     async def decide(
         self,
         route: str,
@@ -1299,34 +1531,41 @@ class SwitchyardEngine:
         decision_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     ) -> SwitchyardDecision:
         """Select a target model for route, enforcing fail-closed LAN privacy first."""
-        if is_lan_only_request(headers, body):
-            return SwitchyardDecision(
-                route=route,
-                selected_model="local-llm",
-                algorithm="lan_privacy_guard",
-                evidence={"source": "lan_only_override"},
-                outcome_id="",
-                lan_only=True,
-                fallback_models=("gx10-llm",),
-            )
-
         clean_sid = session_id.strip() if isinstance(session_id, str) else ""
+        if is_lan_only_request(headers, body):
+            return await self._decide_lan_only(route, body, clean_sid=clean_sid)
+
         locked_model: str | None = None
         locked_rank = 0
         if clean_sid and route in SWITCHYARD_ROUTES:
             locked_model = await self._lookup_ratchet_pin(route, clean_sid)
             if locked_model is not None:
-                locked_rank = self._tier_rank(locked_model)
-                if locked_rank >= route_max_tier_rank(route):
-                    return SwitchyardDecision(
-                        route=route,
-                        selected_model=locked_model,
-                        algorithm="session_ratchet",
-                        evidence={"source": "session_escalation_ratchet", "locked_model": locked_model},
-                        outcome_id="",
-                        lan_only=False,
-                        fallback_models=("local-llm",),
-                    )
+                if route == "route/plan-execute":
+                    if locked_model.startswith(PLAN_EXECUTE_REESCALATED_PREFIX):
+                        pinned_capable = locked_model[len(PLAN_EXECUTE_REESCALATED_PREFIX) :]
+                        return SwitchyardDecision(
+                            route=route,
+                            selected_model=pinned_capable,
+                            algorithm="session_ratchet",
+                            evidence={"source": "session_escalation_ratchet", "locked_model": pinned_capable},
+                            outcome_id="",
+                            lan_only=False,
+                            fallback_models=("local-llm",),
+                        )
+                    if not locked_model.startswith(PLAN_EXECUTE_STEPPED_DOWN_PREFIX):
+                        locked_rank = self._tier_rank(locked_model)
+                else:
+                    locked_rank = self._tier_rank(locked_model)
+                    if locked_rank >= route_max_tier_rank(route):
+                        return SwitchyardDecision(
+                            route=route,
+                            selected_model=locked_model,
+                            algorithm="session_ratchet",
+                            evidence={"source": "session_escalation_ratchet", "locked_model": locked_model},
+                            outcome_id="",
+                            lan_only=False,
+                            fallback_models=("local-llm",),
+                        )
 
         try:
             algorithms = self._get_algorithms()
@@ -1343,6 +1582,7 @@ class SwitchyardEngine:
             target_map = algo.target_models()
             run_headers = {"x-switchyard-session-id": clean_sid} if clean_sid else None
             stream = algo.run_stream(ir_request, headers=run_headers, task_id=session_id)
+            last_capable_score: float | None = None
 
             while True:
                 try:
@@ -1356,6 +1596,7 @@ class SwitchyardEngine:
                     else:
                         try:
                             decision_payload = await decision_fn(dict(step.call.request))
+                            last_capable_score = extract_capable_score(decision_payload.get("answers") or {})
 
                             async def _deliver(val: dict[str, Any] = decision_payload) -> dict[str, Any]:
                                 return val
@@ -1380,6 +1621,7 @@ class SwitchyardEngine:
                         evidence={"source": "call_model"},
                         outcome_id="",
                         fallbacks=fallbacks,
+                        capable_score=last_capable_score,
                     )
 
                 if isinstance(step, Step.Done):
@@ -1398,6 +1640,7 @@ class SwitchyardEngine:
                         evidence=dict(meta.evidence),
                         outcome_id=str(meta.outcome_id),
                         fallbacks=fallbacks,
+                        capable_score=last_capable_score,
                     )
 
             return SwitchyardDecision(

@@ -89,4 +89,5 @@ def test_retired_models_removed_from_router_context_limits():
         "openrouter-deepseek-flash-latest",
     ):
         assert retired not in ROUTER_CONTEXT_LIMITS
-    assert ROUTER_CONTEXT_LIMITS["local-llm"] == DEFAULT_ROUTER_CONTEXT_LIMIT
+    assert ROUTER_CONTEXT_LIMITS["local-llm"] == 1048576
+    assert DEFAULT_ROUTER_CONTEXT_LIMIT == 262144

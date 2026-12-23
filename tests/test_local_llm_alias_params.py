@@ -66,6 +66,8 @@ def _check(
     assert not (FORBIDDEN_LEGACY_KEYS & set(params)), (name, set(params) & FORBIDDEN_LEGACY_KEYS)
     assert params["request_timeout"] == timeout, name
     assert deployment["model_info"]["supports_reasoning"] is supports_reasoning, name
+    assert deployment["model_info"]["max_input_tokens"] == 1048576, name
+    assert deployment["model_info"]["max_tokens"] == 262144, name
 
 
 def test_profiles():
