@@ -2,12 +2,12 @@
 
 Host-wide rules live in `~/AGENTS.md` (`E1`–`LOG6`, sudoless user `boy`). This file states `LLM-Routing`-specific conventions only.
 
-## NotebookLM Companion Knowledge Base
+## Canonical Architecture & Operations References
 
-Query the dedicated NotebookLM notebook (`LLM-Routing-KB`, alias `llm-triage-gateway`, URL: `https://notebooklm.google.com/notebook/826cbd87-7969-4b0e-a38e-5517b5ab7d28`) via MCP `notebook_query` before architectural changes to:
-- FastAPI triage router, NVIDIA NeMo Switchyard (`route/*`, `/v1/decisions`), and `X-Lan-Only` privacy isolation
-- LiteLLM proxy, PostgreSQL dynamic model sync (`router/model_sync.py`), and `local-llm*` pooling (`x570-llm` + `gx10-llm`)
-- Langfuse v4 OTEL observability, ClickHouse, Valkey, MinIO, Pareto guardrails, Raven trajectory scoring, and the Control Center `/dashboard` (`router/dashboard_telemetry.py`)
+Consult these local canonical references before architectural changes to the FastAPI triage router, NVIDIA NeMo Switchyard (`route/*`, `/v1/decisions`, Option 7A `route/lan-auto`), LiteLLM proxy, PostgreSQL dynamic model sync (`router/model_sync.py`), `local-llm*` pooling (`x570-llm` + `gx10-llm`), Langfuse v4 OTEL observability, Pareto guardrails, Raven trajectory scoring, or the Control Center `/dashboard` (`router/dashboard_telemetry.py`):
+- `~/doc/manuals/LLM-Routing.md` — full gateway architecture, Quadlet/secret deployment, Switchyard policies, Sticky QFN, and observability specification
+- `~/doc/manuals/llm-stack-evaluation.md` — empirical evaluation handoff, promotion gates, AA v5.1 Pareto methodology, and spillover sweep results
+- `~/wiki/entities/llm-routing.md` — living operational summary and current production state
 
 ## Git, Testing & CI Gate
 
