@@ -407,7 +407,7 @@ spec:
       value: warn
     - name: LANGFUSE_MIGRATION_V4_WRITE_MODE
       value: dual
-    image: langfuse/langfuse:4.101.0
+    image: langfuse/langfuse:4.103.0
     livenessProbe:
       exec:
         command:
@@ -471,7 +471,7 @@ spec:
       value: warn
     - name: LANGFUSE_MIGRATION_V4_WRITE_MODE
       value: dual
-    image: langfuse/langfuse-worker:4.101.0
+    image: langfuse/langfuse-worker:4.103.0
     livenessProbe:
       exec:
         command:
