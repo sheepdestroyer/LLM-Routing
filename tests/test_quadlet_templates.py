@@ -644,6 +644,61 @@ def test_langfuse_otel_and_retired_agy_mounts():
     assert "RestartSec=5s" in langfuse_web
 
 
+def test_langfuse_containers_wrap_stderr_with_log_priority_splitter():
+    # Node ExperimentalWarning / Datadog diagnostics / Next.js ">4MB" notices go
+    # to stderr, which conmon logs as P3 ERROR. Wrap web+worker (prod and dev
+    # render from the same templates) with log-priority-splitter like postgres;
+    # the shared host file must use lowercase :ro,z (LOG5 / SEL3), never :ro,Z.
+    splitter_volume = (
+        "Volume=HOME_PLACEHOLDER/prod/infra/bin/log-priority-splitter.sh:/usr/local/bin/log-priority-splitter.sh:ro,z"
+    )
+    entrypoint = "Entrypoint=/usr/local/bin/log-priority-splitter.sh"
+
+    web = (QUADLETS / "llm-routing-langfuse-web.container").read_text()
+    assert splitter_volume in web
+    assert entrypoint in web
+    # Image Entrypoint=["dumb-init","--","./web/entrypoint.sh"] + Cmd preserved
+    # verbatim in Exec= (the splitter then execs dumb-init as its child).
+    web_exec = (
+        'Exec=dumb-init -- ./web/entrypoint.sh /bin/sh -c "if [ -n \\"$NEXT_PUBLIC_LANGFUSE_CLOUD_REGION\\" ]; '
+        'then exec node --import dd-trace/initialize.mjs ./web/server.js; else exec node ./web/server.js; fi"'
+    )
+    assert web_exec in web
+    assert ":ro,Z" not in next(
+        line for line in web.splitlines() if "log-priority-splitter.sh" in line and line.startswith("Volume=")
+    )
+
+    worker = (QUADLETS / "llm-routing-langfuse-worker.container").read_text()
+    assert splitter_volume in worker
+    assert entrypoint in worker
+    # Image Entrypoint=["dumb-init","--","./worker/entrypoint.sh"] +
+    # Cmd=["node","worker/dist/index.js"] preserved verbatim in Exec=.
+    assert "Exec=dumb-init -- ./worker/entrypoint.sh node worker/dist/index.js" in worker
+    assert ":ro,Z" not in next(
+        line for line in worker.splitlines() if "log-priority-splitter.sh" in line and line.startswith("Volume=")
+    )
+
+    # Legacy pod.yaml stays in lockstep (same pattern as postgres): command is
+    # the splitter, args are the image entrypoint+cmd, volume is read-only.
+    pod_yaml = (ROOT / "pod.yaml").read_text()
+    assert pod_yaml.count("    - /usr/local/bin/log-priority-splitter.sh\n") == 3
+    assert "    - dumb-init\n    - --\n    - ./web/entrypoint.sh\n" in pod_yaml
+    assert (
+        "    - dumb-init\n    - --\n    - ./worker/entrypoint.sh\n    - node\n    - worker/dist/index.js\n" in pod_yaml
+    )
+    assert (
+        "    - 'if [ -n \"$NEXT_PUBLIC_LANGFUSE_CLOUD_REGION\" ]; then exec node --import dd-trace/initialize.mjs ./web/server.js; else exec node ./web/server.js; fi'\n"
+        in pod_yaml
+    )
+    assert (
+        pod_yaml.count(
+            "    - mountPath: /usr/local/bin/log-priority-splitter.sh\n      name: log-priority-splitter\n      readOnly: true\n"
+        )
+        == 3
+    )
+    assert "      path: HOME_PLACEHOLDER/prod/infra/bin/log-priority-splitter.sh\n" in pod_yaml
+
+
 def test_pod_uses_host_systemd_resolved_dns():
     # containers.conf sets dns_servers = ["169.254.1.1", "1.1.1.1"] for pasta
     # namespaces, but Network=host pods have no pasta listener on 169.254.1.1.
