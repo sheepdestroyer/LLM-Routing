@@ -175,7 +175,7 @@ def test_verify_canonical_endpoints_explains_a_write_only_key(monkeypatch, capsy
     }
     assert module.test_langfuse_session_propagation(cfg) == (1, 2)
     out = capsys.readouterr().out
-    assert "Langfuse refused to list traces (HTTP 403): this key cannot read traces" in out
+    assert "Langfuse refused to list observations (HTTP 403): this key cannot read traces" in out
     assert "LANGFUSE_READ_PUBLIC_KEY/LANGFUSE_READ_SECRET_KEY" in out
     assert len(gets) == 1  # no 20 s of pointless polling
     assert not re.search(r"(pk|sk)-lf-ingest", out)

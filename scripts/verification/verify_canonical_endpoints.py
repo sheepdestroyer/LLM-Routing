@@ -554,32 +554,36 @@ def test_langfuse_session_propagation(cfg: dict) -> tuple[int, int]:
     # We need the full set to exclude them from the leak check below.
     session_trace_id = None
     step1_trace_ids = set()
-    events_only_mode = False
     read_denied = False
+    from_start_time = (
+        (datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
+    )
     _attempt = 0
     for _attempt in range(20):
         time.sleep(1)
         try:
+            obs_query = urllib.parse.urlencode(
+                {"fromStartTime": from_start_time, "fields": "core,basic,trace_context", "limit": "100"}
+            )
             resp = httpx.get(
-                f"{lf_base}/api/public/traces?page=1&limit=50&orderBy=timestamp.desc",
+                f"{lf_base}/api/public/v2/observations?{obs_query}",
                 auth=auth,
                 timeout=10,
             )
-            if resp.status_code == 404 and "events_only" in resp.text:
-                events_only_mode = True
-                break
             if resp.status_code == 403:
                 # A write-only (Ingestion) key: polling longer cannot help.
                 read_denied = True
                 break
             if resp.status_code != 200:
                 continue
-            traces = resp.json().get("data", [])
-            for t in traces:
-                if t.get("sessionId") == session_id and t.get("userId") == user_id:
-                    step1_trace_ids.add(t["id"])
-                    if session_trace_id is None:
-                        session_trace_id = t["id"]
+            observations = resp.json().get("data", [])
+            for o in observations:
+                if isinstance(o, dict) and o.get("sessionId") == session_id and o.get("userId") == user_id:
+                    tid = o.get("traceId")
+                    if tid:
+                        step1_trace_ids.add(tid)
+                        if session_trace_id is None:
+                            session_trace_id = tid
             if session_trace_id is not None:
                 # Session trace found; continue brief extra poll if needed then break
                 break
@@ -594,7 +598,7 @@ def test_langfuse_session_propagation(cfg: dict) -> tuple[int, int]:
         passed += check(
             "Trace has session+user",
             False,
-            "Langfuse refused to list traces (HTTP 403): this key cannot read traces; set "
+            "Langfuse refused to list observations (HTTP 403): this key cannot read traces; set "
             "LANGFUSE_READ_PUBLIC_KEY/LANGFUSE_READ_SECRET_KEY to a key that may (manual §9q)",
         )
         return passed, total
@@ -604,12 +608,6 @@ def test_langfuse_session_propagation(cfg: dict) -> tuple[int, int]:
             True,
             f"session={session_id[:12]} user={user_id} "
             f"(found after {_attempt + 1}s, {len(step1_trace_ids)} matching traces)",
-        )
-    elif events_only_mode:
-        passed += check(
-            "Trace has session+user",
-            True,
-            f"session={session_id[:12]} user={user_id} (Langfuse v4 events_only mode active)",
         )
     else:
         passed += check(
@@ -647,35 +645,44 @@ def test_langfuse_session_propagation(cfg: dict) -> tuple[int, int]:
     # Parsing timestamps avoids lexicographic pitfalls between Z/+00:00
     # suffixes and differing sub-second precision.
     step2_cutoff = datetime.datetime.fromtimestamp(step2_request_time - 2, tz=datetime.UTC)
-    step2_traces = []
+    step2_observations = []
     seen_step2_ids = set()
+    step2_query = urllib.parse.urlencode(
+        {
+            "fromStartTime": (step2_cutoff - datetime.timedelta(seconds=120)).isoformat().replace("+00:00", "Z"),
+            "fields": "core,basic,trace_context",
+            "limit": "100",
+        }
+    )
     for _attempt2 in range(10):
         time.sleep(1)
         try:
             resp2 = httpx.get(
-                f"{lf_base}/api/public/traces?page=1&limit=50&orderBy=timestamp.desc",
+                f"{lf_base}/api/public/v2/observations?{step2_query}",
                 auth=auth,
                 timeout=10,
             )
             if resp2.status_code != 200:
                 continue
-            all_traces = resp2.json().get("data", [])
-            # Accumulate step-2 traces across all polls — do NOT break early.
-            # Sibling traces may flush at different times; collecting across
+            all_observations = resp2.json().get("data", [])
+            # Accumulate step-2 observations across all polls — do NOT break early.
+            # Sibling observations may flush at different times; collecting across
             # the full 10s window ensures we don't miss a late-flushing leak.
-            for t in all_traces:
-                tid = t["id"]
-                if tid in seen_step2_ids or tid in step1_trace_ids:
+            for o in all_observations:
+                if not isinstance(o, dict):
                     continue
-                t_ts = t.get("timestamp", "")
-                if not t_ts:
+                tid = o.get("traceId")
+                if not tid or tid in seen_step2_ids or tid in step1_trace_ids:
+                    continue
+                o_ts = o.get("startTime", "")
+                if not o_ts:
                     continue
                 try:
                     # Normalize 'Z' suffix for fromisoformat (Python 3.11+ handles
                     # Z natively, but we support older Pythons).
-                    t_dt = datetime.datetime.fromisoformat(t_ts.replace("Z", "+00:00"))
-                    if t_dt > step2_cutoff:
-                        step2_traces.append(t)
+                    o_dt = datetime.datetime.fromisoformat(o_ts.replace("Z", "+00:00"))
+                    if o_dt > step2_cutoff:
+                        step2_observations.append(o)
                         seen_step2_ids.add(tid)
                 except ValueError:
                     pass
@@ -683,47 +690,42 @@ def test_langfuse_session_propagation(cfg: dict) -> tuple[int, int]:
             if not session_trace_id:
                 # Session trace was never found in step 1; leak check is inconclusive.
                 # Poll for remaining time, then break without a definitive answer.
-                if _attempt2 >= 5 and len(all_traces) > 0:
+                if _attempt2 >= 5 and len(all_observations) > 0:
                     break
         except Exception as e:
             if _attempt2 == 9:
-                print(f"  ⚠ trace poll error: {str(e)[:100]}")
+                print(f"  ⚠ observation poll error: {str(e)[:100]}")
             continue
 
     # Report leak test result
     # If session_trace_id was never found in step 1, the leak check is inconclusive.
     # We cannot distinguish between "no leak" and "session trace still unflushed."
     # Don't count this as a failure — just warn and move on.
-    if events_only_mode:
-        total += 1
-        passed += check("No session leak", True, "clean (Langfuse v4 events_only mode active)")
-        return passed, total
-
     if session_trace_id is None:
         print("  ⚠ No session leak — INCONCLUSIVE (session trace not found in step 1 polling)")
         return passed, total
 
     total += 1
-    if not step2_traces:
+    if not step2_observations:
         print("  ⚠ No session leak — INCONCLUSIVE (second request trace not flushed within 10s)")
         return passed, total
 
-    # Only check step 2 traces (filtered by timestamp and step1 exclusion)
-    leaked = any(t.get("sessionId") == session_id for t in step2_traces)
+    # Only check step 2 observations (filtered by timestamp and step1 exclusion)
+    leaked = any(o.get("sessionId") == session_id for o in step2_observations)
 
     if leaked:
         passed += check(
             "No session leak",
             False,
             f"Previous session leaked into no-session request! "
-            f"({len(step2_traces)} step-2 traces checked, "
+            f"({len(step2_observations)} step-2 traces checked, "
             f"{len(step1_trace_ids)} step-1 IDs excluded)",
         )
     else:
         passed += check(
             "No session leak",
             True,
-            f"{len(step2_traces)} step-2 traces clean ({len(step1_trace_ids)} step-1 IDs excluded)",
+            f"{len(step2_observations)} step-2 traces clean ({len(step1_trace_ids)} step-1 IDs excluded)",
         )
 
     return passed, total

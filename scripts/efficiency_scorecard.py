@@ -414,15 +414,18 @@ def fetch_openrouter_billed_costs(
     """
     cost_by_trace: dict[str, tuple[float, str | None]] = {}
     bounded_limit = max(1, min(100, limit))
+    cursor: str | None = None
     try:
-        for page in range(1, max_pages + 1):
-            params = {
+        for _page in range(max_pages):
+            params: dict[str, str] = {
                 "name": "openrouter_billed_cost_usd",
                 "fromTimestamp": from_timestamp,
+                "fields": "details,subject",
                 "limit": str(bounded_limit),
-                "page": str(page),
             }
-            url = f"{base_url.rstrip('/')}/api/public/scores?{urllib.parse.urlencode(params)}"
+            if cursor:
+                params["cursor"] = cursor
+            url = f"{base_url.rstrip('/')}/api/public/v3/scores?{urllib.parse.urlencode(params)}"
             req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth_b64}"})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
@@ -430,7 +433,14 @@ def fetch_openrouter_billed_costs(
             for item in items:
                 if not isinstance(item, Mapping):
                     continue
-                trace_id = str(item.get("traceId") or "").strip()
+                subject = item.get("subject")
+                trace_id = ""
+                if isinstance(subject, Mapping):
+                    candidate = subject.get("id") if subject.get("kind") == "trace" else subject.get("traceId")
+                    if candidate:
+                        trace_id = str(candidate)
+                if not trace_id:
+                    trace_id = str(item.get("traceId") or "").strip()
                 val = _as_float(item.get("value"))
                 if not trace_id or val is None or val <= 0.0:
                     continue
@@ -443,9 +453,10 @@ def fetch_openrouter_billed_costs(
                 prev_cost, prev_served = cost_by_trace.get(trace_id, (0.0, None))
                 cost_by_trace[trace_id] = (max(prev_cost, val), served or prev_served)
             meta = payload.get("meta") or {}
-            total_pages = _as_int(meta.get("totalPages")) if isinstance(meta, Mapping) else 0
-            if not items or (total_pages > 0 and page >= total_pages) or len(items) < bounded_limit:
+            next_cursor = meta.get("cursor") if isinstance(meta, Mapping) else None
+            if not next_cursor:
                 break
+            cursor = str(next_cursor)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return cost_by_trace
     return cost_by_trace

@@ -478,8 +478,8 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
         seen_urls.append(req.full_url)
         expected_auth = base64.b64encode(b"pk-read:sk-read").decode()
         assert req.headers["Authorization"] == f"Basic {expected_auth}"
-        if "/api/public/scores" in req.full_url:
-            payload = {"data": [], "meta": {"totalPages": 1}}
+        if "/api/public/v3/scores" in req.full_url:
+            payload = {"data": [], "meta": {"cursor": None, "limit": 100}}
         else:
             payload = page1 if len(seen_urls) == 1 else page2
         resp = MagicMock()
@@ -511,7 +511,7 @@ def test_fetch_observations_pagination_and_cli(tmp_path, capsys):
     assert "userId=u1" in seen_urls[0]
     assert "sessionId=s1" in seen_urls[0]
     assert "cursor=cur-2" in seen_urls[1]
-    assert "/api/public/scores" in seen_urls[2]
+    assert "/api/public/v3/scores" in seen_urls[2]
     out = json.loads(capsys.readouterr().out)
     assert "google_ultra_quota" not in out
     assert out["filters"]["source"] == "gateway"
@@ -681,17 +681,28 @@ def test_openrouter_billed_costs_fetch_and_enrichment():
             "data": [
                 "not-a-dict",
                 {"traceId": "", "value": 0.01},
-                {"traceId": "t-zero", "value": 0.0},
-                {"traceId": "t-1", "value": 0.0002, "metadata": {"openrouter_served_model": "openai/gpt-6.2-sol"}},
-                {"traceId": "t-1", "value": 0.0005, "metadata": "not-a-map"},
+                {"subject": {"kind": "trace", "id": "t-zero"}, "value": 0.0},
+                {
+                    "subject": {"kind": "trace"},
+                    "traceId": "t-1",
+                    "value": 0.0002,
+                    "metadata": {"openrouter_served_model": "openai/gpt-6.2-sol"},
+                },
+                {"subject": {"kind": "observation", "traceId": "t-1"}, "value": 0.0005, "metadata": "not-a-map"},
+                {"subject": "not-a-map", "traceId": "t-1", "value": 0.0004},
+                {"subject": {"kind": "dataset", "id": "ignored"}, "value": 9.9},
             ],
-            "meta": {"totalPages": 2},
+            "meta": {"cursor": "cur-2", "limit": 100},
         },
         {
             "data": [
-                {"traceId": "t-2", "value": 0.0003, "metadata": {"openrouter_served_model": "  "}},
+                {
+                    "subject": {"kind": "trace", "id": "t-2"},
+                    "value": 0.0003,
+                    "metadata": {"openrouter_served_model": "  "},
+                },
             ],
-            "meta": {"totalPages": 2},
+            "meta": {"cursor": None, "limit": 100},
         },
     ]
     idx = {"n": 0}
@@ -738,6 +749,22 @@ def test_openrouter_billed_costs_fetch_and_enrichment():
             )
             == {}
         )
+
+    # Non-mapping meta terminates pagination cleanly
+    solo_page = {"data": [{"traceId": "t-solo", "value": 0.001}], "meta": "not-a-map"}
+
+    def _solo_open(_req, timeout=15):
+        resp = MagicMock()
+        resp.__enter__.return_value = BytesIO(json.dumps(solo_page).encode("utf-8"))
+        resp.__exit__.return_value = False
+        return resp
+
+    with patch("efficiency_scorecard.urllib.request.urlopen", side_effect=_solo_open):
+        assert es.fetch_openrouter_billed_costs(
+            base_url="http://127.0.0.1:3011",
+            auth_b64="YWJj",
+            from_timestamp="2026-12-18T00:00:00Z",
+        ) == {"t-solo": (0.001, None)}
 
     # Empty cost map returns plain copies
     raw_obs = [
