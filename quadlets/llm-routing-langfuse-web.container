@@ -41,6 +41,17 @@ Environment=LANGFUSE_INIT_USER_EMAIL=admin@local.dev
 Environment=LANGFUSE_INIT_USER_PASSWORD=LANGFUSE_INIT_USER_PASSWORD_PLACEHOLDER
 Environment=LANGFUSE_LOG_LEVEL=warn
 Environment=LANGFUSE_MIGRATION_V4_WRITE_MODE=dual
+# Wrap stderr with log-priority-splitter so Node ExperimentalWarning / Datadog /
+# Next.js ">4MB" warnings map to WARN (<4>) instead of conmon P3 ERROR (LOG1-LOG5).
+# Shared host file: lowercase :ro,z (AGENTS.md LOG5 / SEL3). The image has /bin/sh
+# and mkfifo but no awk, so the splitter execs through unchanged today (its
+# documented fallback) — it gains priority tagging automatically if/when the
+# image ships an awk. Preserve the image entrypoint + cmd verbatim in Exec=:
+# Entrypoint=["dumb-init","--","./web/entrypoint.sh"] and
+# Cmd=["/bin/sh","-c","if [ -n \"$NEXT_PUBLIC_LANGFUSE_CLOUD_REGION\" ]; then exec node --import dd-trace/initialize.mjs ./web/server.js; else exec node ./web/server.js; fi"].
+Volume=HOME_PLACEHOLDER/prod/infra/bin/log-priority-splitter.sh:/usr/local/bin/log-priority-splitter.sh:ro,z
+Entrypoint=/usr/local/bin/log-priority-splitter.sh
+Exec=dumb-init -- ./web/entrypoint.sh /bin/sh -c "if [ -n \"$NEXT_PUBLIC_LANGFUSE_CLOUD_REGION\" ]; then exec node --import dd-trace/initialize.mjs ./web/server.js; else exec node ./web/server.js; fi"
 # Issue #724: langfuse-web runs node under dumb-init with --keepAliveTimeout
 # 110000; its graceful drain of in-flight/keep-alive connections exceeds podman's
 # 10s default StopTimeout, so SIGTERM always ended in SIGKILL and the unit

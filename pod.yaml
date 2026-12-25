@@ -346,7 +346,18 @@ spec:
     - mountPath: /data
       name: redis-lf-storage
   # Langfuse Web — observability dashboard
-  - env:
+  # Wrapped by log-priority-splitter (see quadlets/llm-routing-langfuse-web.container
+  # for the no-awk fallback rationale); image Entrypoint+Cmd preserved verbatim.
+  - command:
+    - /usr/local/bin/log-priority-splitter.sh
+    args:
+    - dumb-init
+    - --
+    - ./web/entrypoint.sh
+    - /bin/sh
+    - -c
+    - 'if [ -n "$NEXT_PUBLIC_LANGFUSE_CLOUD_REGION" ]; then exec node --import dd-trace/initialize.mjs ./web/server.js; else exec node ./web/server.js; fi'
+    env:
     - name: DATABASE_URL
       value: postgresql://postgres:POSTGRES_PASSWORD_ENCODED_PLACEHOLDER@127.0.0.1:POSTGRES_PORT_PLACEHOLDER/langfuse
     - name: NEXTAUTH_SECRET
@@ -431,8 +442,22 @@ spec:
       initialDelaySeconds: 15
       periodSeconds: 10
       timeoutSeconds: 5
+    volumeMounts:
+    - mountPath: /usr/local/bin/log-priority-splitter.sh
+      name: log-priority-splitter
+      readOnly: true
   # Langfuse Worker — background job processor
-  - env:
+  # Wrapped by log-priority-splitter (see quadlets/llm-routing-langfuse-worker.container
+  # for the no-awk fallback rationale); image Entrypoint+Cmd preserved verbatim.
+  - command:
+    - /usr/local/bin/log-priority-splitter.sh
+    args:
+    - dumb-init
+    - --
+    - ./worker/entrypoint.sh
+    - node
+    - worker/dist/index.js
+    env:
     - name: DATABASE_URL
       value: postgresql://postgres:POSTGRES_PASSWORD_ENCODED_PLACEHOLDER@127.0.0.1:POSTGRES_PORT_PLACEHOLDER/langfuse
     - name: CLICKHOUSE_URL
@@ -481,6 +506,10 @@ spec:
       periodSeconds: 15
       timeoutSeconds: 5
     name: langfuse-worker
+    volumeMounts:
+    - mountPath: /usr/local/bin/log-priority-splitter.sh
+      name: log-priority-splitter
+      readOnly: true
   # Minio S3 — Langfuse v3 event storage
   - args:
     - server
