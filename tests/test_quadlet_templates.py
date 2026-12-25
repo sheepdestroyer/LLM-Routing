@@ -332,16 +332,16 @@ def test_data_root_is_worktree_scoped_by_default():
     assert dev_root / "data" != prod_root / "data"
 
 
-def test_langfuse_dual_write_mode_configured():
+def test_langfuse_events_only_write_mode_configured():
     pod_yaml = (ROOT / "pod.yaml").read_text()
-    assert "- name: LANGFUSE_MIGRATION_V4_WRITE_MODE\n      value: dual" in pod_yaml
+    assert "- name: LANGFUSE_MIGRATION_V4_WRITE_MODE\n      value: events_only" in pod_yaml
     assert pod_yaml.count("name: LANGFUSE_MIGRATION_V4_WRITE_MODE") == 2
 
     web = (QUADLETS / "llm-routing-langfuse-web.container").read_text()
-    assert "Environment=LANGFUSE_MIGRATION_V4_WRITE_MODE=dual" in web
+    assert "Environment=LANGFUSE_MIGRATION_V4_WRITE_MODE=events_only" in web
 
     worker = (QUADLETS / "llm-routing-langfuse-worker.container").read_text()
-    assert "Environment=LANGFUSE_MIGRATION_V4_WRITE_MODE=dual" in worker
+    assert "Environment=LANGFUSE_MIGRATION_V4_WRITE_MODE=events_only" in worker
 
 
 def test_environment_isolation_guards_and_clean_zombie_ports():
