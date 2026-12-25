@@ -417,7 +417,7 @@ spec:
     - name: LANGFUSE_LOG_LEVEL
       value: warn
     - name: LANGFUSE_MIGRATION_V4_WRITE_MODE
-      value: dual
+      value: events_only
     image: langfuse/langfuse:4.104.0
     livenessProbe:
       exec:
@@ -495,7 +495,7 @@ spec:
     - name: LANGFUSE_LOG_LEVEL
       value: warn
     - name: LANGFUSE_MIGRATION_V4_WRITE_MODE
-      value: dual
+      value: events_only
     image: langfuse/langfuse-worker:4.104.0
     livenessProbe:
       exec:
