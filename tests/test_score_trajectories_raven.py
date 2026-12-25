@@ -193,47 +193,256 @@ def test_model_auth_base_url_and_http_helpers(monkeypatch):
     assert mod.resolve_langfuse_base_url({"LANGFUSE_WEB_PORT": "3002"}) == "http://127.0.0.1:3002"
     assert mod.resolve_langfuse_base_url({}) == "http://127.0.0.1:3001"
 
-    # HTTP & paginated Langfuse fetches
+    # Helpers: v3 score subject extraction + raw JSON IO parsing
+    assert mod._extract_score_trace_id({"subject": {"kind": "trace", "id": "t-subj"}}) == "t-subj"
+    assert mod._extract_score_trace_id({"subject": {"kind": "observation", "traceId": "t-obs"}}) == "t-obs"
+    assert mod._extract_score_trace_id({"subject": {"kind": "trace"}, "traceId": "t-flat"}) == "t-flat"
+    assert mod._extract_score_trace_id({"subject": "not-a-map", "traceId": "t-flat2"}) == "t-flat2"
+    assert mod._extract_score_trace_id({"traceId": "t-plain"}) == "t-plain"
+    assert mod._extract_score_trace_id({}) == ""
+    assert mod._maybe_parse_json_io('{"route": "coding"}') == {"route": "coding"}
+    assert mod._maybe_parse_json_io('  [{"role": "user"}]  ') == [{"role": "user"}]
+    assert mod._maybe_parse_json_io("plain text") == "plain text"
+    assert mod._maybe_parse_json_io("") == ""
+    assert mod._maybe_parse_json_io("{bad json") == "{bad json"
+    assert mod._maybe_parse_json_io(None) is None
+    assert mod._maybe_parse_json_io({"already": "dict"}) == {"already": "dict"}
+    assert mod._cursor_from_payload({"meta": {"cursor": "c1"}}) == "c1"
+    assert mod._cursor_from_payload({"meta": {"cursor": ""}}) is None
+    assert mod._cursor_from_payload({"meta": "not-a-map"}) is None
+    assert mod._cursor_from_payload({}) is None
+
+    # HTTP & paginated Langfuse v2 observation fetches (grouped by traceId)
     with patch("urllib.request.urlopen", return_value=_FakeResponse(["bad"])):
         with pytest.raises(ValueError, match="JSON object"):
             mod._http_json("http://lf.test/x")
 
-    page1 = {"data": [{"id": "t1"}, "skip", {"no_id": True}], "meta": {"totalPages": 2}}
-    page2 = {"data": [{"id": "t2"}], "meta": {"totalPages": 2}}
-    with patch("urllib.request.urlopen", side_effect=[_FakeResponse(page1), _FakeResponse(page2)]):
-        got = mod.fetch_recent_traces("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z")
-        assert [t["id"] for t in got] == ["t1", "t2"]
+    obs_page1 = {
+        "data": [
+            {"traceId": "t1", "sessionId": "s1", "userId": "u1", "startTime": "2026-12-17T12:00:00Z", "name": "child"},
+            "skip",
+            {"no_trace": True},
+            {"traceId": "", "sessionId": "sX"},
+            {"traceId": 123},
+            {"traceId": "t1", "startTime": "2026-12-17T11:00:00Z"},
+            {"traceId": "t1", "startTime": "2026-12-17T13:00:00Z", "sessionId": "s1", "userId": "u1"},
+            {"traceId": "t1", "startTime": ""},
+            {"traceId": "t1", "startTime": None, "traceName": "root-name", "name": "root-obs"},
+            {"traceId": "t1", "sessionId": 0, "userId": "", "startTime": "2026-12-17T14:00:00Z"},
+            {"traceId": "t-late", "sessionId": None, "userId": None, "startTime": None},
+            {
+                "traceId": "t-late",
+                "sessionId": "s2",
+                "userId": "u2",
+                "startTime": "2026-12-17T10:00:00Z",
+                "name": "late-root",
+                "isRootObservation": True,
+            },
+            {"traceId": "t-late"},
+        ],
+        "meta": {"cursor": "cur-2"},
+    }
+    obs_page2 = {
+        "data": [
+            {
+                "traceId": "t2",
+                "sessionId": "s9",
+                "userId": "u9",
+                "startTime": "2026-12-17T09:00:00Z",
+                "traceName": "trace-two",
+            },
+        ],
+        "meta": {},
+    }
+    seen_urls: list[str] = []
 
-    with patch("urllib.request.urlopen", return_value=_FakeResponse({"data": []})):
+    def _record_pages(url, headers=None, timeout_s=20.0, **kwargs):
+        seen_urls.append(url)
+        return obs_page1 if len(seen_urls) == 1 else obs_page2
+
+    with patch.object(mod, "_http_json", side_effect=_record_pages):
+        got = mod.fetch_recent_traces("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z")
+    assert "v2/observations" in seen_urls[0] and "fromStartTime=2026-12-17T00%3A00%3A00Z" in seen_urls[0]
+    assert "fields=core%2Cbasic%2Ctrace_context" in seen_urls[0] and "limit=100" in seen_urls[0]
+    assert "cursor=cur-2" in seen_urls[1]
+    assert [t["id"] for t in got] == ["t1", "t-late", "t2"]
+    assert got[0] == {
+        "id": "t1",
+        "sessionId": "s1",
+        "userId": "u1",
+        "timestamp": "2026-12-17T11:00:00Z",
+        "name": "root-name",
+    }
+    assert got[1]["timestamp"] == "2026-12-17T10:00:00Z" and got[1]["name"] == "late-root"
+    assert got[2]["name"] == "trace-two"
+
+    with patch.object(mod, "_http_json", return_value={"data": []}):
         assert mod.fetch_recent_traces("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z") == []
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(page1)):
-        got_cap = mod.fetch_recent_traces("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z", max_pages=1)
-        assert [t["id"] for t in got_cap] == ["t1"]
+    with patch.object(mod, "_http_json", return_value={"data": "not-a-list", "meta": {"cursor": "c"}}):
+        assert (
+            mod.fetch_recent_traces("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z", max_pages=1) == []
+        )
+    with patch.object(mod, "_http_json", return_value=obs_page1):
+        got_cap = mod.fetch_recent_traces(
+            "http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z", max_pages=1, limit_per_page=9999
+        )
+        assert [t["id"] for t in got_cap] == ["t1", "t-late"]
 
     with patch(
         "urllib.request.urlopen",
         side_effect=[
-            _FakeResponse({"data": [{"traceId": "t1"}, "bad", {}], "meta": {"totalPages": 2}}),
-            _FakeResponse({"data": [{"traceId": "t2"}], "meta": {"totalPages": 2}}),
+            _FakeResponse(
+                {
+                    "data": [
+                        {"subject": {"kind": "trace", "id": "t1"}},
+                        "bad",
+                        {},
+                        {"subject": {"kind": "observation", "traceId": "t-obs-scoped"}},
+                        {"traceId": "t-flat"},
+                    ],
+                    "meta": {"cursor": "cur-2"},
+                }
+            ),
+            _FakeResponse({"data": [{"subject": {"kind": "trace", "id": "t2"}}], "meta": {}}),
         ],
     ):
         assert mod.fetch_scored_trace_ids("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z") == {
             "t1",
             "t2",
+            "t-obs-scoped",
+            "t-flat",
         }
 
     with patch("urllib.request.urlopen", return_value=_FakeResponse({"data": []})):
         assert mod.fetch_scored_trace_ids("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z") == set()
+    with patch("urllib.request.urlopen", return_value=_FakeResponse({"data": "not-a-list", "meta": {"cursor": "c"}})):
+        assert (
+            mod.fetch_scored_trace_ids("http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z", max_pages=1)
+            == set()
+        )
     with patch(
         "urllib.request.urlopen",
-        return_value=_FakeResponse({"data": [{"traceId": "t1"}], "meta": {"totalPages": 2}}),
+        return_value=_FakeResponse({"data": [{"subject": {"kind": "trace", "id": "t1"}}], "meta": {"cursor": "cur-2"}}),
     ):
         assert mod.fetch_scored_trace_ids(
             "http://lf.test", "auth", from_timestamp="2026-12-17T00:00:00Z", max_pages=1
         ) == {"t1"}
 
-    with patch("urllib.request.urlopen", return_value=_FakeResponse({"id": "t1", "observations": []})):
-        assert mod.fetch_trace_detail("http://lf.test", "auth", "t1")["id"] == "t1"
+    detail_obs_page1 = {
+        "data": [
+            {
+                "id": "o-gen",
+                "traceId": "t1",
+                "sessionId": "s1",
+                "userId": "u1",
+                "startTime": "2026-12-17T12:00:00Z",
+                "endTime": "2026-12-17T12:01:00Z",
+                "name": "litellm_request",
+                "traceName": "agent-trace",
+                "type": "GENERATION",
+                "level": "DEFAULT",
+                "parentObservationId": "o-root",
+                "totalCost": 0.002,
+                "input": '[{"role":"user","content":"hi"}]',
+                "output": '{"route":"coding"}',
+                "metadata": {},
+            },
+            "bad-item",
+            {
+                "id": "o-root",
+                "traceId": "t1",
+                "sessionId": "s1",
+                "userId": "u1",
+                "startTime": "2026-12-17T11:00:00Z",
+                "name": "root-span",
+                "type": "SPAN",
+                "parentObservationId": None,
+                "isRootObservation": True,
+                "totalCost": 0.001,
+                "input": '{"prompt":"root-in"}',
+                "output": "plain-output",
+            },
+            {
+                "id": "o-nocost",
+                "traceId": "t1",
+                "startTime": 123,
+                "name": "helper",
+                "parentObservationId": "o-root",
+                "totalCost": None,
+                "input": None,
+                "output": "{bad",
+            },
+        ],
+        "meta": {"cursor": "cur-scores"},
+    }
+    detail_obs_page2 = {"data": [], "meta": {}}
+    detail_scores_page1 = {
+        "data": [{"name": "raven_task_completed", "value": 0.9, "subject": {"kind": "trace", "id": "t1"}}],
+        "meta": {"cursor": "cur-scores-2"},
+    }
+    detail_scores_page2 = {"data": "not-a-list", "meta": {"cursor": "cur-scores-3"}}
+    detail_payloads = [
+        detail_obs_page1,
+        detail_obs_page2,
+        detail_scores_page1,
+        detail_scores_page2,
+        {"data": [], "meta": {}},
+    ]
+    detail_urls: list[str] = []
+
+    def _detail_side_effect(url, headers=None, timeout_s=20.0, **kwargs):
+        detail_urls.append(url)
+        return detail_payloads[len(detail_urls) - 1]
+
+    with patch.object(mod, "_http_json", side_effect=_detail_side_effect):
+        detail = mod.fetch_trace_detail("http://lf.test", "auth", "t1")
+    assert "v2/observations" in detail_urls[0] and "traceId=t1" in detail_urls[0]
+    assert "cursor=cur-scores" in detail_urls[1]
+    assert "/api/public/v3/scores" in detail_urls[2] and "fields=details%2Csubject" in detail_urls[2]
+    assert detail["id"] == "t1" and detail["sessionId"] == "s1" and detail["userId"] == "u1"
+    assert detail["timestamp"] == "2026-12-17T11:00:00Z"
+    assert detail["name"] == "agent-trace"
+    assert detail["totalCost"] == 0.003
+    assert detail["input"] == {"prompt": "root-in"} and detail["output"] == "plain-output"
+    assert len(detail["observations"]) == 3
+    assert detail["observations"][0]["input"] == [{"role": "user", "content": "hi"}]
+    assert detail["observations"][0]["output"] == {"route": "coding"}
+    assert detail["observations"][2]["output"] == "{bad"
+    assert detail["scores"] == detail_scores_page1["data"]
+
+    with patch.object(
+        mod,
+        "_http_json",
+        side_effect=[
+            {"data": [{"id": "o1", "name": "only-span", "parentObservationId": "p", "totalCost": -5}], "meta": {}},
+            {"data": [], "meta": {}},
+        ],
+    ):
+        bare = mod.fetch_trace_detail("http://lf.test", "auth", "t-bare")
+    assert bare["sessionId"] is None and bare["userId"] is None and bare["timestamp"] == ""
+    assert bare["name"] is None and bare["totalCost"] == 0.0 and bare["input"] is None and bare["output"] is None
+    assert len(bare["observations"]) == 1 and bare["scores"] == []
+
+    with patch.object(
+        mod,
+        "_http_json",
+        side_effect=[
+            {"data": "not-a-list", "meta": {"cursor": "c1"}},
+            {
+                "data": [
+                    {"name": "s1", "value": 1.0},
+                    "not-a-mapping",
+                    {"name": "s2", "value": 2.0},
+                ],
+                "meta": {"cursor": "sc1"},
+            },
+        ],
+    ):
+        capped = mod.fetch_trace_detail("http://lf.test", "auth", "t-cap", max_pages=1, scores_max_pages=1)
+    assert capped["observations"] == [] and capped["scores"] == [
+        {"name": "s1", "value": 1.0},
+        {"name": "s2", "value": 2.0},
+    ]
 
 
 def test_grouping_normalization_truncation_and_reconstruction():
@@ -453,6 +662,30 @@ def test_grouping_normalization_truncation_and_reconstruction():
     )
     assert empty_telem.prompt_tokens == 0 and empty_telem.cache_hit_pct == 0.0
     assert empty_traj[-1]["role"] == "user" and "Empty trajectory" in empty_traj[-1]["content"]
+
+    # Raw v2 observation payloads (JSON-string input/output) parse identically
+    raw_detail = _sample_trace_detail("t-raw")
+    for obs in raw_detail["observations"]:
+        if isinstance(obs.get("input"), list):
+            obs["input"] = json.dumps(obs["input"])
+        if isinstance(obs.get("output"), (dict, list)):
+            obs["output"] = json.dumps(obs["output"])
+    raw_telem, raw_traj = mod.reconstruct_session_trajectory("sess-1", [raw_detail])
+    assert "coding" in raw_telem.routes and "openrouter-auto-code" in raw_telem.models
+    assert any(m.get("content") == "Fix the bug in router.py" for m in raw_traj)
+    assert any(m.get("content") == "Fixed router.py and verified tests pass." for m in raw_traj)
+
+    # Raw JSON-string trace-level input/output fallback
+    fallback_detail = {
+        "id": "t-fb",
+        "timestamp": "2026-12-17T21:00:00Z",
+        "input": '[{"role":"user","content":"fallback-q"}]',
+        "output": '[{"role":"assistant","content":"fallback-a"}]',
+        "observations": [],
+    }
+    _fb_telem, fb_traj = mod.reconstruct_session_trajectory("sess-fb", [fallback_detail])
+    assert any(m.get("content") == "fallback-q" for m in fb_traj)
+    assert any(m.get("content") == "fallback-a" for m in fb_traj)
 
 
 def test_raven_eval_parsing_severity_scoring_state_report_and_email(tmp_path: Path, monkeypatch):

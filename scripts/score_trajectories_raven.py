@@ -391,6 +391,43 @@ def _http_json(
     return decoded
 
 
+def _extract_score_trace_id(item: Mapping[str, Any]) -> str:
+    """Return the trace ID for a v3 score item (``subject`` shape, flat fallback)."""
+    subject = item.get("subject")
+    if isinstance(subject, Mapping):
+        candidate = subject.get("id") if subject.get("kind") == "trace" else subject.get("traceId")
+        if candidate:
+            return str(candidate)
+    flat = item.get("traceId")
+    return str(flat) if flat else ""
+
+
+def _maybe_parse_json_io(raw: Any) -> Any:
+    """Parse a raw JSON object/array string into Python data; pass anything else through.
+
+    Langfuse v2 observations return ``input``/``output`` as raw (often
+    JSON-encoded) strings rather than parsed structures.
+    """
+    if not isinstance(raw, str):
+        return raw
+    stripped = raw.strip()
+    if not stripped or stripped[0] not in "{[":
+        return raw
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        return raw
+
+
+def _cursor_from_payload(payload: Mapping[str, Any]) -> str | None:
+    """Return ``meta.cursor`` from a cursor-paginated Langfuse payload, else None."""
+    meta = payload.get("meta")
+    if isinstance(meta, Mapping):
+        cursor = meta.get("cursor")
+        return str(cursor) if cursor else None
+    return None
+
+
 def fetch_recent_traces(
     base_url: str,
     read_auth_b64: str,
@@ -400,25 +437,62 @@ def fetch_recent_traces(
     max_pages: int = 20,
     timeout_s: float = 20.0,
 ) -> list[dict[str, Any]]:
-    """Fetch paginated Langfuse traces from ``GET /api/public/traces``."""
-    collected: list[dict[str, Any]] = []
-    bounded = max(1, min(100, limit_per_page))
+    """Fetch trace summaries from ``GET /api/public/v2/observations`` (cursor-paginated).
+
+    Observation rows are grouped by ``traceId``; each summary carries ``id``,
+    ``sessionId``, ``userId``, earliest ``startTime`` as ``timestamp``, and
+    ``name`` from ``traceName`` (falling back to the root observation name).
+    """
+    bounded = max(1, min(1000, limit_per_page))
     headers = {"Authorization": f"Basic {read_auth_b64}"}
-    for page in range(1, max_pages + 1):
-        params = urllib.parse.urlencode({"fromTimestamp": from_timestamp, "limit": str(bounded), "page": str(page)})
-        url = f"{base_url.rstrip('/')}/api/public/traces?{params}"
+    by_trace: dict[str, dict[str, Any]] = {}
+    cursor: str | None = None
+    for _page in range(max_pages):
+        params: dict[str, str] = {
+            "fromStartTime": from_timestamp,
+            "fields": "core,basic,trace_context",
+            "limit": str(bounded),
+        }
+        if cursor:
+            params["cursor"] = cursor
+        url = f"{base_url.rstrip('/')}/api/public/v2/observations?{urllib.parse.urlencode(params)}"
         payload = _http_json(url, headers=headers, timeout_s=timeout_s)
         items = payload.get("data")
-        if not isinstance(items, list) or not items:
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                trace_id = item.get("traceId")
+                if not isinstance(trace_id, str) or not trace_id:
+                    continue
+                name = item.get("traceName") or (item.get("name") if item.get("isRootObservation") else None)
+                summary = by_trace.get(trace_id)
+                if summary is None:
+                    by_trace[trace_id] = {
+                        "id": trace_id,
+                        "sessionId": item.get("sessionId"),
+                        "userId": item.get("userId"),
+                        "timestamp": item.get("startTime") or "",
+                        "name": name,
+                    }
+                    continue
+                start_time = item.get("startTime")
+                if (
+                    isinstance(start_time, str)
+                    and start_time
+                    and (not summary["timestamp"] or start_time < summary["timestamp"])
+                ):
+                    summary["timestamp"] = start_time
+                if not summary.get("sessionId") and item.get("sessionId"):
+                    summary["sessionId"] = item["sessionId"]
+                if not summary.get("userId") and item.get("userId"):
+                    summary["userId"] = item["userId"]
+                if not summary.get("name") and name:
+                    summary["name"] = name
+        cursor = _cursor_from_payload(payload)
+        if not cursor:
             break
-        for item in items:
-            if isinstance(item, dict) and item.get("id"):
-                collected.append(item)
-        meta = payload.get("meta")
-        total_pages = int(meta["totalPages"]) if isinstance(meta, Mapping) and meta.get("totalPages") else page
-        if page >= total_pages:
-            break
-    return collected
+    return list(by_trace.values())
 
 
 def fetch_scored_trace_ids(
@@ -430,29 +504,30 @@ def fetch_scored_trace_ids(
     max_pages: int = 20,
     timeout_s: float = 20.0,
 ) -> set[str]:
-    """Return trace IDs that already carry ``score_name`` in Langfuse."""
+    """Return trace IDs that already carry ``score_name`` (``GET /api/public/v3/scores``)."""
     scored: set[str] = set()
     headers = {"Authorization": f"Basic {read_auth_b64}"}
-    for page in range(1, max_pages + 1):
-        params = urllib.parse.urlencode(
-            {
-                "name": score_name,
-                "fromTimestamp": from_timestamp,
-                "limit": "100",
-                "page": str(page),
-            }
-        )
-        url = f"{base_url.rstrip('/')}/api/public/scores?{params}"
+    cursor: str | None = None
+    for _page in range(max_pages):
+        params: dict[str, str] = {
+            "name": score_name,
+            "fromTimestamp": from_timestamp,
+            "fields": "subject",
+            "limit": "100",
+        }
+        if cursor:
+            params["cursor"] = cursor
+        url = f"{base_url.rstrip('/')}/api/public/v3/scores?{urllib.parse.urlencode(params)}"
         payload = _http_json(url, headers=headers, timeout_s=timeout_s)
         items = payload.get("data")
-        if not isinstance(items, list) or not items:
-            break
-        for item in items:
-            if isinstance(item, Mapping) and item.get("traceId"):
-                scored.add(str(item["traceId"]))
-        meta = payload.get("meta")
-        total_pages = int(meta["totalPages"]) if isinstance(meta, Mapping) and meta.get("totalPages") else page
-        if page >= total_pages:
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, Mapping):
+                    trace_id = _extract_score_trace_id(item)
+                    if trace_id:
+                        scored.add(trace_id)
+        cursor = _cursor_from_payload(payload)
+        if not cursor:
             break
     return scored
 
@@ -463,10 +538,79 @@ def fetch_trace_detail(
     trace_id: str,
     *,
     timeout_s: float = 20.0,
+    max_pages: int = 20,
+    scores_max_pages: int = 5,
 ) -> dict[str, Any]:
-    """Fetch full Langfuse trace detail (observations + scores) via ``GET /api/public/traces/{id}``."""
-    url = f"{base_url.rstrip('/')}/api/public/traces/{urllib.parse.quote(trace_id, safe='')}"
-    return _http_json(url, headers={"Authorization": f"Basic {read_auth_b64}"}, timeout_s=timeout_s)
+    """Fetch full trace detail via v2 observations + v3 scores, rebuilt to the legacy shape."""
+    headers = {"Authorization": f"Basic {read_auth_b64}"}
+    observations: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _page in range(max_pages):
+        params: dict[str, str] = {
+            "traceId": trace_id,
+            "fields": "core,basic,io,usage,metadata,model,trace_context",
+            "limit": "100",
+        }
+        if cursor:
+            params["cursor"] = cursor
+        url = f"{base_url.rstrip('/')}/api/public/v2/observations?{urllib.parse.urlencode(params)}"
+        payload = _http_json(url, headers=headers, timeout_s=timeout_s)
+        items = payload.get("data")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, Mapping):
+                    obs = dict(item)
+                    obs["input"] = _maybe_parse_json_io(obs.get("input"))
+                    obs["output"] = _maybe_parse_json_io(obs.get("output"))
+                    observations.append(obs)
+        cursor = _cursor_from_payload(payload)
+        if not cursor:
+            break
+
+    scores: list[dict[str, Any]] = []
+    cursor = None
+    for _page in range(scores_max_pages):
+        params = {
+            "traceId": trace_id,
+            "fields": "details,subject",
+            "limit": "100",
+        }
+        if cursor:
+            params["cursor"] = cursor
+        url = f"{base_url.rstrip('/')}/api/public/v3/scores?{urllib.parse.urlencode(params)}"
+        payload = _http_json(url, headers=headers, timeout_s=timeout_s)
+        items = payload.get("data")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, Mapping):
+                    scores.append(dict(item))
+        cursor = _cursor_from_payload(payload)
+        if not cursor:
+            break
+
+    root = next(
+        (o for o in observations if o.get("parentObservationId") is None or o.get("isRootObservation") is True),
+        None,
+    )
+    starts = [o["startTime"] for o in observations if isinstance(o.get("startTime"), str) and o.get("startTime")]
+    total_cost = 0.0
+    for obs in observations:
+        cost = _as_float(obs.get("totalCost"))
+        if cost is not None and cost > 0.0:
+            total_cost += cost
+    return {
+        "id": trace_id,
+        "sessionId": next((o.get("sessionId") for o in observations if o.get("sessionId")), None),
+        "userId": next((o.get("userId") for o in observations if o.get("userId")), None),
+        "timestamp": min(starts) if starts else "",
+        "name": next((o.get("traceName") for o in observations if o.get("traceName")), None)
+        or (root.get("name") if root else None),
+        "totalCost": total_cost,
+        "input": root.get("input") if root else None,
+        "output": root.get("output") if root else None,
+        "observations": observations,
+        "scores": scores,
+    }
 
 
 def group_traces_by_session(
@@ -780,7 +924,7 @@ def reconstruct_session_trajectory(
                 error_count += 1
             if obs_name.lower().startswith("triage-"):
                 _add_unique(routes_seen, obs_name)
-                obs_out = obs.get("output")
+                obs_out = _maybe_parse_json_io(obs.get("output"))
                 if isinstance(obs_out, Mapping):
                     route_val = obs_out.get("route") or obs_out.get("tier")
                     if isinstance(route_val, str):
@@ -824,8 +968,8 @@ def reconstruct_session_trajectory(
 
         trace_added = False
         for gen in chosen_gens:
-            gen_in = _normalize_messages(gen.get("input"), call_counter, pending_tool_ids)
-            gen_out = _extract_output_messages(gen.get("output"), call_counter, pending_tool_ids)
+            gen_in = _normalize_messages(_maybe_parse_json_io(gen.get("input")), call_counter, pending_tool_ids)
+            gen_out = _extract_output_messages(_maybe_parse_json_io(gen.get("output")), call_counter, pending_tool_ids)
             if not gen_in and not gen_out:
                 continue
             trace_added = True
@@ -842,8 +986,10 @@ def reconstruct_session_trajectory(
                 conversation.extend(gen_out)
 
         if not trace_added:
-            fallback_in = _normalize_messages(trace.get("input"), call_counter, pending_tool_ids)
-            fallback_out = _extract_output_messages(trace.get("output"), call_counter, pending_tool_ids)
+            fallback_in = _normalize_messages(_maybe_parse_json_io(trace.get("input")), call_counter, pending_tool_ids)
+            fallback_out = _extract_output_messages(
+                _maybe_parse_json_io(trace.get("output")), call_counter, pending_tool_ids
+            )
             conversation.extend(fallback_in)
             conversation.extend(fallback_out)
 
