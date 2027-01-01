@@ -997,9 +997,10 @@ async def test_bursty_agent_active_pin_saturation_and_window_controls(monkeypatc
     # Active window + capacity eviction + stale expiry cleanup
     qfn.reset()
     monkeypatch.setenv("LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", "60")
-    qfn._recent_pin_activity["stale-key"] = ("x570", 0.0)
-    qfn._recent_pin_activity["unknown-host"] = ("other", time.monotonic() + 100.0)
-    counts = qfn._count_recent_pins(time.monotonic())
+    now_check = time.monotonic()
+    qfn._recent_pin_activity["stale-key"] = ("x570", now_check - 120.0)
+    qfn._recent_pin_activity["unknown-host"] = ("other", now_check + 100.0)
+    counts = qfn._count_recent_pins(now_check)
     assert "stale-key" not in qfn._recent_pin_activity
     assert counts == {"x570": 0, "gx10": 0}
     qfn._recent_pin_activity.clear()
