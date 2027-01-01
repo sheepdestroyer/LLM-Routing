@@ -3642,9 +3642,11 @@ async def responses_api(request: Request):
                                     parent_obs,
                                     output={"error": "cancelled", "route": "responses", "stream": True},
                                 )
-                            await resp.aclose()
-                            if on_release is not None:
-                                on_release()
+                            try:
+                                await resp.aclose()
+                            finally:
+                                if on_release is not None:
+                                    on_release()
 
                     stream_headers: dict[str, str] = {}
                     if extra_response_headers:
@@ -4025,17 +4027,9 @@ async def chat_completions(request: Request):
                             decoder = codecs.getincrementaldecoder("utf-8")()
                             finalized = False
 
-                            async def _finalize_stream_success() -> None:
+                            def _finalize_stream_success() -> None:
                                 nonlocal finalized
                                 proxy_latency = (time.time() - proxy_start) * 1000.0
-                                if _trace_session_id and stream_usage is not None:
-                                    await get_switchyard_engine().record_session_usage(
-                                        _trace_session_id,
-                                        model=model_name,
-                                        prompt_tokens=stream_usage[0],
-                                        cached_tokens=stream_usage[1],
-                                        completion_tokens=stream_usage[2],
-                                    )
                                 stats["total_proxy_time_ms"] += proxy_latency
                                 stats["avg_proxy_latency_ms"] = stats["total_proxy_time_ms"] / stats["total_requests"]
                                 record_tool_usage(
@@ -4143,7 +4137,15 @@ async def chat_completions(request: Request):
                                     except Exception:
                                         pass
                                     yield chunk
-                                await _finalize_stream_success()
+                                _finalize_stream_success()
+                                if _trace_session_id and stream_usage is not None:
+                                    await get_switchyard_engine().record_session_usage(
+                                        _trace_session_id,
+                                        model=model_name,
+                                        prompt_tokens=stream_usage[0],
+                                        cached_tokens=stream_usage[1],
+                                        completion_tokens=stream_usage[2],
+                                    )
                             except Exception as ex:
                                 logger.error(f"Stream error: {ex}")
                                 if on_stream_error is not None:
@@ -4163,7 +4165,17 @@ async def chat_completions(request: Request):
                             finally:
                                 if not finalized:
                                     if saw_done or saw_finish_reason or (stream_usage is not None):
-                                        await _finalize_stream_success()
+                                        _finalize_stream_success()
+                                        if _trace_session_id and stream_usage is not None:
+                                            asyncio.create_task(
+                                                get_switchyard_engine().record_session_usage(
+                                                    _trace_session_id,
+                                                    model=model_name,
+                                                    prompt_tokens=stream_usage[0],
+                                                    cached_tokens=stream_usage[1],
+                                                    completion_tokens=stream_usage[2],
+                                                )
+                                            )
                                     else:
                                         _end_child_span(
                                             litellm_span_obj,
@@ -4174,9 +4186,11 @@ async def chat_completions(request: Request):
                                             parent_obs,
                                             output={"error": "cancelled", "route": "litellm_fallback", "stream": True},
                                         )
-                                await r.aclose()
-                                if on_release is not None:
-                                    on_release()
+                                try:
+                                    await r.aclose()
+                                finally:
+                                    if on_release is not None:
+                                        on_release()
 
                         resp_headers: dict[str, str] = dict(proxy_headers)
                         if _trace_session_id:
