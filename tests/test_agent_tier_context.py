@@ -91,3 +91,23 @@ def test_retired_models_removed_from_router_context_limits():
         assert retired not in ROUTER_CONTEXT_LIMITS
     assert ROUTER_CONTEXT_LIMITS["local-llm"] == 1048576
     assert DEFAULT_ROUTER_CONTEXT_LIMIT == 262144
+
+
+async def test_models_endpoint_honors_x570_max_input_tokens_override(monkeypatch):
+    """/v1/models caps x570-llm* & local-llm-x570 at X570_LLM_MAX_INPUT_TOKENS while keeping local-llm & gx10 at 1M."""
+    monkeypatch.setenv("X570_LLM_MAX_INPUT_TOKENS", "524288")
+    listed = await _listed(
+        [
+            _litellm_entry("x570-llm", 1048576),
+            _litellm_entry("x570-llm-vl", 1048576),
+            _litellm_entry("x570-llm-hass", 1048576),
+            _litellm_entry("local-llm-x570", 1048576),
+            _litellm_entry("local-llm", 1048576),
+            _litellm_entry("gx10-llm", 1048576),
+        ]
+    )
+    for model in ("x570-llm", "x570-llm-vl", "x570-llm-hass", "local-llm-x570"):
+        assert listed[model]["context_length"] == 524288
+        assert listed[model]["max_input_tokens"] == 524288
+    assert listed["local-llm"]["context_length"] == 1048576
+    assert listed["gx10-llm"]["context_length"] == 1048576

@@ -1130,3 +1130,47 @@ async def test_romm_mid_swap_400_is_not_running_failover():
     http_nonstr.post.return_value = non_str_err
     assert (await _post_chat(http_nonstr, "local-llm", session_id="nonstr-chat")).status_code == 400
     assert (await _post_responses(http_nonstr, "local-llm", session_id="nonstr-resp")).status_code == 400
+
+
+def test_sticky_qfn_multi_replica_slots_and_effective_max_slots(monkeypatch):
+    """Per-replica live slot sums drive effective_max_slots cleanly across DP=2, GPU-1 lease, and outage."""
+    qfn = StickyQfnRouter()
+    monkeypatch.setenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", "8")
+
+    # Unknown host ignored
+    assert qfn.set_host_replica_slots("unknown", [4, 4]) is None
+    assert qfn.get_host_replica_slots("unknown") == []
+
+    # Normal DP=2 (4 + 4 = 8)
+    assert qfn.set_host_replica_slots("x570", [4, 4]) == 8
+    assert qfn.get_host_replica_slots("x570") == [4, 4]
+    assert qfn.get_host_live_slots("x570") == 8
+    assert qfn.effective_max_slots("x570") == 8
+
+    # RomM GPU 1 lease stops replica 1 (4 + 0 = 4) -> effective_max_slots automatically drops from 8 to 4
+    assert qfn.set_host_replica_slots("x570", [4, 0]) == 4
+    assert qfn.effective_max_slots("x570") == 4
+    snap = qfn.dashboard_snapshot()
+    x570_row = next(h for h in snap["hosts"] if h["host"] == "x570")
+    assert x570_row["replica_slots"] == [4, 0]
+    assert x570_row["max_slots"] == 4
+
+    # Both replicas down -> 0
+    assert qfn.set_host_replica_slots("x570", [0, 0]) == 0
+    assert qfn.effective_max_slots("x570") == 0
+
+    # All unknown (None) replicas -> live_slots=None, falls back to configured cap
+    assert qfn.set_host_replica_slots("x570", [None, None]) is None
+    assert qfn.get_host_live_slots("x570") is None
+    assert qfn.effective_max_slots("x570") == 8
+
+    # Empty / None clears replica list & live_slots
+    assert qfn.set_host_replica_slots("x570", []) is None
+    assert qfn.get_host_replica_slots("x570") == []
+    assert qfn.set_host_replica_slots("x570", None) is None
+
+    # set_host_live_slots clears stale per-replica list
+    qfn.set_host_replica_slots("x570", [4, 4])
+    qfn.set_host_live_slots("x570", 6)
+    assert qfn.get_host_replica_slots("x570") == []
+    assert qfn.effective_max_slots("x570") == 6

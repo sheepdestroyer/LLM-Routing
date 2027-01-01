@@ -17,6 +17,10 @@
         <span id="{{ svc.id }}" class="badge badge-warn">
             <span class="pulse-dot"></span>Loading
         </span>
+        {% elif svc.status == 'degraded' %}
+        <span id="{{ svc.id }}" class="badge badge-warn">
+            <span class="pulse-dot"></span>Degraded
+        </span>
         {% else %}
         <span id="{{ svc.id }}" class="badge {% if svc.online %}badge-online{% else %}badge-offline{% endif %}">
             <span class="pulse-dot"></span>{% if svc.online %}Online{% else %}Offline{% endif %}

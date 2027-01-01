@@ -619,3 +619,53 @@ async def test_responses_api_langfuse_edge_cases_and_stream_cancel():
     assert rm.sticky_qfn_router.is_cooled_down("x570") is True
     assert rm.sticky_qfn_router._inflight == {"x570": 0, "gx10": 0}
     rm.sticky_qfn_router.reset()
+
+
+@pytest.mark.anyio
+async def test_responses_api_forwards_local_session_extra_headers():
+    """POST /v1/responses attaches extra_headers.x-session-id for local models only."""
+    mock_lite_resp = MagicMock(
+        status_code=200,
+        content=b'{"id":"resp_s1","object":"response","status":"completed","output":[]}',
+        headers={"content-type": "application/json"},
+    )
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_lite_resp
+
+    with (
+        patch("router.main.get_http_client", return_value=mock_client),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch("router.main.get_redis", return_value=None),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
+    ):
+        req_local = MagicMock()
+        req_local.json = AsyncMock(
+            return_value={
+                "model": "local-llm",
+                "input": "Turn on light",
+                "extra_headers": {"X-Existing": "yes"},
+            }
+        )
+        req_local.headers = {
+            "content-type": "application/json",
+            "Authorization": "Bearer test-token",
+            "x-session-id": "resp-dp2-sess",
+        }
+        req_local.state = MagicMock(auth_key_alias=None, auth_user_id=None)
+        resp_local = await responses_api(req_local)
+        assert resp_local.status_code == 200
+        sent_local = mock_client.post.call_args.kwargs["json"]
+        assert sent_local["extra_headers"] == {"X-Existing": "yes", "x-session-id": "resp-dp2-sess"}
+
+        mock_client.post.reset_mock()
+        req_cloud = MagicMock()
+        req_cloud.json = AsyncMock(return_value={"model": "gpt-4o-mini", "input": "hello"})
+        req_cloud.headers = {
+            "content-type": "application/json",
+            "Authorization": "Bearer test-token",
+            "x-session-id": "resp-dp2-sess",
+        }
+        req_cloud.state = MagicMock(auth_key_alias=None, auth_user_id=None)
+        resp_cloud = await responses_api(req_cloud)
+        assert resp_cloud.status_code == 200
+        assert "extra_headers" not in mock_client.post.call_args.kwargs["json"]

@@ -18,14 +18,17 @@ import yaml
 from router.model_sync import (
     DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS,
     DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS,
+    DEFAULT_X570_MAX_INPUT_TOKENS,
     GX10_EXTRA_BODY,
     GX10_HASS_EXTRA_BODY,
     GX10_SAMPLING,
     GX10_VL_EXTRA_BODY,
     LOW_REASONING_EFFORT,
     X570_EXTRA_BODY,
+    X570_MAX_INPUT_TOKEN_MODELS,
     X570_SAMPLING,
     ModelRegistrySync,
+    resolve_x570_max_input_tokens,
 )
 
 # (sampling, extra_body, reasoning_effort | None, supports_reasoning, expected_timeout)
@@ -192,3 +195,84 @@ render_litellm_config
     assert deps_bad["local-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128
     assert deps_bad["gx10-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128
     assert deps_bad["gx10-llm-hass"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128
+
+
+def test_x570_max_input_tokens_env_override_model_sync_and_render(monkeypatch, tmp_path):
+    """X570_LLM_MAX_INPUT_TOKENS overrides x570-llm* & local-llm-x570 while keeping gx10-llm* & pooled local-llm at 1M."""
+    import os
+    import subprocess
+
+    sync = ModelRegistrySync(litellm_url="http://test-litellm:4000", master_key="sk-test", client=MagicMock())
+
+    monkeypatch.delenv("X570_LLM_MAX_INPUT_TOKENS", raising=False)
+    assert resolve_x570_max_input_tokens() == DEFAULT_X570_MAX_INPUT_TOKENS == 1048576
+
+    monkeypatch.setenv("X570_LLM_MAX_INPUT_TOKENS", "524288")
+    assert resolve_x570_max_input_tokens() == 524288
+    by_name = {m["model_name"]: m for m in (sync.build_x570_models() + sync.build_gx10_models())}
+    for name in X570_MAX_INPUT_TOKEN_MODELS:
+        assert by_name[name]["model_info"]["max_input_tokens"] == 524288, name
+    for pooled_or_gx10 in (
+        "local-llm",
+        "local-llm-hass",
+        "local-llm-gx10",
+        "local-llm-vl",
+        "gx10-llm",
+        "gx10-llm-hass",
+        "gx10-llm-vl",
+    ):
+        assert by_name[pooled_or_gx10]["model_info"]["max_input_tokens"] == 1048576, pooled_or_gx10
+
+    # Non-positive or invalid values fall back to 1M default
+    for bad in ("0", "-10", "not-an-int"):
+        monkeypatch.setenv("X570_LLM_MAX_INPUT_TOKENS", bad)
+        assert resolve_x570_max_input_tokens() == 1048576
+
+    # Verify start-stack.sh render_litellm_config() & APPLICATION_ENV wiring
+    repo = Path(__file__).resolve().parents[1]
+    script = (repo / "start-stack.sh").read_text(encoding="utf-8")
+    allowlist = script.split("APPLICATION_ENV = {", 1)[1].split("}", 1)[0]
+    assert '"X570_LLM_REPLICA_URLS"' in allowlist
+    assert '"X570_LLM_MAX_INPUT_TOKENS"' in allowlist
+
+    derive_block = script[script.index("derive_external_service_urls()") : script.index("env_var_source()")]
+    render_block = script[script.index("render_litellm_config()") : script.index("render_router_config()")]
+    driver = f"""set -euo pipefail
+WORKDIR={str(repo)!r}
+DATA_ROOT={str(tmp_path)!r}
+VALKEY_CACHE_PORT=6379
+ROUTER_PORT=5000
+PUBLIC_BASE_URL=https://llm-routing.vendeuvre.lan
+ROUTING_DOMAIN=vendeuvre.lan
+LLAMA_SERVER_URL=http://127.0.0.1:8083
+LLAMA_CLASSIFIER_URL=http://127.0.0.1:8086/v1
+GX10_LLM_URL=http://192.168.0.31:8080
+X570_LLM_URL=http://127.0.0.1:8087
+FREELLMAPI_URL=http://127.0.0.1:3015/v1
+{derive_block}
+{render_block}
+render_litellm_config
+"""
+    env_dp2 = {**os.environ, "X570_LLM_MAX_INPUT_TOKENS": "524288"}
+    subprocess.run(["bash", "-c", driver], env=env_dp2, capture_output=True, text=True, check=True)
+    rendered = yaml.safe_load((tmp_path / "litellm-rendered" / "config.yaml").read_text(encoding="utf-8"))
+    deps = {m["model_name"]: m for m in rendered["model_list"]}
+    for name in X570_MAX_INPUT_TOKEN_MODELS:
+        assert deps[name]["model_info"]["max_input_tokens"] == 524288, name
+    for keep_1m in (
+        "local-llm",
+        "local-llm-hass",
+        "local-llm-gx10",
+        "local-llm-vl",
+        "gx10-llm",
+        "gx10-llm-hass",
+        "gx10-llm-vl",
+    ):
+        assert deps[keep_1m]["model_info"]["max_input_tokens"] == 1048576, keep_1m
+
+    env_invalid = {**os.environ, "X570_LLM_MAX_INPUT_TOKENS": "0"}
+    subprocess.run(["bash", "-c", driver], env=env_invalid, capture_output=True, text=True, check=True)
+    rendered_inv = yaml.safe_load((tmp_path / "litellm-rendered" / "config.yaml").read_text(encoding="utf-8"))
+    deps_inv = {m["model_name"]: m for m in rendered_inv["model_list"]}
+    for name in X570_MAX_INPUT_TOKEN_MODELS:
+        assert deps_inv[name]["model_info"]["max_input_tokens"] == 1048576, name

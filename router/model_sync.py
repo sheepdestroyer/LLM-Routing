@@ -99,6 +99,8 @@ GX10_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 1.0}
 GX10_EXTRA_BODY: dict[str, Any] = {"min_p": 0.005, "top_k": 0}
 DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS = 128
 DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS = 128
+DEFAULT_X570_MAX_INPUT_TOKENS = 1048576
+X570_MAX_INPUT_TOKEN_MODELS: frozenset[str] = frozenset({"x570-llm", "x570-llm-hass", "x570-llm-vl", "local-llm-x570"})
 GX10_VL_EXTRA_BODY: dict[str, Any] = {
     **GX10_EXTRA_BODY,
     "reasoning_budget_tokens": DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS,
@@ -118,8 +120,8 @@ OPENROUTER_COOLDOWN_POLICY: dict[str, Any] = {
 }
 
 
-def _env_reasoning_budget(env_name: str, default: int) -> int:
-    """Parse a positive integer reasoning token budget from the environment, falling back to default."""
+def _env_pos_int(env_name: str, default: int) -> int:
+    """Parse a positive integer from the environment, falling back to default."""
     raw = os.getenv(env_name, "").strip()
     if not raw:
         return default
@@ -131,6 +133,11 @@ def _env_reasoning_budget(env_name: str, default: int) -> int:
         pass
     logger.warning("Invalid %s=%r; defaulting to %d", env_name, raw, default)
     return default
+
+
+def resolve_x570_max_input_tokens() -> int:
+    """Resolve optional positive-integer X570_LLM_MAX_INPUT_TOKENS override (default 1048576)."""
+    return _env_pos_int("X570_LLM_MAX_INPUT_TOKENS", DEFAULT_X570_MAX_INPUT_TOKENS)
 
 
 def _openrouter_cooldown_model_info() -> dict[str, Any]:
@@ -372,6 +379,7 @@ class ModelRegistrySync:
     def build_x570_models(self) -> list[dict[str, Any]]:
         """Build model definitions for the x570 inference server (Muse Glimmer 1.5 on llama.cpp)."""
         x570_base = self.x570_llm_url if self.x570_llm_url.endswith("/v1") else f"{self.x570_llm_url}/v1"
+        x570_max_input = resolve_x570_max_input_tokens()
         return [
             {
                 "model_name": "local-llm",
@@ -387,7 +395,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 1048576,
+                    "max_input_tokens": DEFAULT_X570_MAX_INPUT_TOKENS,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -408,7 +416,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 1048576,
+                    "max_input_tokens": x570_max_input,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -428,7 +436,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 1048576,
+                    "max_input_tokens": x570_max_input,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -449,7 +457,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 1048576,
+                    "max_input_tokens": x570_max_input,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -470,7 +478,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 1048576,
+                    "max_input_tokens": x570_max_input,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -493,7 +501,7 @@ class ModelRegistrySync:
                 "model_info": {
                     "mode": "chat",
                     "max_tokens": 262144,
-                    "max_input_tokens": 1048576,
+                    "max_input_tokens": DEFAULT_X570_MAX_INPUT_TOKENS,
                     "supports_vision": True,
                     "supports_reasoning": True,
                     "supports_function_calling": True,
@@ -505,10 +513,8 @@ class ModelRegistrySync:
     def build_gx10_models(self) -> list[dict[str, Any]]:
         """Build model definitions for the GX10 inference server (Mistral 5 Nano on Basalt)."""
         gx10_base = self.gx10_llm_url if self.gx10_llm_url.endswith("/v1") else f"{self.gx10_llm_url}/v1"
-        vl_budget = _env_reasoning_budget("GX10_VL_REASONING_BUDGET_TOKENS", DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS)
-        hass_budget = _env_reasoning_budget(
-            "GX10_HASS_REASONING_BUDGET_TOKENS", DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS
-        )
+        vl_budget = _env_pos_int("GX10_VL_REASONING_BUDGET_TOKENS", DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS)
+        hass_budget = _env_pos_int("GX10_HASS_REASONING_BUDGET_TOKENS", DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS)
         return [
             {
                 "model_name": "gx10-llm",

@@ -161,6 +161,8 @@ model_list:
     cooldown_time: 60
 
 # --- Direct x570 single-host endpoints (Muse Glimmer 1.5 on llama.cpp, no cross-host fallback) ---
+# max_input_tokens defaults to 1048576 (1M) and is overridden at render time for x570-llm* &
+# local-llm-x570 when X570_LLM_MAX_INPUT_TOKENS is set (e.g. 524288 in DP=2 mode).
 - litellm_params:
     api_base: X570_LLM_URL_PLACEHOLDER
     api_key: local-token

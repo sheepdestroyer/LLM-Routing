@@ -63,6 +63,8 @@
             <span class="badge badge-warn"><span class="pulse-dot"></span>Unloaded (GPU Lease)</span>
             {% elif h.status == 'loading' %}
             <span class="badge badge-warn"><span class="pulse-dot"></span>Loading</span>
+            {% elif h.status == 'degraded' %}
+            <span class="badge badge-warn"><span class="pulse-dot"></span>{{ h.replica_status or 'Degraded' }}</span>
             {% elif h.online %}
             <span class="badge badge-online"><span class="pulse-dot"></span>Online</span>
             {% else %}
@@ -84,6 +86,12 @@
             <span class="mini-stat mini-warn">Cooldown: <strong>{{ h.cooldown_remaining_s }}s</strong></span>
             {% else %}
             <span class="mini-stat mini-ok">Cooldown: <strong>Ready</strong></span>
+            {% endif %}
+            {% if h.replicas %}
+            <span class="mini-stat {% if h.status == 'degraded' %}mini-warn{% elif h.online %}mini-ok{% endif %}">Replicas: <strong>{{ h.replica_status }}</strong></span>
+            {% for r in h.replicas %}
+            <span class="mini-stat {% if r.online %}mini-ok{% else %}mini-warn{% endif %}">GPU{{ r.index }} ({{ r.port }}): <strong>{% if r.online %}{{ r.active_slots }}/{{ r.live_slots if r.live_slots is not none else '?' }}{% else %}{{ r.status }}{% endif %}</strong></span>
+            {% endfor %}
             {% endif %}
         </div>
 
@@ -122,7 +130,7 @@
         <div class="slot-pills">
             {% for s in h.slots %}
             <span class="slot-pill {% if s.is_processing %}slot-busy{% else %}slot-idle{% endif %}">
-                Slot {{ s.id }}: {% if s.is_processing %}Busy{% else %}Idle{% endif %}{% if s.n_prompt_tokens %} · {{ "{:,}".format(s.n_prompt_tokens) }} tok{% endif %}{% if s.is_processing and s.tok_s is defined and s.tok_s is not none and s.tok_s > 0 %} · {{ "%.1f"|format(s.tok_s) }} tok/s{% endif %}
+                {% if s.replica is defined %}GPU{{ s.replica }}·{{ s.id }}{% else %}Slot {{ s.id }}{% endif %}: {% if s.is_processing %}Busy{% else %}Idle{% endif %}{% if s.n_prompt_tokens %} · {{ "{:,}".format(s.n_prompt_tokens) }} tok{% endif %}{% if s.is_processing and s.tok_s is defined and s.tok_s is not none and s.tok_s > 0 %} · {{ "%.1f"|format(s.tok_s) }} tok/s{% endif %}
             </span>
             {% endfor %}
         </div>

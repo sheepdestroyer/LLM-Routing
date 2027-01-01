@@ -111,6 +111,20 @@ def strip_v1_suffix(url: str) -> str:
     return cleaned
 
 
+def parse_replica_urls(raw: str | None) -> list[str]:
+    """Parse comma-separated replica URLs, normalizing trailing slashes and optional '/v1' suffixes."""
+    if not raw or not raw.strip():
+        return []
+    urls: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        cleaned = strip_v1_suffix(part)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+    return urls
+
+
 def extract_port_label(url: str, default_label: str = "") -> str:
     """Format a compact ':port' or 'host:port' display label for a service URL."""
     parsed = urlparse(url if "://" in url else f"http://{url}")
@@ -779,10 +793,12 @@ async def _probe_models_metadata(client: Any, base_url: str) -> dict[str, Any]:
 
     meta_obj = chosen.get("meta")
     basalt_obj = chosen.get("basalt")
+    # Prefer actual runtime context (meta.n_ctx / --ctx-size) over top-level context_length,
+    # because llama.cpp reports the model's training window (n_ctx_train) in context_length.
     max_ctx = (
-        _parse_positive_int(chosen.get("context_length"))
-        or (_parse_positive_int(meta_obj.get("n_ctx")) if isinstance(meta_obj, Mapping) else None)
+        (_parse_positive_int(meta_obj.get("n_ctx")) if isinstance(meta_obj, Mapping) else None)
         or _parse_positive_int(_parse_cli_flag(args, "--ctx-size"))
+        or _parse_positive_int(chosen.get("context_length"))
     )
     kv_format: str | None = None
     if isinstance(basalt_obj, Mapping) and isinstance(basalt_obj.get("kv"), str) and basalt_obj["kv"].strip():
@@ -856,13 +872,19 @@ def _resolve_backend_state(
     return False, "unloaded"
 
 
-def _format_context_label(max_ctx: int | None) -> str:
-    """Format a context window token count as '1M ctx' (exact MiB >= 1048576) or '{n}k ctx'."""
+def _format_tokens_short(max_ctx: int | None) -> str:
+    """Format a token window count as '1M' (exact MiB >= 1048576) or '{n}k'."""
     if not isinstance(max_ctx, int) or max_ctx <= 0:
         return ""
     if max_ctx >= 1_048_576 and max_ctx % 1_048_576 == 0:
-        return f"{max_ctx // 1_048_576}M ctx"
-    return f"{max_ctx // 1024}k ctx"
+        return f"{max_ctx // 1_048_576}M"
+    return f"{max_ctx // 1024}k"
+
+
+def _format_context_label(max_ctx: int | None) -> str:
+    """Format a context window token count as '1M ctx' (exact MiB >= 1048576) or '{n}k ctx'."""
+    short = _format_tokens_short(max_ctx)
+    return f"{short} ctx" if short else ""
 
 
 def _format_engine_detail(
@@ -888,11 +910,169 @@ def _format_engine_detail(
     return " · ".join(parts) if parts else fallback
 
 
+async def _probe_x570_replica(
+    llama_client: Any,
+    base_url: str,
+    *,
+    replica_index: int | None = None,
+) -> dict[str, Any]:
+    """Probe one x570 llama-server instance for /health, /v1/models, /slots, and /props."""
+    (ok, payload), models = await asyncio.gather(
+        _probe_json_health(llama_client, f"{base_url}/health"),
+        _probe_models_metadata(llama_client, base_url),
+    )
+    ready, status = _resolve_backend_state(ok, payload, models.get("status_value"))
+    model_id = str(models.get("model_id") or "x570-llm")
+    if ready:
+        slots_raw, props = await asyncio.gather(
+            _probe_strata_slots(llama_client, base_url, model_query=model_id),
+            _probe_x570_props(llama_client, base_url, model_id),
+        )
+    else:
+        slots_raw, props = [], {}
+
+    port = extract_port_label(base_url, ":8087")
+    slots: list[dict[str, Any]] = []
+    for slot in slots_raw:
+        entry = dict(slot)
+        if replica_index is not None:
+            entry["replica"] = replica_index
+            entry["replica_port"] = port
+        slots.append(entry)
+
+    slot_ctx = _parse_positive_int(slots[0]["n_ctx"]) if slots else None
+    max_ctx = slot_ctx or _parse_positive_int(payload.get("max_context")) or models.get("max_context")
+    live_slots: int | None = (
+        len(slots) if ready and slots else (props.get("total_slots") or models.get("total_slots")) if ready else 0
+    )
+    active_slots = sum(1 for s in slots if s.get("is_processing"))
+    return {
+        "url": base_url,
+        "port": port,
+        "online": ready,
+        "loaded": ready,
+        "status": status,
+        "payload": payload,
+        "model_id": model_id,
+        "model_label": props.get("model_label") or models.get("model_label"),
+        "max_context": max_ctx,
+        "kv_format": models.get("kv_format"),
+        "slots": slots,
+        "live_slots": live_slots,
+        "active_slots": active_slots,
+    }
+
+
+def _aggregate_x570_replicas(
+    replicas: Sequence[Mapping[str, Any]],
+    *,
+    gateway_base: str,
+) -> dict[str, Any]:
+    """Aggregate health, slots, active slots, and context across DP=N x570 llama-server replicas."""
+    replicas_total = len(replicas)
+    online_replicas = [rep for rep in replicas if rep["online"]]
+    replicas_online = len(online_replicas)
+    ready = replicas_online > 0
+
+    if replicas_online == replicas_total:
+        status = "online"
+        replica_status = f"{replicas_online}/{replicas_total} replicas online"
+    elif replicas_online > 0:
+        status = "degraded"
+        if replicas_total == 2 and replicas[0]["online"] and not replicas[1]["online"]:
+            replica_status = "1/2 GPU-0 lease fallback"
+        else:
+            replica_status = f"{replicas_online}/{replicas_total} replicas online"
+    else:
+        if any(rep["status"] == "loading" for rep in replicas):
+            status = "loading"
+        elif any(rep["status"] == "unloaded" for rep in replicas):
+            status = "unloaded"
+        else:
+            status = "offline"
+        replica_status = f"0/{replicas_total} replicas {status}"
+
+    slots = [slot for rep in online_replicas for slot in rep["slots"]]
+    active_slots = sum(int(rep["active_slots"]) for rep in online_replicas)
+    known_live = [int(rep["live_slots"]) for rep in online_replicas if rep["live_slots"] is not None]
+    live_slots: int | None = sum(known_live) if known_live else (None if ready else 0)
+
+    ctx_values = [int(rep["max_context"]) for rep in online_replicas if _parse_positive_int(rep.get("max_context"))]
+    per_replica_ctx = min(ctx_values) if ctx_values else None
+    aggregate_ctx = sum(ctx_values) if ctx_values else None
+    if per_replica_ctx is None:
+        context_label = ""
+    elif aggregate_ctx is not None and aggregate_ctx > per_replica_ctx:
+        context_label = f"{_format_tokens_short(per_replica_ctx)}/rep · {_format_tokens_short(aggregate_ctx)} agg"
+    else:
+        context_label = _format_context_label(per_replica_ctx)
+
+    ordered = [*online_replicas, *(rep for rep in replicas if not rep["online"])]
+    kv_format = next((rep["kv_format"] for rep in ordered if rep.get("kv_format")), None)
+    model_label = (
+        next((rep["model_label"] for rep in ordered if rep.get("model_label")), None)
+        or (os.getenv("X570_LLM_MODEL_LABEL") or "").strip()
+        or DEFAULT_X570_MODEL_LABEL
+    )
+    model_id = str(next((rep["model_id"] for rep in ordered if rep.get("model_id")), "x570-llm"))
+
+    engine_name = "llama-server"
+    for rep in online_replicas:
+        payload = rep.get("payload")
+        if isinstance(payload, Mapping):
+            svc = payload.get("service") or payload.get("engine")
+            if isinstance(svc, str) and svc.strip():
+                engine_name = svc.strip()
+                break
+
+    detail_parts = [engine_name, replica_status]
+    if context_label:
+        detail_parts.append(f"{context_label} ({kv_format} KV)" if kv_format else context_label)
+
+    replicas_summary = [
+        {
+            "index": idx,
+            "port": rep["port"],
+            "online": rep["online"],
+            "loaded": rep["loaded"],
+            "status": rep["status"],
+            "live_slots": rep["live_slots"],
+            "active_slots": rep["active_slots"],
+            "max_context": rep["max_context"],
+            "context_label": _format_context_label(rep["max_context"]),
+            "kv_format": rep["kv_format"],
+        }
+        for idx, rep in enumerate(replicas)
+    ]
+
+    return {
+        "online": ready,
+        "loaded": ready,
+        "status": status,
+        "port": extract_port_label(gateway_base, ":8087"),
+        "detail": " · ".join(detail_parts),
+        "model_label": model_label,
+        "active_model_id": model_id,
+        "max_context": per_replica_ctx,
+        "aggregate_context": aggregate_ctx,
+        "context_label": context_label,
+        "kv_format": kv_format,
+        "slots": slots,
+        "live_slots": live_slots,
+        "active_slots": active_slots,
+        "replicas": replicas_summary,
+        "replicas_online": replicas_online,
+        "replicas_total": replicas_total,
+        "replica_status": replica_status,
+    }
+
+
 async def probe_backend_health(
     llama_client_fn: Callable[[], Any],
     http_client_fn: Callable[[], Any],
     *,
     endpoints: Mapping[str, str],
+    x570_replica_urls: Sequence[str] | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Concurrently probe local inference and companion services with short timeouts and 10s cache."""
@@ -916,9 +1096,21 @@ async def probe_backend_health(
     free_base = strip_v1_suffix(endpoints["freellmapi"])
     hindsight_base = strip_v1_suffix(endpoints["hindsight"])
 
-    health_results, x570_models, gx10_models, gx10_slots_raw = await asyncio.gather(
+    resolved_replicas = (
+        [strip_v1_suffix(url) for url in x570_replica_urls if strip_v1_suffix(url)]
+        if x570_replica_urls is not None
+        else parse_replica_urls(os.getenv("X570_LLM_REPLICA_URLS"))
+    )
+
+    x570_probe_tasks = (
+        [_probe_x570_replica(llama_client, url, replica_index=idx) for idx, url in enumerate(resolved_replicas)]
+        if resolved_replicas
+        else [_probe_x570_replica(llama_client, x570_base)]
+    )
+
+    x570_probed, other_health, gx10_models, gx10_slots_raw = await asyncio.gather(
+        asyncio.gather(*x570_probe_tasks),
         asyncio.gather(
-            _probe_json_health(llama_client, f"{x570_base}/health"),
             _probe_json_health(llama_client, f"{gx10_base}/health"),
             _probe_json_health(llama_client, f"{embed_base}/health"),
             _probe_json_health(llama_client, f"{clf_base}/health"),
@@ -926,84 +1118,65 @@ async def probe_backend_health(
             _probe_json_health(http_client, f"{free_base}/"),
             _probe_json_health(http_client, f"{hindsight_base}/health"),
         ),
-        _probe_models_metadata(llama_client, x570_base),
         _probe_models_metadata(llama_client, gx10_base),
         _probe_strata_slots(llama_client, gx10_base),
     )
     (
-        (x570_ok, x570_payload),
         (gx10_ok, gx10_payload),
         (embed_ok, embed_payload),
         (clf_ok, clf_payload),
         (stt_ok, stt_payload),
         (free_ok, _),
         (hindsight_ok, hindsight_payload),
-    ) = health_results
+    ) = other_health
 
-    x570_ready, x570_status = _resolve_backend_state(x570_ok, x570_payload, x570_models.get("status_value"))
-    gx10_ready, gx10_status = _resolve_backend_state(gx10_ok, gx10_payload, gx10_models.get("status_value"))
-
-    x570_model_id = str(x570_models.get("model_id") or "x570-llm")
-    if x570_ready:
-        x570_slots, x570_props = await asyncio.gather(
-            _probe_strata_slots(llama_client, x570_base, model_query=x570_model_id),
-            _probe_x570_props(llama_client, x570_base, x570_model_id),
-        )
+    if resolved_replicas:
+        x570_entry = _aggregate_x570_replicas(x570_probed, gateway_base=x570_base)
     else:
-        x570_slots, x570_props = [], {}
+        rep = x570_probed[0]
+        x570_label = rep["model_label"] or (os.getenv("X570_LLM_MODEL_LABEL") or "").strip() or DEFAULT_X570_MODEL_LABEL
+        x570_entry = {
+            "online": rep["online"],
+            "loaded": rep["loaded"],
+            "status": rep["status"],
+            "port": rep["port"],
+            "detail": _format_engine_detail(
+                rep["payload"],
+                fallback="llama-server",
+                max_context=rep["max_context"],
+                kv_format=rep["kv_format"],
+            ),
+            "model_label": x570_label,
+            "active_model_id": rep["model_id"],
+            "max_context": rep["max_context"],
+            "aggregate_context": rep["max_context"],
+            "context_label": _format_context_label(rep["max_context"]),
+            "kv_format": rep["kv_format"],
+            "slots": rep["slots"],
+            "live_slots": rep["live_slots"],
+            "active_slots": rep["active_slots"],
+            "replicas": [],
+            "replicas_online": 1 if rep["online"] else 0,
+            "replicas_total": 1,
+            "replica_status": "",
+        }
 
+    gx10_ready, gx10_status = _resolve_backend_state(gx10_ok, gx10_payload, gx10_models.get("status_value"))
     gx10_slots = gx10_slots_raw if gx10_ready else []
-
-    x570_slot_ctx = _parse_positive_int(x570_slots[0]["n_ctx"]) if x570_slots else None
     gx10_slot_ctx = _parse_positive_int(gx10_slots[0]["n_ctx"]) if gx10_slots else None
-    x570_max_ctx = (
-        _parse_positive_int(x570_payload.get("max_context")) or x570_models.get("max_context") or x570_slot_ctx
-    )
     gx10_max_ctx = (
         _parse_positive_int(gx10_payload.get("max_context")) or gx10_models.get("max_context") or gx10_slot_ctx
-    )
-
-    x570_label = (
-        x570_props.get("model_label")
-        or x570_models.get("model_label")
-        or (os.getenv("X570_LLM_MODEL_LABEL") or "").strip()
-        or DEFAULT_X570_MODEL_LABEL
     )
     gx10_label = (
         gx10_models.get("model_label") or (os.getenv("GX10_LLM_MODEL_LABEL") or "").strip() or DEFAULT_GX10_MODEL_LABEL
     )
-
-    x570_kv = x570_models.get("kv_format")
     gx10_kv = gx10_models.get("kv_format")
-
-    x570_live_slots: int | None = (
-        len(x570_slots)
-        if x570_ready and x570_slots
-        else (x570_props.get("total_slots") or x570_models.get("total_slots"))
-        if x570_ready
-        else 0
-    )
     gx10_live_slots: int | None = (
         len(gx10_slots) if gx10_ready and gx10_slots else gx10_models.get("total_slots") if gx10_ready else 0
     )
 
     result: dict[str, Any] = {
-        "x570_llm": {
-            "online": x570_ready,
-            "loaded": x570_ready,
-            "status": x570_status,
-            "port": extract_port_label(x570_base, ":8087"),
-            "detail": _format_engine_detail(
-                x570_payload, fallback="llama-server", max_context=x570_max_ctx, kv_format=x570_kv
-            ),
-            "model_label": x570_label,
-            "active_model_id": x570_model_id,
-            "max_context": x570_max_ctx,
-            "context_label": _format_context_label(x570_max_ctx),
-            "kv_format": x570_kv,
-            "slots": x570_slots,
-            "live_slots": x570_live_slots,
-        },
+        "x570_llm": x570_entry,
         "gx10_llm": {
             "online": gx10_ready,
             "loaded": gx10_ready,
@@ -1015,10 +1188,16 @@ async def probe_backend_health(
             "model_label": gx10_label,
             "active_model_id": str(gx10_models.get("model_id") or "gx10-llm"),
             "max_context": gx10_max_ctx,
+            "aggregate_context": gx10_max_ctx,
             "context_label": _format_context_label(gx10_max_ctx),
             "kv_format": gx10_kv,
             "slots": gx10_slots,
             "live_slots": gx10_live_slots,
+            "active_slots": sum(1 for s in gx10_slots if s.get("is_processing")),
+            "replicas": [],
+            "replicas_online": 1 if gx10_ready else 0,
+            "replicas_total": 1,
+            "replica_status": "",
         },
         "local_embed": {
             "online": embed_ok,
