@@ -362,7 +362,7 @@ def test_pareto_frontier_guardrail_budget_and_email_helpers(tmp_path: Path, monk
     assert mod.guardrail_needs_update(cur_g, gm, desired_limit_usd=10.0, desired_reset_interval="daily") is True
 
     # Guardrail GET + PATCH + unavailable-model 400 retry
-    assert "langchain/raven-1:free" in mod.DEFAULT_GUARDRAIL_EXTRA_MODELS
+    assert "langchain/raven-1:free" not in mod.DEFAULT_GUARDRAIL_EXTRA_MODELS
     assert "langchain/raven-1" in mod.DEFAULT_GUARDRAIL_EXTRA_MODELS
     assert mod._parse_invalid_allowed_models('{"error":{"message":"Invalid allowed_models: langchain/raven-1"}}') == {
         "langchain/raven-1"

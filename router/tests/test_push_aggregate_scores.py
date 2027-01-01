@@ -1,8 +1,29 @@
+import os
 import pytest
 import asyncio
 from unittest.mock import AsyncMock, patch, MagicMock
 
 from router import main
+
+
+@pytest.mark.asyncio
+async def test_push_aggregate_scores_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("LANGFUSE_EXPORT_AGGREGATE_KPIS", raising=False)
+    mock_lf = MagicMock()
+    with (
+        patch("router.main.get_langfuse", return_value=mock_lf),
+        patch("router.main.logger") as mock_logger,
+        patch("router.main.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+    ):
+        await main.push_aggregate_scores()
+        mock_sleep.assert_not_called()
+        mock_lf.create_score.assert_not_called()
+        mock_logger.info.assert_called_once()
+
+    monkeypatch.setenv("LANGFUSE_EXPORT_AGGREGATE_KPIS", "false")
+    assert main._is_langfuse_aggregate_kpis_enabled() is False
+    monkeypatch.setenv("LANGFUSE_EXPORT_AGGREGATE_KPIS", "true")
+    assert main._is_langfuse_aggregate_kpis_enabled() is True
 
 
 @pytest.mark.asyncio
@@ -28,6 +49,7 @@ async def test_push_aggregate_scores_success():
     }
 
     with (
+        patch.dict(os.environ, {"LANGFUSE_EXPORT_AGGREGATE_KPIS": "true"}),
         patch("router.main.get_langfuse", return_value=mock_lf),
         patch("router.main.get_breaker", return_value=mock_router),
         patch.dict("router.main.stats", mock_stats, clear=True),
@@ -76,6 +98,7 @@ async def test_push_aggregate_scores_success():
 @pytest.mark.asyncio
 async def test_push_aggregate_scores_no_langfuse():
     with (
+        patch.dict(os.environ, {"LANGFUSE_EXPORT_AGGREGATE_KPIS": "1"}),
         patch("router.main.get_langfuse", return_value=None),
         patch("router.main.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
     ):
@@ -96,6 +119,7 @@ async def test_push_aggregate_scores_zero_requests():
     mock_stats = {"total_requests": 0}
 
     with (
+        patch.dict(os.environ, {"LANGFUSE_EXPORT_AGGREGATE_KPIS": "yes"}),
         patch("router.main.get_langfuse", return_value=mock_lf),
         patch.dict("router.main.stats", mock_stats, clear=True),
         patch("router.main.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
@@ -132,6 +156,7 @@ async def test_push_aggregate_scores_exception_handling():
     }
 
     with (
+        patch.dict(os.environ, {"LANGFUSE_EXPORT_AGGREGATE_KPIS": "on"}),
         patch("router.main.get_langfuse", return_value=mock_lf),
         patch("router.main.get_breaker", return_value=mock_router),
         patch.dict("router.main.stats", mock_stats, clear=True),

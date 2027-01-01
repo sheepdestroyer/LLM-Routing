@@ -60,7 +60,7 @@ try:
         update_recent_activity_openrouter,
     )
     from router.model_metadata import OpenRouterMetadataSync
-    from router.model_sync import ModelRegistrySync
+    from router.model_sync import OPENROUTER_COOLDOWN_POLICY, ModelRegistrySync
     from router.sticky_qfn import (
         CHAT_POOL_FIXED_PRIMARY,
         CHAT_POOL_MODELS,
@@ -68,7 +68,7 @@ try:
         MAX_PRIMARY_MAX_SLOTS,
         MIN_PRIMARY_MAX_SLOTS,
         StickyQfnRouter,
-        is_transient_status,
+        is_failover_eligible_error,
         make_pin_session_key,
         parse_primary_max_slots,
     )
@@ -119,7 +119,7 @@ except ImportError:  # pragma: no cover
         update_recent_activity_openrouter,
     )
     from model_metadata import OpenRouterMetadataSync  # type: ignore[no-redef]
-    from model_sync import ModelRegistrySync  # type: ignore[no-redef]
+    from model_sync import OPENROUTER_COOLDOWN_POLICY, ModelRegistrySync  # type: ignore[no-redef]
     from sticky_qfn import (  # type: ignore[no-redef]
         CHAT_POOL_FIXED_PRIMARY,
         CHAT_POOL_MODELS,
@@ -127,7 +127,7 @@ except ImportError:  # pragma: no cover
         MAX_PRIMARY_MAX_SLOTS,
         MIN_PRIMARY_MAX_SLOTS,
         StickyQfnRouter,
-        is_transient_status,
+        is_failover_eligible_error,
         make_pin_session_key,
         parse_primary_max_slots,
     )
@@ -1060,6 +1060,27 @@ class MaxLevelFilter(logging.Filter):
         return record.levelno <= self.max_level
 
 
+_NOISY_ACCESS_PATHS: tuple[str, ...] = ("/health", "/health/liveness", "/metrics", "/dashboard")
+
+
+class HealthCheckAccessFilter(logging.Filter):
+    """Suppress repetitive uvicorn.access log lines for health probes, metrics scrapes, and dashboard polls."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        for path in _NOISY_ACCESS_PATHS:
+            if f" {path} " in msg or f" {path}?" in msg:
+                return False
+        return True
+
+
+def _install_uvicorn_access_filter() -> None:
+    """Attach HealthCheckAccessFilter to uvicorn.access idempotently."""
+    uv_access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, HealthCheckAccessFilter) for f in uv_access.filters):
+        uv_access.addFilter(HealthCheckAccessFilter())
+
+
 _log_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
 _stdout_handler = logging.StreamHandler(sys.stdout)
@@ -1080,6 +1101,8 @@ for _lg_name in ("uvicorn", "uvicorn.error"):
     _uv_lg = logging.getLogger(_lg_name)
     _uv_lg.handlers = [_stdout_handler, _stderr_handler]
     _uv_lg.propagate = False
+
+_install_uvicorn_access_filter()
 
 logger = logging.getLogger("llm-triage-router")
 logger.info(f"Log level set to {_log_level_str} (from LOG_LEVEL env var)")
@@ -1621,6 +1644,14 @@ def _inject_langfuse_forward(
             body_to_send["metadata"]["parent_observation_id"] = span_id
 
 
+class _UpstreamHTTPException(HTTPException):
+    """Internal HTTPException carrying bounded upstream error text for failover classification."""
+
+    def __init__(self, status_code: int, detail: str, *, upstream_error_text: str = "") -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.upstream_error_text = upstream_error_text
+
+
 async def _execute_with_sticky_qfn(
     request: Request,
     target_model: str,
@@ -1682,7 +1713,10 @@ async def _execute_with_sticky_qfn(
         )
     except HTTPException as primary_exc:
         release_primary()
-        if not is_transient_status(primary_exc.status_code):
+        if not is_failover_eligible_error(
+            primary_exc.status_code,
+            getattr(primary_exc, "upstream_error_text", None),
+        ):
             raise
         sticky_qfn_router.mark_transient_failure(decision.primary_host)
         release_fallback = sticky_qfn_router.acquire(decision.fallback_host)
@@ -1699,7 +1733,10 @@ async def _execute_with_sticky_qfn(
             )
         except HTTPException as fb_exc:
             release_fallback()
-            if is_transient_status(fb_exc.status_code):
+            if is_failover_eligible_error(
+                fb_exc.status_code,
+                getattr(fb_exc, "upstream_error_text", None),
+            ):
                 sticky_qfn_router.mark_transient_failure(decision.fallback_host)
             raise
         record_local_backend_dispatch(
@@ -1776,8 +1813,20 @@ def extract_or_synthesize_session_id(body: dict, request: Request) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
 
+def _is_langfuse_aggregate_kpis_enabled() -> bool:
+    """Return True only when LANGFUSE_EXPORT_AGGREGATE_KPIS is explicitly enabled (default: false)."""
+    return os.getenv("LANGFUSE_EXPORT_AGGREGATE_KPIS", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 async def push_aggregate_scores():
-    """Push aggregate KPIs as Langfuse scores every 5 minutes."""
+    """Push aggregate KPIs as Langfuse scores every 5 minutes when explicitly enabled.
+
+    Disabled by default because Prometheus/Coroot scrape /metrics directly and periodic
+    aggregate score rows pollute Langfuse/ClickHouse scores tables.
+    """
+    if not _is_langfuse_aggregate_kpis_enabled():
+        logger.info("Langfuse aggregate KPI score export disabled (LANGFUSE_EXPORT_AGGREGATE_KPIS=false)")
+        return
     while True:
         await asyncio.sleep(300)
         lf = get_langfuse()
@@ -2176,7 +2225,11 @@ async def _register_openrouter_models_in_db(master_key: str):
                     "model": "openrouter/openrouter/auto",
                     "request_timeout": 120,
                 },
-                "model_info": {"is_public_model_group": True},
+                "model_info": {
+                    "is_public_model_group": True,
+                    "allowed_fails_policy": dict(OPENROUTER_COOLDOWN_POLICY["allowed_fails_policy"]),
+                    "cooldown_time": OPENROUTER_COOLDOWN_POLICY["cooldown_time"],
+                },
             },
             {
                 "model_name": "openrouter-auto-code",
@@ -2186,7 +2239,11 @@ async def _register_openrouter_models_in_db(master_key: str):
                     "drop_params": True,
                     "request_timeout": 120,
                 },
-                "model_info": {"is_public_model_group": True},
+                "model_info": {
+                    "is_public_model_group": True,
+                    "allowed_fails_policy": dict(OPENROUTER_COOLDOWN_POLICY["allowed_fails_policy"]),
+                    "cooldown_time": OPENROUTER_COOLDOWN_POLICY["cooldown_time"],
+                },
             },
             {
                 "model_name": "openrouter-muse-ember",
@@ -2196,7 +2253,11 @@ async def _register_openrouter_models_in_db(master_key: str):
                     "drop_params": True,
                     "request_timeout": 120,
                 },
-                "model_info": {"is_public_model_group": True},
+                "model_info": {
+                    "is_public_model_group": True,
+                    "allowed_fails_policy": dict(OPENROUTER_COOLDOWN_POLICY["allowed_fails_policy"]),
+                    "cooldown_time": OPENROUTER_COOLDOWN_POLICY["cooldown_time"],
+                },
             },
             {
                 "model_name": "openrouter-gpt-6.2-sol",
@@ -2511,6 +2572,7 @@ async def lifespan(app: FastAPI):
             logger.warning("Startup model metadata sync failed (%s)", type(exc).__name__)
 
     # Start background tasks before yield so they run during app lifetime
+    _install_uvicorn_access_filter()
     task = asyncio.create_task(push_aggregate_scores())
     model_sync_task = asyncio.create_task(_periodic_model_sync())
     metadata_sync_task = asyncio.create_task(_periodic_model_metadata_sync())
@@ -3468,15 +3530,18 @@ async def responses_api(request: Request):
                     if resp.status_code != 200:
                         error_body = await resp.aread()
                         await resp.aclose()
-                        logger.warning(
-                            f"Responses API stream failed ({resp.status_code}): {error_body[:300].decode('utf-8', errors='replace')}"
-                        )
+                        err_str = error_body[:300].decode("utf-8", errors="replace")
+                        logger.warning(f"Responses API stream failed ({resp.status_code}): {err_str}")
                         _end_child_span(
                             litellm_span_obj,
                             output={"status": resp.status_code, "error": "responses_stream_failed"},
                             metadata={"status": "failed"},
                         )
-                        raise HTTPException(status_code=resp.status_code, detail="Responses proxy failed")
+                        raise _UpstreamHTTPException(
+                            status_code=resp.status_code,
+                            detail="Responses proxy failed",
+                            upstream_error_text=err_str,
+                        )
 
                     async def response_streamer():
                         finalized = False
@@ -3609,13 +3674,18 @@ async def responses_api(request: Request):
                         raise HTTPException(status_code=502, detail="Responses proxy failed") from e
 
                     if r.status_code != 200:
+                        err_str = (r.text if isinstance(r.text, str) else "")[:300]
                         logger.warning(f"Responses API upstream failed ({r.status_code})")
                         _end_child_span(
                             litellm_span_obj,
                             output={"status": r.status_code, "error": "responses_upstream_failed"},
                             metadata={"status": "failed"},
                         )
-                        raise HTTPException(status_code=r.status_code, detail="Responses proxy failed")
+                        raise _UpstreamHTTPException(
+                            status_code=r.status_code,
+                            detail="Responses proxy failed",
+                            upstream_error_text=err_str,
+                        )
 
                     proxy_latency = (time.time() - proxy_start) * 1000.0
                     _end_child_span(
@@ -3949,44 +4019,14 @@ async def chat_completions(request: Request):
                             or_billed_cost_usd: float | None = None
                             or_generation_id: str | None = None
                             stream_usage: tuple[int, int, int] | None = None
+                            saw_done = False
+                            saw_finish_reason = False
                             sse_buffer = ""
                             decoder = codecs.getincrementaldecoder("utf-8")()
                             finalized = False
-                            try:
-                                async for chunk in r.aiter_bytes():
-                                    yield chunk
-                                    try:
-                                        sse_buffer += decoder.decode(chunk)
-                                        while "\n" in sse_buffer:
-                                            line, sse_buffer = sse_buffer.split("\n", 1)
-                                            line = line.strip()
-                                            if line.startswith("data:"):
-                                                data_str = line[5:].strip()
-                                                if data_str == "[DONE]":
-                                                    continue
-                                                try:
-                                                    data_json = orjson.loads(data_str)
-                                                    chunk_gen_id = _extract_openrouter_generation_id(data_json)
-                                                    if chunk_gen_id and or_generation_id is None:
-                                                        or_generation_id = chunk_gen_id
-                                                    chunk_model, chunk_cost = _extract_openrouter_telemetry(data_json)
-                                                    if chunk_model:
-                                                        or_served_model = chunk_model
-                                                    if chunk_cost is not None:
-                                                        or_billed_cost_usd = chunk_cost
-                                                    chunk_usage = _extract_usage_token_counts(data_json)
-                                                    if chunk_usage is not None:
-                                                        stream_usage = chunk_usage
-                                                    choices = data_json.get("choices", [])
-                                                    if choices and isinstance(choices[0], dict):
-                                                        delta = choices[0].get("delta")
-                                                        if isinstance(delta, dict):
-                                                            content = delta.get("content") or ""
-                                                            completion_chars += len(content)
-                                                except Exception:
-                                                    pass
-                                    except Exception:
-                                        pass
+
+                            async def _finalize_stream_success() -> None:
+                                nonlocal finalized
                                 proxy_latency = (time.time() - proxy_start) * 1000.0
                                 if _trace_session_id and stream_usage is not None:
                                     await get_switchyard_engine().record_session_usage(
@@ -4064,6 +4104,46 @@ async def chat_completions(request: Request):
                                     metadata=stream_parent_meta,
                                 )
                                 finalized = True
+
+                            try:
+                                async for chunk in r.aiter_bytes():
+                                    try:
+                                        sse_buffer += decoder.decode(chunk)
+                                        while "\n" in sse_buffer:
+                                            line, sse_buffer = sse_buffer.split("\n", 1)
+                                            line = line.strip()
+                                            if line.startswith("data:"):
+                                                data_str = line[5:].strip()
+                                                if data_str == "[DONE]":
+                                                    saw_done = True
+                                                    continue
+                                                try:
+                                                    data_json = orjson.loads(data_str)
+                                                    chunk_gen_id = _extract_openrouter_generation_id(data_json)
+                                                    if chunk_gen_id and or_generation_id is None:
+                                                        or_generation_id = chunk_gen_id
+                                                    chunk_model, chunk_cost = _extract_openrouter_telemetry(data_json)
+                                                    if chunk_model:
+                                                        or_served_model = chunk_model
+                                                    if chunk_cost is not None:
+                                                        or_billed_cost_usd = chunk_cost
+                                                    chunk_usage = _extract_usage_token_counts(data_json)
+                                                    if chunk_usage is not None:
+                                                        stream_usage = chunk_usage
+                                                    choices = data_json.get("choices", [])
+                                                    if choices and isinstance(choices[0], dict):
+                                                        if choices[0].get("finish_reason"):
+                                                            saw_finish_reason = True
+                                                        delta = choices[0].get("delta")
+                                                        if isinstance(delta, dict):
+                                                            content = delta.get("content") or ""
+                                                            completion_chars += len(content)
+                                                except Exception:
+                                                    pass
+                                    except Exception:
+                                        pass
+                                    yield chunk
+                                await _finalize_stream_success()
                             except Exception as ex:
                                 logger.error(f"Stream error: {ex}")
                                 if on_stream_error is not None:
@@ -4082,15 +4162,18 @@ async def chat_completions(request: Request):
                                 finalized = True
                             finally:
                                 if not finalized:
-                                    _end_child_span(
-                                        litellm_span_obj,
-                                        output={"error": "cancelled"},
-                                        metadata={"status": "cancelled"},
-                                    )
-                                    _end_parent_obs(
-                                        parent_obs,
-                                        output={"error": "cancelled", "route": "litellm_fallback", "stream": True},
-                                    )
+                                    if saw_done or saw_finish_reason or (stream_usage is not None):
+                                        await _finalize_stream_success()
+                                    else:
+                                        _end_child_span(
+                                            litellm_span_obj,
+                                            output={"error": "cancelled"},
+                                            metadata={"status": "cancelled"},
+                                        )
+                                        _end_parent_obs(
+                                            parent_obs,
+                                            output={"error": "cancelled", "route": "litellm_fallback", "stream": True},
+                                        )
                                 await r.aclose()
                                 if on_release is not None:
                                     on_release()
@@ -4115,9 +4198,10 @@ async def chat_completions(request: Request):
                             output={"status": r.status_code, "error": "litellm_stream_failed"},
                             metadata={"status": "failed"},
                         )
-                        raise HTTPException(
+                        raise _UpstreamHTTPException(
                             status_code=r.status_code,
                             detail="LiteLLM upstream request failed",
+                            upstream_error_text=err_str,
                         )
                 else:
                     logger.info(f"Proxying to LiteLLM as model={model_name}")
@@ -4224,16 +4308,18 @@ async def chat_completions(request: Request):
                             headers=non_stream_headers or None,
                         )
                     else:
-                        logger.warning(f"LiteLLM failed ({response.status_code}): {response.text[:300]}")
+                        err_str = (response.text if isinstance(response.text, str) else "")[:300]
+                        logger.warning(f"LiteLLM failed ({response.status_code}): {err_str}")
                         # Finalize child span before raising on non-200 response
                         _end_child_span(
                             litellm_span_obj,
                             output={"status": response.status_code, "error": "litellm_upstream_failed"},
                             metadata={"status": "failed"},
                         )
-                        raise HTTPException(
+                        raise _UpstreamHTTPException(
                             status_code=response.status_code,
                             detail="LiteLLM upstream request failed",
+                            upstream_error_text=err_str,
                         )
             except HTTPException:
                 raise

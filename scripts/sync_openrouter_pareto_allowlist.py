@@ -50,7 +50,6 @@ DEFAULT_GUARDRAIL_EXTRA_MODELS: tuple[str, ...] = (
     "google/gemini-decision-2",
     "perplexity/pplx-decider-v1.3:free",
     "perplexity/pplx-decider-flash-v1.3:free",
-    "langchain/raven-1:free",
     "langchain/raven-1",
 )
 DEFAULT_ALERT_THRESHOLDS: tuple[int, ...] = (50, 80, 95, 100)

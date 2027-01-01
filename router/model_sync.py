@@ -97,7 +97,50 @@ X570_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 0.95}
 X570_EXTRA_BODY: dict[str, Any] = {"top_k": 64}
 GX10_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 1.0}
 GX10_EXTRA_BODY: dict[str, Any] = {"min_p": 0.005, "top_k": 0}
+DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS = 256
+DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS = 128
+GX10_VL_EXTRA_BODY: dict[str, Any] = {
+    **GX10_EXTRA_BODY,
+    "reasoning_budget_tokens": DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS,
+}
+GX10_HASS_EXTRA_BODY: dict[str, Any] = {
+    **GX10_EXTRA_BODY,
+    "reasoning_budget_tokens": DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS,
+}
 LOW_REASONING_EFFORT: dict[str, Any] = {"reasoning_effort": "low"}
+OPENROUTER_COOLDOWN_POLICY: dict[str, Any] = {
+    "allowed_fails_policy": {
+        "TimeoutErrorAllowedFails": 2,
+        "InternalServerErrorAllowedFails": 2,
+        "RateLimitErrorAllowedFails": 2,
+    },
+    "cooldown_time": 30,
+}
+
+
+def _env_reasoning_budget(env_name: str, default: int) -> int:
+    """Parse a positive integer reasoning token budget from the environment, falling back to default."""
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        if val > 0:
+            return val
+    except ValueError:
+        pass
+    logger.warning("Invalid %s=%r; defaulting to %d", env_name, raw, default)
+    return default
+
+
+def _openrouter_cooldown_model_info() -> dict[str, Any]:
+    """Return a fresh model_info dict with public visibility and OpenRouter cooldown overrides."""
+    return {
+        "is_public_model_group": True,
+        "allowed_fails_policy": dict(OPENROUTER_COOLDOWN_POLICY["allowed_fails_policy"]),
+        "cooldown_time": OPENROUTER_COOLDOWN_POLICY["cooldown_time"],
+    }
+
 
 # LiteLLM's GET /model/info (remove_sensitive_info_from_deployment, checked on v1.108.0) pops these
 # litellm_params and masks every other key, at any depth, with one of _MASKED_SEGMENTS as an
@@ -462,6 +505,10 @@ class ModelRegistrySync:
     def build_gx10_models(self) -> list[dict[str, Any]]:
         """Build model definitions for the GX10 inference server (Mistral 5 Nano on Basalt)."""
         gx10_base = self.gx10_llm_url if self.gx10_llm_url.endswith("/v1") else f"{self.gx10_llm_url}/v1"
+        vl_budget = _env_reasoning_budget("GX10_VL_REASONING_BUDGET_TOKENS", DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS)
+        hass_budget = _env_reasoning_budget(
+            "GX10_HASS_REASONING_BUDGET_TOKENS", DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS
+        )
         return [
             {
                 "model_name": "gx10-llm",
@@ -513,7 +560,7 @@ class ModelRegistrySync:
                     "api_key": "local-token",
                     "request_timeout": 600,
                     **GX10_SAMPLING,
-                    "extra_body": dict(GX10_EXTRA_BODY),
+                    "extra_body": {**GX10_EXTRA_BODY, "reasoning_budget_tokens": hass_budget},
                     **LOW_REASONING_EFFORT,
                 },
                 "model_info": {
@@ -534,7 +581,7 @@ class ModelRegistrySync:
                     "api_key": "local-token",
                     "request_timeout": 500,
                     **GX10_SAMPLING,
-                    "extra_body": dict(GX10_EXTRA_BODY),
+                    "extra_body": {**GX10_EXTRA_BODY, "reasoning_budget_tokens": vl_budget},
                     **LOW_REASONING_EFFORT,
                 },
                 "model_info": {
@@ -557,7 +604,7 @@ class ModelRegistrySync:
                     "api_key": "local-token",
                     "request_timeout": 500,
                     **GX10_SAMPLING,
-                    "extra_body": dict(GX10_EXTRA_BODY),
+                    "extra_body": {**GX10_EXTRA_BODY, "reasoning_budget_tokens": vl_budget},
                     **LOW_REASONING_EFFORT,
                 },
                 "model_info": {
@@ -643,7 +690,7 @@ class ModelRegistrySync:
                     "model": "openrouter/openrouter/auto",
                     "request_timeout": 120,
                 },
-                "model_info": {"is_public_model_group": True},
+                "model_info": _openrouter_cooldown_model_info(),
             },
             {
                 "model_name": "openrouter-auto-code",
@@ -653,7 +700,7 @@ class ModelRegistrySync:
                     "drop_params": True,
                     "request_timeout": 120,
                 },
-                "model_info": {"is_public_model_group": True},
+                "model_info": _openrouter_cooldown_model_info(),
             },
             {
                 "model_name": "openrouter-muse-ember",
@@ -663,7 +710,7 @@ class ModelRegistrySync:
                     "drop_params": True,
                     "request_timeout": 120,
                 },
-                "model_info": {"is_public_model_group": True},
+                "model_info": _openrouter_cooldown_model_info(),
             },
             {
                 "model_name": "openrouter-gpt-6.2-sol",
