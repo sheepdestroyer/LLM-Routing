@@ -154,7 +154,7 @@ def test_local_llm_vl_retry_timeout_and_cooldown_policy():
     assert dep["litellm_params"]["extra_body"] == {
         "min_p": 0.005,
         "top_k": 0,
-        "reasoning_budget_tokens": 256,
+        "reasoning_budget_tokens": 128,
     }
     assert dep["litellm_params"]["reasoning_effort"] == "low"
     assert not {"presence_penalty", "repeat_penalty", "seed"} & set(dep["litellm_params"])

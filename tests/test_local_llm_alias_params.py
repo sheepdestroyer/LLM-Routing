@@ -79,9 +79,9 @@ def test_profiles():
     assert X570_EXTRA_BODY == {"top_k": 64}
     assert GX10_SAMPLING == {"temperature": 1.0, "top_p": 1.0}
     assert GX10_EXTRA_BODY == {"min_p": 0.005, "top_k": 0}
-    assert GX10_VL_EXTRA_BODY == {"min_p": 0.005, "top_k": 0, "reasoning_budget_tokens": 256}
+    assert GX10_VL_EXTRA_BODY == {"min_p": 0.005, "top_k": 0, "reasoning_budget_tokens": 128}
     assert GX10_HASS_EXTRA_BODY == {"min_p": 0.005, "top_k": 0, "reasoning_budget_tokens": 128}
-    assert DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS == 256
+    assert DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS == 128
     assert DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS == 128
     assert LOW_REASONING_EFFORT == {"reasoning_effort": "low"}
 
@@ -101,7 +101,7 @@ def test_gx10_reasoning_budget_env_overrides(monkeypatch):
     monkeypatch.setenv("GX10_VL_REASONING_BUDGET_TOKENS", "0")
     monkeypatch.setenv("GX10_HASS_REASONING_BUDGET_TOKENS", "bad")
     by_name_fallback = {m["model_name"]: m for m in sync.build_gx10_models()}
-    assert by_name_fallback["local-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 256
+    assert by_name_fallback["local-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128
     assert by_name_fallback["gx10-llm-hass"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128
 
 
@@ -140,3 +140,55 @@ def test_model_sync_alias_params_match_config_yaml():
 
     bodies = [sync_deployments[name]["litellm_params"]["extra_body"] for name in EXPECTED]
     assert len({id(body) for body in bodies}) == len(bodies)
+
+
+def test_render_litellm_config_applies_gx10_budget_overrides(tmp_path):
+    """start-stack.sh render_litellm_config() applies GX10_*_REASONING_BUDGET_TOKENS overrides to static YAML."""
+    import os
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[1]
+    script = (repo / "start-stack.sh").read_text(encoding="utf-8")
+    derive_block = script[script.index("derive_external_service_urls()") : script.index("env_var_source()")]
+    render_block = script[script.index("render_litellm_config()") : script.index("render_router_config()")]
+    driver = f"""set -euo pipefail
+WORKDIR={str(repo)!r}
+DATA_ROOT={str(tmp_path)!r}
+VALKEY_CACHE_PORT=6379
+ROUTER_PORT=5000
+PUBLIC_BASE_URL=https://llm-routing.vendeuvre.lan
+ROUTING_DOMAIN=vendeuvre.lan
+LLAMA_SERVER_URL=http://127.0.0.1:8083
+LLAMA_CLASSIFIER_URL=http://127.0.0.1:8086/v1
+GX10_LLM_URL=http://192.168.0.31:8080
+X570_LLM_URL=http://127.0.0.1:8087
+FREELLMAPI_URL=http://127.0.0.1:3015/v1
+{derive_block}
+{render_block}
+render_litellm_config
+"""
+    env = {
+        **os.environ,
+        "GX10_VL_REASONING_BUDGET_TOKENS": "512",
+        "GX10_HASS_REASONING_BUDGET_TOKENS": "64",
+    }
+    res = subprocess.run(["bash", "-c", driver], env=env, capture_output=True, text=True, check=True)
+    assert "LiteLLM config rendered" in res.stdout
+    rendered = yaml.safe_load((tmp_path / "litellm-rendered" / "config.yaml").read_text(encoding="utf-8"))
+    deps = {m["model_name"]: m for m in rendered["model_list"]}
+    assert deps["local-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 512
+    assert deps["gx10-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 512
+    assert deps["gx10-llm-hass"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 64
+
+    # Invalid / non-positive values preserve config.yaml defaults (128)
+    env_bad = {
+        **os.environ,
+        "GX10_VL_REASONING_BUDGET_TOKENS": "0",
+        "GX10_HASS_REASONING_BUDGET_TOKENS": "bad",
+    }
+    subprocess.run(["bash", "-c", driver], env=env_bad, capture_output=True, text=True, check=True)
+    rendered_bad = yaml.safe_load((tmp_path / "litellm-rendered" / "config.yaml").read_text(encoding="utf-8"))
+    deps_bad = {m["model_name"]: m for m in rendered_bad["model_list"]}
+    assert deps_bad["local-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128
+    assert deps_bad["gx10-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128
+    assert deps_bad["gx10-llm-hass"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128

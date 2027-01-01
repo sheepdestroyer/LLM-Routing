@@ -273,7 +273,7 @@ model_list:
     extra_body:
       min_p: 0.005
       top_k: 0
-      reasoning_budget_tokens: 256
+      reasoning_budget_tokens: 128
     reasoning_effort: low
     request_timeout: 500
   model_name: gx10-llm-vl
@@ -321,7 +321,7 @@ model_list:
     extra_body:
       min_p: 0.005
       top_k: 0
-      reasoning_budget_tokens: 256
+      reasoning_budget_tokens: 128
     reasoning_effort: low
     # 500 s leaves the x570-llm-vl fallback (reasoning_effort: low, ~6 s/page median) time
     # to answer inside the 600 s client budget of the DIVORCE-IA page reader.
