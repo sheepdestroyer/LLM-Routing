@@ -1028,6 +1028,51 @@ render_litellm_config() {
         -e "s|X570_LLM_URL_PLACEHOLDER|${x570_llm_url}|g" \
         -e "s|FREELLMAPI_URL_PLACEHOLDER|${freellmapi_url}|g" \
         "${WORKDIR}/litellm/config.yaml" > "${rendered_dir}/config.yaml"
+    # Apply optional GX10 Basalt reasoning_budget_tokens overrides from .env onto
+    # static YAML deployments (LiteLLM serves YAML models as db_model=False, which
+    # ModelRegistrySync skips). Non-positive or invalid values keep config.yaml defaults.
+    python3 - "${rendered_dir}/config.yaml" <<'PY'
+import os, re, sys
+
+def _pos_int(var: str) -> int | None:
+    raw = os.environ.get(var, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+overrides: dict[str, int] = {}
+vl = _pos_int("GX10_VL_REASONING_BUDGET_TOKENS")
+if vl is not None:
+    overrides["gx10-llm-vl"] = vl
+    overrides["local-llm-vl"] = vl
+hass = _pos_int("GX10_HASS_REASONING_BUDGET_TOKENS")
+if hass is not None:
+    overrides["gx10-llm-hass"] = hass
+
+if overrides:
+    path = sys.argv[1]
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    parts = re.split(r"(?m)(?=^- litellm_params:)", text)
+    out = []
+    for part in parts:
+        m = re.search(r"(?m)^  model_name:\s*(\S+)\s*$", part)
+        if m and m.group(1) in overrides:
+            budget = overrides[m.group(1)]
+            part = re.sub(
+                r"(?m)^(\s*reasoning_budget_tokens:\s*)\d+(\s*)$",
+                rf"\g<1>{budget}\2",
+                part,
+                count=1,
+            )
+        out.append(part)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("".join(out))
+PY
     # Validate no unresolved placeholders remain
     if grep -E -q 'VALKEY_CACHE_PORT_PLACEHOLDER|ROUTER_PORT_PLACEHOLDER|LLAMA_SERVER_URL_PLACEHOLDER|LLAMA_CLASSIFIER_URL_PLACEHOLDER|GX10_LLM_URL_PLACEHOLDER|X570_LLM_URL_PLACEHOLDER|FREELLMAPI_URL_PLACEHOLDER' "${rendered_dir}/config.yaml"; then
         echo "❌ Error: Unresolved placeholders remain in ${rendered_dir}/config.yaml" >&2

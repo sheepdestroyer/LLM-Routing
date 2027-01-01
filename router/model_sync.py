@@ -97,7 +97,7 @@ X570_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 0.95}
 X570_EXTRA_BODY: dict[str, Any] = {"top_k": 64}
 GX10_SAMPLING: dict[str, Any] = {"temperature": 1.0, "top_p": 1.0}
 GX10_EXTRA_BODY: dict[str, Any] = {"min_p": 0.005, "top_k": 0}
-DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS = 256
+DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS = 128
 DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS = 128
 GX10_VL_EXTRA_BODY: dict[str, Any] = {
     **GX10_EXTRA_BODY,
