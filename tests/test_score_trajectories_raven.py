@@ -272,6 +272,7 @@ def test_model_auth_base_url_and_http_helpers(monkeypatch):
         "userId": "u1",
         "timestamp": "2026-12-17T11:00:00Z",
         "name": "root-name",
+        "tags": [],
     }
     assert got[1]["timestamp"] == "2026-12-17T10:00:00Z" and got[1]["name"] == "late-root"
     assert got[2]["name"] == "trace-two"
@@ -1402,6 +1403,7 @@ def test_hindsight_native_trace_fetch_build_parse_and_render(tmp_path: Path, cap
         patch.object(mod, "fetch_hindsight_summary", return_value={"available": True, "bank_id": "hermes"}),
         patch.object(mod, "fetch_hindsight_llm_traces", return_value=hs_batch),
         patch.object(mod, "evaluate_trajectory_raven", side_effect=_fake_eval),
+        patch.object(mod, "post_hindsight_langfuse_scores", return_value=3) as mock_post_hs,
     ):
         rc = mod.main(
             [
@@ -1417,6 +1419,7 @@ def test_hindsight_native_trace_fetch_build_parse_and_render(tmp_path: Path, cap
             ]
         )
     assert rc == 0
+    assert mock_post_hs.call_count == 1
     captured = capsys.readouterr()
     assert "failed to evaluate Hindsight trace hs-fail" in captured.err
     payload = json.loads(captured.out)
@@ -1425,17 +1428,19 @@ def test_hindsight_native_trace_fetch_build_parse_and_render(tmp_path: Path, cap
     assert audit["failed_count"] == 1
     assert audit["summary"]["traces_scored"] == 1
     assert audit["traces"][0]["trace_id"] == "hs-ok-1"
+    assert audit["traces"][0]["scores_written"] == 3
     saved = json.loads(state_file.read_text(encoding="utf-8"))
     assert "hs-ok-1" in saved["scored_hindsight_traces"]
     assert "hs-ok-2" not in saved["scored_hindsight_traces"]
 
-    # --dry-run does not save scored_hindsight_traces; --no-hindsight-trace-eval skips entirely
+    # --dry-run does not save scored_hindsight_traces or post Langfuse scores; --no-hindsight-trace-eval skips entirely
     with (
         patch.object(mod, "fetch_recent_traces", return_value=[]),
         patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
         patch.object(mod, "fetch_hindsight_summary", return_value={"available": True, "bank_id": "hermes"}),
         patch.object(mod, "fetch_hindsight_llm_traces", return_value=[_sample_hindsight_item("hs-dry")]),
         patch.object(mod, "evaluate_trajectory_raven", return_value=_sample_hindsight_raven_response()),
+        patch.object(mod, "post_hindsight_langfuse_scores") as mock_post_hs_dry,
     ):
         rc_dry = mod.main(
             [
@@ -1449,6 +1454,7 @@ def test_hindsight_native_trace_fetch_build_parse_and_render(tmp_path: Path, cap
             ]
         )
     assert rc_dry == 0
+    assert mock_post_hs_dry.call_count == 0
     assert "## Hindsight Internal LLM Trace Audit" in capsys.readouterr().out
     assert "hs-dry" not in json.loads(state_file.read_text(encoding="utf-8"))["scored_hindsight_traces"]
 
@@ -1593,3 +1599,221 @@ def test_raven_retry_on_429_and_pacing(tmp_path: Path, monkeypatch):
         )
     assert rc == 0
     assert pace_sleeps == [pytest.approx(0.8)]
+
+
+def test_probe_filtering_and_hindsight_langfuse_score_persistence(tmp_path: Path, capsys):
+    # 1. _extract_item_tags across tags, traceTags, metadata.tags, non-strings, and duplicates
+    assert mod._extract_item_tags(
+        {
+            "tags": ["hermes", " ", 123, "hermes"],
+            "traceTags": ["cron", "hermes"],
+            "metadata": {"tags": ["tb41", "cron", 456]},
+        }
+    ) == ["hermes", "cron", "tb41"]
+    assert mod._extract_item_tags({"tags": "not-a-list", "metadata": "not-a-map"}) == []
+
+    # 2. Summary-level probe skips (verify-script, e2e-verify-, models probe, benchmark/tb41)
+    assert mod.probe_skip_reason_from_summary("e2e-verify-deadbeef", []) == "verify_script_probe"
+    assert mod.probe_skip_reason_from_summary("my-verify-script-run", []) == "verify_script_probe"
+    assert mod.probe_skip_reason_from_summary("litellm-/v1/models-1", []) == "models_probe"
+    assert mod.probe_skip_reason_from_summary("tb41-trial-001", []) == "benchmark_tag"
+    assert mod.probe_skip_reason_from_summary("s1", [{"id": "t1", "userId": "verify-script"}]) == "verify_script_probe"
+    assert mod.probe_skip_reason_from_summary("s1", [{"id": "t1", "name": "litellm-/v1/models"}]) == "models_probe"
+    assert mod.probe_skip_reason_from_summary("s1", [{"id": "t1", "tags": ["benchmark"]}]) == "benchmark_tag"
+    assert mod.probe_skip_reason_from_summary("hermes-abc", [{"id": "t1", "userId": "boy"}]) is None
+
+    # 3. Detail-level probe skips (observation name/tags/metadata + 0-tool single-turn non-agentic probe)
+    single_traj = [
+        {"role": "system", "content": "meta"},
+        {"role": "user", "content": "ping"},
+        {"role": "assistant", "content": "pong"},
+    ]
+    assert mod.probe_skip_reason("e2e-verify-1", [{"id": "t1"}], single_traj) == "verify_script_probe"
+    assert (
+        mod.probe_skip_reason(
+            "trace:t1",
+            [{"id": "t1", "observations": ["skip", {"name": "litellm-/v1/models"}]}],
+            single_traj,
+        )
+        == "models_probe"
+    )
+    assert (
+        mod.probe_skip_reason(
+            "trace:t1",
+            [{"id": "t1", "observations": [{"name": "gen", "tags": ["tb41"]}]}],
+            single_traj,
+        )
+        == "benchmark_tag"
+    )
+    assert (
+        mod.probe_skip_reason(
+            "trace:t1",
+            [{"id": "t1", "observations": [{"name": "gen", "metadata": {"suite": "benchmark-v2"}}]}],
+            single_traj,
+        )
+        == "benchmark_tag"
+    )
+    # 0-tool single-turn probe with synthetic session & no agent metadata -> skipped
+    assert (
+        mod.probe_skip_reason(
+            "trace:t1",
+            [{"id": "t1", "userId": "default_user_id", "observations": [{"name": "litellm_request", "metadata": {}}]}],
+            single_traj,
+        )
+        == "single_turn_non_agentic_probe"
+    )
+    assert (
+        mod.probe_skip_reason(
+            "sess-anon-123",
+            [{"id": "t1", "userId": "", "observations": [{"name": "litellm_request"}]}],
+            single_traj,
+        )
+        == "single_turn_non_agentic_probe"
+    )
+    # Kept when any agent signal is present: tools, multi-turn, multi-trace, agent metadata, tags, or named user
+    tool_traj = [
+        {"role": "system", "content": "meta"},
+        {"role": "user", "content": "check"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    assert mod.probe_skip_reason("trace:t1", [{"id": "t1", "userId": ""}], tool_traj) is None
+    assert (
+        mod.probe_skip_reason(
+            "trace:t1",
+            [{"id": "t1", "userId": ""}, {"id": "t2", "userId": ""}],
+            single_traj,
+        )
+        is None
+    )
+    assert (
+        mod.probe_skip_reason(
+            "trace:t1",
+            [{"id": "t1", "userId": "", "tags": ["hermes"]}],
+            single_traj,
+        )
+        is None
+    )
+    assert (
+        mod.probe_skip_reason(
+            "trace:t1",
+            [{"id": "t1", "userId": "", "observations": [{"name": "gen", "tags": ["vision-ocr"]}]}],
+            single_traj,
+        )
+        is None
+    )
+    assert (
+        mod.probe_skip_reason(
+            "trace:t1",
+            [{"id": "t1", "userId": "", "observations": [{"name": "gen", "metadata": {"profile": "hermes"}}]}],
+            single_traj,
+        )
+        is None
+    )
+    assert mod.probe_skip_reason("hermes-sess-1", [{"id": "t1", "userId": ""}], single_traj) is None
+
+    # 4. fetch_recent_traces & fetch_trace_detail preserve merged tags
+    obs_pages = {
+        "data": [
+            {
+                "traceId": "tr-tag",
+                "sessionId": "s-tag",
+                "userId": "u1",
+                "startTime": "2027-01-01T00:00:00Z",
+                "tags": ["hermes"],
+            },
+            {
+                "traceId": "tr-tag",
+                "sessionId": "s-tag",
+                "userId": "u1",
+                "startTime": "2027-01-01T00:00:01Z",
+                "tags": ["hermes", "cron"],
+            },
+        ]
+    }
+    with patch.object(mod, "_http_json", return_value=obs_pages):
+        recent = mod.fetch_recent_traces("http://lf:3001", "auth", from_timestamp="2027-01-01T00:00:00Z")
+    assert recent[0]["tags"] == ["hermes", "cron"]
+
+    with patch.object(mod, "_http_json", side_effect=[obs_pages, {"data": []}]):
+        detail = mod.fetch_trace_detail("http://lf:3001", "auth", "tr-tag")
+    assert detail["tags"] == ["hermes", "cron"]
+
+    # 5. post_hindsight_langfuse_scores writes 3 session-level scores under hindsight-<bank>
+    hs_res = mod.parse_hindsight_raven_response(
+        _sample_hindsight_raven_response(),
+        _sample_hindsight_item("hs-persist-1"),
+        model="langchain/raven-1",
+    )
+    posted: list[dict[str, Any]] = []
+
+    def _capture_post(url: str, *, method: str = "GET", headers=None, payload=None, timeout_s=15.0):
+        posted.append({"url": url, "method": method, "payload": payload})
+        return {"id": payload["id"]}
+
+    with patch.object(mod, "_http_json", side_effect=_capture_post):
+        written = mod.post_hindsight_langfuse_scores("http://127.0.0.1:3001/", "auth-w", hs_res, bank="hermes")
+    assert written == 3
+    assert [p["payload"]["name"] for p in posted] == list(mod.HINDSIGHT_SCORE_NAMES)
+    assert all(p["payload"]["sessionId"] == "hindsight-hermes" for p in posted)
+    assert all("traceId" not in p["payload"] for p in posted)
+    assert all(p["payload"]["metadata"]["hindsight_trace_id"] == "hs-persist-1" for p in posted)
+
+    # 6. main() skips summary-level probes without fetching detail AND skips detail-level probes without calling Raven
+    env_file = tmp_path / "probe.env"
+    env_file.write_text(
+        "OPENROUTER_API_KEY=or-k\nLANGFUSE_READ_PUBLIC_KEY=pk-r\nLANGFUSE_READ_SECRET_KEY=sk-r\n",
+        encoding="utf-8",
+    )
+    traces = [
+        {"id": "p1", "sessionId": "e2e-verify-1234", "userId": "verify-script", "timestamp": "2027-01-01T00:01:00Z"},
+        {"id": "p2", "sessionId": "trace:p2", "userId": "", "timestamp": "2027-01-01T00:00:00Z"},
+    ]
+    detail_probe = {
+        "id": "p2",
+        "sessionId": None,
+        "userId": None,
+        "timestamp": "2027-01-01T00:00:00Z",
+        "tags": [],
+        "scores": [],
+        "observations": [
+            {
+                "id": "o2",
+                "type": "GENERATION",
+                "name": "litellm_request",
+                "startTime": "2027-01-01T00:00:00Z",
+                "input": [{"role": "user", "content": "Say hi"}],
+                "output": {"role": "assistant", "content": "hi"},
+            }
+        ],
+    }
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=traces),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+        patch.object(mod, "fetch_trace_detail", return_value=detail_probe) as mock_det,
+        patch.object(mod, "evaluate_trajectory_raven") as mock_eval,
+        patch.object(mod, "fetch_hindsight_summary", return_value=None),
+    ):
+        rc_probe = mod.main(
+            [
+                "--dry-run",
+                "--no-hindsight-trace-eval",
+                "--json",
+                "--env-file",
+                str(env_file),
+                "--state-file",
+                str(tmp_path / "probe-state.json"),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
+            ]
+        )
+    assert rc_probe == 0
+    assert mock_det.call_count == 1  # p1 skipped before detail fetch; p2 skipped after detail check
+    assert mock_eval.call_count == 0
+    probe_out = json.loads(capsys.readouterr().out)
+    assert probe_out["skipped_count"] == 2
+    assert probe_out["summary"]["sessions_scored"] == 0

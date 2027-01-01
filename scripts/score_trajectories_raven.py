@@ -25,8 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -143,6 +143,14 @@ MEMORY_HELPFULNESS_OPTIONS: tuple[str, ...] = (
 GATEWAY_GENERATION_NAMES = frozenset({"litellm_request", "litellm-acompletion"})
 SKIP_OBSERVATION_NAMES = frozenset({"raw_gen_ai_request"})
 VALID_OPENAI_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
+PROBE_NAME_MARKERS: tuple[str, ...] = ("litellm-/v1/models", "/v1/models")
+PROBE_USER_IDS: frozenset[str] = frozenset({"verify-script"})
+PROBE_SESSION_PREFIXES: tuple[str, ...] = ("e2e-verify-", "verify-script")
+BENCHMARK_MARKERS: tuple[str, ...] = ("benchmark", "tb41")
+GENERIC_USER_IDS: frozenset[str] = frozenset({"", "unknown", "default_user_id", "anonymous"})
+AGENT_METADATA_KEYS: frozenset[str] = frozenset(
+    {"agent", "agent_name", "hermes", "profile", "tool_call_count", "cron_job", "platform"}
+)
 
 RAVEN_QUESTIONS: dict[str, dict[str, Any]] = {
     "raven_task_completed": {
@@ -237,6 +245,7 @@ class HindsightTraceEvalResult:
     raven_cost_usd: float
     severity: float
     tuning_hints: tuple[str, ...]
+    scores_written: int = 0
 
 
 @dataclass(frozen=True)
@@ -428,6 +437,102 @@ def _cursor_from_payload(payload: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _extract_item_tags(item: Mapping[str, Any]) -> list[str]:
+    """Extract normalized non-empty string tags from an observation/trace dict."""
+    tags: list[str] = []
+    for key in ("tags", "traceTags"):
+        raw = item.get(key)
+        if isinstance(raw, list):
+            for tag in raw:
+                if isinstance(tag, str) and tag.strip() and tag.strip() not in tags:
+                    tags.append(tag.strip())
+    meta = item.get("metadata")
+    if isinstance(meta, Mapping) and isinstance(meta.get("tags"), list):
+        for tag in meta["tags"]:
+            if isinstance(tag, str) and tag.strip() and tag.strip() not in tags:
+                tags.append(tag.strip())
+    return tags
+
+
+def _has_benchmark_marker(values: Iterable[str]) -> bool:
+    for val in values:
+        low = val.lower()
+        if any(marker in low for marker in BENCHMARK_MARKERS):
+            return True
+    return False
+
+
+def probe_skip_reason_from_summary(
+    session_id: str,
+    session_traces: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Return a skip reason if session/trace summaries identify a non-agentic or benchmark probe."""
+    sid_low = session_id.strip().lower()
+    if any(sid_low.startswith(p) for p in PROBE_SESSION_PREFIXES) or "verify-script" in sid_low:
+        return "verify_script_probe"
+    if any(marker in sid_low for marker in PROBE_NAME_MARKERS):
+        return "models_probe"
+    if _has_benchmark_marker((sid_low,)):
+        return "benchmark_tag"
+    for trace in session_traces:
+        uid = str(trace.get("userId") or "").strip().lower()
+        name = str(trace.get("name") or "").strip().lower()
+        tags = _extract_item_tags(trace)
+        if uid in PROBE_USER_IDS:
+            return "verify_script_probe"
+        if any(marker in name for marker in PROBE_NAME_MARKERS):
+            return "models_probe"
+        if _has_benchmark_marker((uid, name, *tags)):
+            return "benchmark_tag"
+    return None
+
+
+def probe_skip_reason(
+    session_id: str,
+    trace_details: Sequence[Mapping[str, Any]],
+    trajectory: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Return a skip reason for non-agentic probes before calling paid langchain/raven-1."""
+    summary_reason = probe_skip_reason_from_summary(session_id, trace_details)
+    if summary_reason is not None:
+        return summary_reason
+
+    has_agent_meta = bool(session_id) and not session_id.startswith(("trace:", "sess-"))
+    for trace in trace_details:
+        uid = str(trace.get("userId") or "").strip().lower()
+        if uid not in GENERIC_USER_IDS:
+            has_agent_meta = True
+        if _extract_item_tags(trace):
+            has_agent_meta = True
+        for obs in trace.get("observations") or []:
+            if not isinstance(obs, Mapping):
+                continue
+            obs_name = str(obs.get("name") or "").strip().lower()
+            if any(marker in obs_name for marker in PROBE_NAME_MARKERS):
+                return "models_probe"
+            obs_tags = _extract_item_tags(obs)
+            if _has_benchmark_marker((obs_name, *obs_tags)):
+                return "benchmark_tag"
+            if obs_tags:
+                has_agent_meta = True
+            meta = obs.get("metadata")
+            if isinstance(meta, Mapping):
+                if any(str(k).lower() in AGENT_METADATA_KEYS for k in meta):
+                    has_agent_meta = True
+                if _has_benchmark_marker(
+                    str(v) for k, v in meta.items() if str(k).lower() in {"benchmark", "suite", "run_tag", "tag"}
+                ):
+                    return "benchmark_tag"
+
+    if len(trace_details) == 1 and not has_agent_meta:
+        has_tools = any(m.get("role") == "tool" or bool(m.get("tool_calls")) for m in trajectory)
+        user_turns = sum(1 for m in trajectory if m.get("role") == "user")
+        asst_turns = sum(1 for m in trajectory if m.get("role") == "assistant")
+        if not has_tools and user_turns <= 1 and asst_turns <= 1:
+            return "single_turn_non_agentic_probe"
+    return None
+
+
 def fetch_recent_traces(
     base_url: str,
     read_auth_b64: str,
@@ -466,6 +571,7 @@ def fetch_recent_traces(
                 if not isinstance(trace_id, str) or not trace_id:
                     continue
                 name = item.get("traceName") or (item.get("name") if item.get("isRootObservation") else None)
+                item_tags = _extract_item_tags(item)
                 summary = by_trace.get(trace_id)
                 if summary is None:
                     by_trace[trace_id] = {
@@ -474,6 +580,7 @@ def fetch_recent_traces(
                         "userId": item.get("userId"),
                         "timestamp": item.get("startTime") or "",
                         "name": name,
+                        "tags": list(item_tags),
                     }
                     continue
                 start_time = item.get("startTime")
@@ -489,6 +596,9 @@ def fetch_recent_traces(
                     summary["userId"] = item["userId"]
                 if not summary.get("name") and name:
                     summary["name"] = name
+                for tag in item_tags:
+                    if tag not in summary["tags"]:
+                        summary["tags"].append(tag)
         cursor = _cursor_from_payload(payload)
         if not cursor:
             break
@@ -594,7 +704,11 @@ def fetch_trace_detail(
     )
     starts = [o["startTime"] for o in observations if isinstance(o.get("startTime"), str) and o.get("startTime")]
     total_cost = 0.0
+    trace_tags: list[str] = []
     for obs in observations:
+        for tag in _extract_item_tags(obs):
+            if tag not in trace_tags:
+                trace_tags.append(tag)
         cost = _as_float(obs.get("totalCost"))
         if cost is not None and cost > 0.0:
             total_cost += cost
@@ -605,6 +719,7 @@ def fetch_trace_detail(
         "timestamp": min(starts) if starts else "",
         "name": next((o.get("traceName") for o in observations if o.get("traceName")), None)
         or (root.get("name") if root else None),
+        "tags": trace_tags,
         "totalCost": total_cost,
         "input": root.get("input") if root else None,
         "output": root.get("output") if root else None,
@@ -1662,6 +1777,51 @@ def summarize_hindsight_eval_results(results: Sequence[HindsightTraceEvalResult]
     }
 
 
+def post_hindsight_langfuse_scores(
+    base_url: str,
+    write_auth_b64: str,
+    result: HindsightTraceEvalResult,
+    *,
+    bank: str = DEFAULT_HINDSIGHT_BANK,
+    timeout_s: float = 15.0,
+) -> int:
+    """Write all 3 Hindsight audit rubric scores to Langfuse ``POST /api/public/scores``.
+
+    Uses session-level scoring (``sessionId="hindsight-<bank>"`` without ``traceId``,
+    which Langfuse v4 ``events_only`` stores directly in ClickHouse ``scores`` and
+    exposes to ``GET /api/public/v3/scores`` and ``benchmark-ui``) with deterministic
+    per-trace IDs for idempotency.
+    """
+    url = f"{base_url.rstrip('/')}/api/public/scores"
+    headers = {"Authorization": f"Basic {write_auth_b64}"}
+    session_id = f"hindsight-{bank.strip() or DEFAULT_HINDSIGHT_BANK}"
+    written = 0
+    for name in HINDSIGHT_SCORE_NAMES:
+        rubric = result.rubrics[name]
+        body: dict[str, Any] = {
+            "id": _deterministic_score_id(f"hindsight:{result.trace_id}", name),
+            "sessionId": session_id,
+            "name": name,
+            "value": rubric.value,
+            "dataType": rubric.data_type,
+            "comment": _format_score_comment(rubric, result.evaluator_model),
+            "metadata": {
+                "hindsight_trace_id": result.trace_id,
+                "hindsight_bank": bank,
+                "operation": result.operation,
+                "scope": result.scope,
+                "llm_model": result.llm_model,
+                "status": result.status,
+                "evaluator_model": result.evaluator_model,
+                "confidence": rubric.confidence,
+                "probabilities": rubric.probabilities,
+            },
+        }
+        _http_json(url, method="POST", headers=headers, payload=body, timeout_s=timeout_s)
+        written += 1
+    return written
+
+
 def _hindsight_result_to_dict(res: HindsightTraceEvalResult) -> dict[str, Any]:
     return {
         "trace_id": res.trace_id,
@@ -1680,6 +1840,7 @@ def _hindsight_result_to_dict(res: HindsightTraceEvalResult) -> dict[str, Any]:
         "raven_cost_usd": res.raven_cost_usd,
         "severity": res.severity,
         "tuning_hints": list(res.tuning_hints),
+        "scores_written": res.scores_written,
         "rubrics": {
             name: {
                 "value": rub.value,
@@ -2104,8 +2265,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     for session_id, session_traces in sessions:
         if len(results) >= args.limit:
             break
-        if session_id in scored_sessions or any(
-            str(t.get("id") or "") in already_scored_traces for t in session_traces
+        if (
+            session_id in scored_sessions
+            or any(str(t.get("id") or "") in already_scored_traces for t in session_traces)
+            or probe_skip_reason_from_summary(session_id, session_traces) is not None
         ):
             skipped_count += 1
             continue
@@ -2116,6 +2279,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 skipped_count += 1
                 continue
             telemetry, trajectory = reconstruct_session_trajectory(session_id, details, max_chars=args.max_chars)
+            if probe_skip_reason(session_id, details, trajectory) is not None:
+                skipped_count += 1
+                continue
             _pace_raven_call()
             raw_resp = evaluate_trajectory_raven(trajectory, api_key=openrouter_key, model=model)
             eval_res = parse_raven_response(raw_resp, telemetry, model=model)
@@ -2170,14 +2336,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     questions=HINDSIGHT_RAVEN_QUESTIONS,
                 )
                 hs_res = parse_hindsight_raven_response(raw_hs, item, model=model)
-                hindsight_trace_results.append(hs_res)
-                if not args.dry_run:
+                hs_written = 0
+                if not args.dry_run and write_auth is not None:
+                    hs_written = post_hindsight_langfuse_scores(
+                        base_url,
+                        write_auth,
+                        hs_res,
+                        bank=args.hindsight_bank,
+                    )
                     scored_hindsight_traces[trace_id] = {
                         "operation": hs_res.operation,
                         "scope": hs_res.scope,
                         "model": hs_res.evaluator_model,
                         "scored_at": datetime.now(UTC).isoformat(),
                     }
+                hindsight_trace_results.append(replace(hs_res, scores_written=hs_written))
             except Exception as exc:
                 hindsight_traces_failed += 1
                 print(

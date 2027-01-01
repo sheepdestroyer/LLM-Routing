@@ -79,7 +79,7 @@ spec:
       value: 'LITELLM_PORT_PLACEHOLDER'
     - name: POSTGRES_PORT
       value: 'POSTGRES_PORT_PLACEHOLDER'
-    image: ghcr.io/berriai/litellm:1.115.1
+    image: ghcr.io/berriai/litellm:1.116.0
     livenessProbe:
       exec:
         command:
@@ -418,7 +418,7 @@ spec:
       value: warn
     - name: LANGFUSE_MIGRATION_V4_WRITE_MODE
       value: events_only
-    image: langfuse/langfuse:4.104.0
+    image: langfuse/langfuse:4.108.0
     livenessProbe:
       exec:
         command:
@@ -496,7 +496,7 @@ spec:
       value: warn
     - name: LANGFUSE_MIGRATION_V4_WRITE_MODE
       value: events_only
-    image: langfuse/langfuse-worker:4.104.0
+    image: langfuse/langfuse-worker:4.108.0
     livenessProbe:
       exec:
         command:

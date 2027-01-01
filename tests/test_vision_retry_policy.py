@@ -83,4 +83,20 @@ def test_scope_is_the_vision_route_only():
     assert "retry_policy" not in router
     assert _timeout_retries(config, "local-llm") == 1
     assert _timeout_retries(config, "x570-llm") == 1
-    assert set(router["model_group_retry_policy"]) == {"local-llm", "local-llm-x570", "local-llm-gx10", *VISION_GROUPS}
+    openrouter_groups = ("openrouter-auto", "openrouter-auto-code", "openrouter-muse-ember")
+    assert set(router["model_group_retry_policy"]) == {
+        "local-llm",
+        "local-llm-x570",
+        "local-llm-gx10",
+        *VISION_GROUPS,
+        *openrouter_groups,
+    }
+    for group in openrouter_groups:
+        policy = router["model_group_retry_policy"][group]
+        assert policy["InternalServerErrorRetries"] == 2, group
+        assert policy["ServiceUnavailableErrorRetries"] == 2, group
+        assert policy["RateLimitErrorRetries"] == 2, group
+        assert policy["TimeoutErrorRetries"] == 1, group
+        assert policy["NotFoundErrorRetries"] == 0, group
+        for field in FOUR_XX:
+            assert policy[field] == 0, (group, field)

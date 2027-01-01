@@ -1434,3 +1434,115 @@ async def test_valkey_stats_persistence_no_timeline():
             assert len(timeline_calls) == 0
         finally:
             rm.stats["timeline"] = old_timeline
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks", "expect_success"),
+    [
+        # 1. Client disconnects immediately upon receiving [DONE] (normal OpenAI SDK behavior)
+        (
+            [
+                b'data: {"id":"gen-done-1","model":"openai/gpt-6.2-sol","choices":[{"delta":{"content":"hello"}}]}\n\n',
+                b'data: {"id":"gen-done-1","model":"openai/gpt-6.2-sol","usage":{"prompt_tokens":100,"completion_tokens":12,"cost":0.0004}}\n\n',
+                b"data: [DONE]\n\n",
+            ],
+            True,
+        ),
+        # 2. Client disconnects right after finish_reason chunk (before [DONE])
+        (
+            [
+                b'data: {"id":"gen-fin-2","model":"meta/muse-ember-1.1","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+                b"data: [DONE]\n\n",
+            ],
+            True,
+        ),
+        # 3. Client disconnects right after usage chunk (no finish_reason, no [DONE] yet)
+        (
+            [
+                b'data: {"id":"gen-use-3","model":"meta/muse-ember-1.1","usage":{"prompt_tokens":50,"completion_tokens":8}}\n\n',
+                b"data: [DONE]\n\n",
+            ],
+            True,
+        ),
+        # 4. Genuine mid-stream abort (client closes after partial delta only)
+        (
+            [
+                b'data: {"id":"gen-abort-4","choices":[{"delta":{"content":"partial"}}]}\n\n',
+                b"data: [DONE]\n\n",
+            ],
+            False,
+        ),
+    ],
+)
+async def test_sse_stream_disconnect_finalization_and_openrouter_backfill(chunks, expect_success):
+    import router.main as rm
+    from router.main import chat_completions
+
+    class _ChunkIter:
+        def __init__(self, items: list[bytes]) -> None:
+            self._items = list(items)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> bytes:
+            if not self._items:
+                raise StopAsyncIteration
+            return self._items.pop(0)
+
+    mock_stream = MagicMock(status_code=200)
+    mock_stream.aiter_bytes = lambda: _ChunkIter(chunks)
+    mock_stream.aclose = AsyncMock()
+    mock_http = AsyncMock()
+    mock_http.build_request = MagicMock(return_value=MagicMock())
+    mock_http.send.return_value = mock_stream
+
+    parent_obs = MagicMock()
+    child_span = MagicMock()
+    mock_lf = MagicMock()
+    mock_lf.create_trace_id.return_value = "trace-sse-1"
+    mock_lf.start_observation.side_effect = [parent_obs, child_span]
+
+    req = MagicMock()
+    req.headers = {"Authorization": "Bearer test-master-key", "x-session-id": "sess-sse-test"}
+    req.state = MagicMock(auth_key_alias=None, auth_user_id=None, auth_metadata=None)
+    req.json = AsyncMock(
+        return_value={
+            "model": "openrouter-auto",
+            "stream": True,
+            "messages": [{"role": "user", "content": "stream test"}],
+        }
+    )
+
+    mock_sw = MagicMock()
+    mock_sw.record_session_usage = AsyncMock()
+
+    with (
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
+        patch("router.main._authenticate_client_request", new=AsyncMock()),
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.save_persisted_stats", new=AsyncMock()),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch("router.main.get_langfuse", return_value=mock_lf),
+        patch("router.main.get_switchyard_engine", return_value=mock_sw),
+        patch("router.main._schedule_openrouter_generation_backfill") as mock_backfill,
+    ):
+        resp = await chat_completions(req)
+        gen = resp.body_iterator
+        # Pull up to the triggering chunk (all chunks for [DONE], first chunk for finish_reason/usage/abort)
+        pulls = len(chunks) if b"[DONE]" in chunks[-1] and len(chunks) == 3 else 1
+        for _ in range(pulls):
+            await gen.asend(None)
+        # Simulate client closing connection immediately without pulling StopAsyncIteration
+        await gen.aclose()
+
+    if expect_success:
+        mock_backfill.assert_called_once()
+        assert child_span.update.call_args.kwargs["output"] == {"model": "openrouter-auto", "stream": True}
+        assert parent_obs.update.call_args.kwargs["output"]["model"] == "openrouter-auto"
+        assert "error" not in parent_obs.update.call_args.kwargs["output"]
+    else:
+        mock_backfill.assert_not_called()
+        assert child_span.update.call_args.kwargs["output"] == {"error": "cancelled"}
+        assert parent_obs.update.call_args.kwargs["output"]["error"] == "cancelled"

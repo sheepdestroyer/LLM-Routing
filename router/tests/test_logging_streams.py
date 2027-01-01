@@ -1,7 +1,41 @@
 import io
 import logging
 import pytest
-from router.main import MaxLevelFilter
+from router.main import HealthCheckAccessFilter, MaxLevelFilter, _install_uvicorn_access_filter
+
+
+def test_health_check_access_filter():
+    """Verify HealthCheckAccessFilter suppresses noisy probe/metrics/dashboard paths only."""
+    flt = HealthCheckAccessFilter()
+    for noisy in (
+        '127.0.0.1:42000 - "GET /health HTTP/1.1" 200',
+        '127.0.0.1:42000 - "GET /health/liveness HTTP/1.1" 200',
+        '127.0.0.1:42000 - "GET /metrics HTTP/1.1" 200',
+        '127.0.0.1:42000 - "GET /dashboard HTTP/1.1" 200',
+        '127.0.0.1:42000 - "GET /dashboard?tab=local HTTP/1.1" 200',
+    ):
+        rec = logging.LogRecord("uvicorn.access", logging.INFO, "h.py", 1, noisy, (), None)
+        assert flt.filter(rec) is False, noisy
+
+    for keep in (
+        '127.0.0.1:42000 - "POST /v1/chat/completions HTTP/1.1" 200',
+        '127.0.0.1:42000 - "GET /v1/models HTTP/1.1" 200',
+        '127.0.0.1:42000 - "GET /api/dashboard-stats HTTP/1.1" 200',
+    ):
+        rec = logging.LogRecord("uvicorn.access", logging.INFO, "h.py", 1, keep, (), None)
+        assert flt.filter(rec) is True, keep
+
+    # _install_uvicorn_access_filter attaches idempotently (covers both absent and already-installed branches)
+    uv_access = logging.getLogger("uvicorn.access")
+    orig_filters = list(uv_access.filters)
+    try:
+        uv_access.filters.clear()
+        _install_uvicorn_access_filter()
+        assert sum(isinstance(f, HealthCheckAccessFilter) for f in uv_access.filters) == 1
+        _install_uvicorn_access_filter()
+        assert sum(isinstance(f, HealthCheckAccessFilter) for f in uv_access.filters) == 1
+    finally:
+        uv_access.filters[:] = orig_filters
 
 
 def test_max_level_filter():

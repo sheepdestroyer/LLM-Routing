@@ -16,8 +16,12 @@ from unittest.mock import MagicMock
 import yaml
 
 from router.model_sync import (
+    DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS,
+    DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS,
     GX10_EXTRA_BODY,
+    GX10_HASS_EXTRA_BODY,
     GX10_SAMPLING,
+    GX10_VL_EXTRA_BODY,
     LOW_REASONING_EFFORT,
     X570_EXTRA_BODY,
     X570_SAMPLING,
@@ -36,9 +40,9 @@ EXPECTED: dict[str, tuple[dict, dict, str | None, bool, int]] = {
     # gx10 (Mistral 5 Nano)
     "gx10-llm": (GX10_SAMPLING, GX10_EXTRA_BODY, None, True, 600),
     "local-llm-gx10": (GX10_SAMPLING, GX10_EXTRA_BODY, None, True, 600),
-    "gx10-llm-hass": (GX10_SAMPLING, GX10_EXTRA_BODY, "low", True, 600),
-    "gx10-llm-vl": (GX10_SAMPLING, GX10_EXTRA_BODY, "low", True, 500),
-    "local-llm-vl": (GX10_SAMPLING, GX10_EXTRA_BODY, "low", True, 500),
+    "gx10-llm-hass": (GX10_SAMPLING, GX10_HASS_EXTRA_BODY, "low", True, 600),
+    "gx10-llm-vl": (GX10_SAMPLING, GX10_VL_EXTRA_BODY, "low", True, 500),
+    "local-llm-vl": (GX10_SAMPLING, GX10_VL_EXTRA_BODY, "low", True, 500),
 }
 FORBIDDEN_LEGACY_KEYS = {"presence_penalty", "repeat_penalty", "seed", "top_k", "min_p"}
 CONFIG = Path(__file__).resolve().parents[1] / "litellm/config.yaml"
@@ -75,7 +79,30 @@ def test_profiles():
     assert X570_EXTRA_BODY == {"top_k": 64}
     assert GX10_SAMPLING == {"temperature": 1.0, "top_p": 1.0}
     assert GX10_EXTRA_BODY == {"min_p": 0.005, "top_k": 0}
+    assert GX10_VL_EXTRA_BODY == {"min_p": 0.005, "top_k": 0, "reasoning_budget_tokens": 256}
+    assert GX10_HASS_EXTRA_BODY == {"min_p": 0.005, "top_k": 0, "reasoning_budget_tokens": 128}
+    assert DEFAULT_GX10_VL_REASONING_BUDGET_TOKENS == 256
+    assert DEFAULT_GX10_HASS_REASONING_BUDGET_TOKENS == 128
     assert LOW_REASONING_EFFORT == {"reasoning_effort": "low"}
+
+
+def test_gx10_reasoning_budget_env_overrides(monkeypatch):
+    sync = ModelRegistrySync(litellm_url="http://test-litellm:4000", master_key="sk-test", client=MagicMock())
+
+    monkeypatch.setenv("GX10_VL_REASONING_BUDGET_TOKENS", "512")
+    monkeypatch.setenv("GX10_HASS_REASONING_BUDGET_TOKENS", "64")
+    by_name = {m["model_name"]: m for m in sync.build_gx10_models()}
+    assert by_name["local-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 512
+    assert by_name["gx10-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 512
+    assert by_name["gx10-llm-hass"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 64
+    assert "reasoning_budget_tokens" not in by_name["gx10-llm"]["litellm_params"]["extra_body"]
+
+    # Non-positive or non-integer values fall back cleanly to defaults
+    monkeypatch.setenv("GX10_VL_REASONING_BUDGET_TOKENS", "0")
+    monkeypatch.setenv("GX10_HASS_REASONING_BUDGET_TOKENS", "bad")
+    by_name_fallback = {m["model_name"]: m for m in sync.build_gx10_models()}
+    assert by_name_fallback["local-llm-vl"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 256
+    assert by_name_fallback["gx10-llm-hass"]["litellm_params"]["extra_body"]["reasoning_budget_tokens"] == 128
 
 
 def test_config_yaml_alias_params():

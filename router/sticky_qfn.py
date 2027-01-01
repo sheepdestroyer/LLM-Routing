@@ -40,9 +40,11 @@ HASS_TARGETS: dict[str, str] = {
 }
 
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_MODEL_UNAVAILABLE_400_MARKERS: tuple[str, ...] = ("is not running",)
 _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 MIN_PRIMARY_MAX_SLOTS = 1
 MAX_PRIMARY_MAX_SLOTS = 16
+DEFAULT_ACTIVE_PIN_WINDOW_SECONDS = 60
 _ROUTE_REASONS: tuple[str, ...] = (
     "pinned",
     "primary",
@@ -93,6 +95,21 @@ def is_transient_status(status_code: int) -> bool:
     return status_code in _TRANSIENT_STATUS_CODES
 
 
+def is_failover_eligible_error(status_code: int, error_text: str | None = None) -> bool:
+    """Return True when an upstream error justifies LAN failover + cooldown.
+
+    Covers standard transient HTTP status codes (408/429/5xx) plus HTTP 400
+    responses indicating a llama.cpp router-mode model swap (e.g. 'is not running'
+    during x570 RomM dual <-> gpu0 preset reloads).
+    """
+    if is_transient_status(status_code):
+        return True
+    if status_code == 400 and error_text:
+        lower = error_text.lower()
+        return any(marker in lower for marker in _MODEL_UNAVAILABLE_400_MARKERS)
+    return False
+
+
 def _peer(host: str) -> str:
     return "gx10" if host == "x570" else "x570"
 
@@ -122,6 +139,20 @@ def _env_pos_int(name: str, default: int, *, legacy_name: str | None = None) -> 
     return default
 
 
+def _env_non_neg_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+        if value >= 0:
+            return value
+    except ValueError:
+        pass
+    logger.warning("Invalid %s=%r; defaulting to %d", name, raw, default)
+    return default
+
+
 @dataclass(frozen=True, slots=True)
 class RouteDecision:
     """Routing plan for one QFN request."""
@@ -144,6 +175,7 @@ class StickyQfnRouter:
         self._live_slots: dict[str, int | None] = {h: None for h in HOSTS}
         self._primary_max_slots_override: int | None = None
         self._local_pins: dict[str, tuple[str, float]] = {}
+        self._recent_pin_activity: dict[str, tuple[str, float]] = {}
         self.metrics: dict[str, int] = {reason: 0 for reason in _ROUTE_REASONS}
 
     def reset(self) -> None:
@@ -153,6 +185,7 @@ class StickyQfnRouter:
         self._live_slots = {h: None for h in HOSTS}
         self._primary_max_slots_override = None
         self._local_pins.clear()
+        self._recent_pin_activity.clear()
         self.metrics = {reason: 0 for reason in _ROUTE_REASONS}
 
     @property
@@ -174,6 +207,7 @@ class StickyQfnRouter:
         """Set or clear runtime spillover threshold override for primary x570 host."""
         if value is None:
             self._primary_max_slots_override = None
+            self._recent_pin_activity.clear()
             return self.primary_max_slots()
         parsed = parse_primary_max_slots(value)
         if parsed is None:
@@ -181,6 +215,7 @@ class StickyQfnRouter:
                 f"primary_max_slots must be an integer in [{MIN_PRIMARY_MAX_SLOTS}, {MAX_PRIMARY_MAX_SLOTS}]"
             )
         self._primary_max_slots_override = parsed
+        self._recent_pin_activity.clear()
         return parsed
 
     def primary_max_slots_env_default(self) -> int:
@@ -212,6 +247,10 @@ class StickyQfnRouter:
     def sticky_ttl_seconds(self) -> int:
         """Return sliding session pin TTL in seconds."""
         return _env_pos_int("LOCAL_LLM_STICKY_TTL_SECONDS", 1800, legacy_name="LOCAL_QWEN_STICKY_TTL_SECONDS")
+
+    def active_pin_window_seconds(self) -> int:
+        """Return recent pin activity window (seconds) used to prevent bursty over-pinning (0 disables)."""
+        return _env_non_neg_int("LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", DEFAULT_ACTIVE_PIN_WINDOW_SECONDS)
 
     def cooldown_seconds(self) -> int:
         """Return host cooldown window in seconds after transient failure."""
@@ -251,24 +290,59 @@ class StickyQfnRouter:
             oldest = next(iter(self._local_pins))
             del self._local_pins[oldest]
 
+    def _record_recent_pin(self, key: str, host: str, now: float) -> None:
+        window = self.active_pin_window_seconds()
+        if window <= 0:
+            return
+        cutoff = now - window
+        stale = [k for k, (_, seen) in self._recent_pin_activity.items() if seen <= cutoff]
+        for k in stale:
+            del self._recent_pin_activity[k]
+        self._recent_pin_activity.pop(key, None)
+        while len(self._recent_pin_activity) >= self._max_local_pins:
+            oldest = next(iter(self._recent_pin_activity))
+            del self._recent_pin_activity[oldest]
+        self._recent_pin_activity[key] = (host, now)
+
+    def _count_recent_pins(self, now: float) -> dict[str, int]:
+        counts: dict[str, int] = {h: 0 for h in HOSTS}
+        window = self.active_pin_window_seconds()
+        if window <= 0:
+            return counts
+        cutoff = now - window
+        stale: list[str] = []
+        for k, (host, seen) in list(self._recent_pin_activity.items()):
+            if seen <= cutoff:
+                stale.append(k)
+            elif host in counts:
+                counts[host] += 1
+        for k in stale:
+            self._recent_pin_activity.pop(k, None)
+        return counts
+
     async def get_pin(self, redis: Any, pool: str, session_id: str | None) -> str | None:
         """Look up pinned host for (pool, session_id) in Redis, falling back to local memory."""
         if not session_id:
             return None
         key = f"qfn:pin:{pool}:{session_id}"
+        now = time.monotonic()
         if redis is not None:
             try:
                 val = await redis.get(key)
                 if val in HOSTS:
-                    return str(val)
+                    host = str(val)
+                    self._record_recent_pin(key, host, now)
+                    return host
             except Exception as exc:
                 logger.warning("Sticky QFN Redis get_pin failed (pool=%s): %s", pool, type(exc).__name__)
         entry = self._local_pins.get(key)
         if entry is not None:
             host, exp = entry
-            if exp > time.monotonic():
+            if exp > now:
+                self._record_recent_pin(key, host, now)
                 return host
             self._local_pins.pop(key, None)
+            self._recent_pin_activity.pop(key, None)
         return None
 
     async def set_pin(
@@ -288,6 +362,7 @@ class StickyQfnRouter:
         self._local_pins.pop(key, None)
         self._evict_local_pins(now)
         self._local_pins[key] = (host, now + ttl)
+        self._record_recent_pin(key, host, now)
         if redis is not None:
             try:
                 await redis.setex(key, ttl, host)
@@ -313,7 +388,13 @@ class StickyQfnRouter:
         primary_cap = self.effective_max_slots(primary)
         secondary_cap = self.effective_max_slots(secondary)
         primary_unavail = primary_cooled or primary_cap == 0
-        primary_avail = not primary_cooled and self._inflight[primary] < primary_cap
+        recent_pins = self._count_recent_pins(time.monotonic())
+        primary_pin_saturated = (
+            recent_pins[primary] >= primary_cap
+            and recent_pins[secondary] < secondary_cap
+            and recent_pins[primary] > recent_pins[secondary]
+        )
+        primary_avail = not primary_cooled and self._inflight[primary] < primary_cap and not primary_pin_saturated
 
         if primary_avail:
             chosen, fallback, reason = primary, secondary, "primary"
@@ -413,6 +494,7 @@ class StickyQfnRouter:
         for host, exp in list(self._local_pins.values()):
             if exp > now:
                 pin_counts[host] += 1
+        recent_counts = self._count_recent_pins(now)
         hosts_info: list[dict[str, Any]] = []
         for host in HOSTS:
             remaining = max(0, math.ceil(self._cooldown_until[host] - now))
@@ -426,11 +508,13 @@ class StickyQfnRouter:
                     "live_slots": self._live_slots[host],
                     "cooldown_remaining_s": remaining,
                     "active_pins": pin_counts[host],
+                    "recent_active_pins": recent_counts[host],
                 }
             )
         return {
             "enabled": self.enabled,
             "sticky_ttl_seconds": self.sticky_ttl_seconds(),
+            "active_pin_window_seconds": self.active_pin_window_seconds(),
             "cooldown_seconds": self.cooldown_seconds(),
             "hass_primary": self.hass_primary(),
             "primary_max_slots": self.primary_max_slots(),

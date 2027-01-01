@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,8 +18,10 @@ import router.main as rm
 from router.sticky_qfn import (
     CHAT_POOL_FIXED_PRIMARY,
     CHAT_POOL_MODELS,
+    DEFAULT_ACTIVE_PIN_WINDOW_SECONDS,
     HASS_POOL_MODEL,
     StickyQfnRouter,
+    is_failover_eligible_error,
     is_transient_status,
     make_pin_session_key,
 )
@@ -967,3 +970,163 @@ async def test_live_slot_cap_romm_unload_and_runtime_spillover_override(monkeypa
     assert by_host["gx10"]["max_slots"] == 0
     qfn.reset()
     assert qfn.get_host_live_slots("x570") is None
+
+
+@pytest.mark.asyncio
+async def test_bursty_agent_active_pin_saturation_and_window_controls(monkeypatch):
+    """Bursty staggered agents split 4/4 across x570 and gx10 even during inter-turn inflight=0 gaps."""
+    qfn = StickyQfnRouter(max_local_pins=3)
+    monkeypatch.delenv("LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", raising=False)
+    assert qfn.active_pin_window_seconds() == DEFAULT_ACTIVE_PIN_WINDOW_SECONDS
+
+    monkeypatch.setenv("LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", "0")
+    assert qfn.active_pin_window_seconds() == 0
+    monkeypatch.setenv("LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", "-10")
+    assert qfn.active_pin_window_seconds() == DEFAULT_ACTIVE_PIN_WINDOW_SECONDS
+    monkeypatch.setenv("LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", "not-an-int")
+    assert qfn.active_pin_window_seconds() == DEFAULT_ACTIVE_PIN_WINDOW_SECONDS
+
+    # Window=0 disables pin saturation and recording cleanly
+    monkeypatch.setenv("LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", "0")
+    monkeypatch.setenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", "1")
+    d_a = await qfn.select_chat_route(None, "win0-1")
+    d_b = await qfn.select_chat_route(None, "win0-2")
+    assert d_a.primary_host == "x570" and d_b.primary_host == "x570"
+    assert qfn._recent_pin_activity == {}
+
+    # Active window + capacity eviction + stale expiry cleanup
+    qfn.reset()
+    monkeypatch.setenv("LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", "60")
+    qfn._recent_pin_activity["stale-key"] = ("x570", 0.0)
+    qfn._recent_pin_activity["unknown-host"] = ("other", time.monotonic() + 100.0)
+    counts = qfn._count_recent_pins(time.monotonic())
+    assert "stale-key" not in qfn._recent_pin_activity
+    assert counts == {"x570": 0, "gx10": 0}
+    qfn._recent_pin_activity.clear()
+
+    # Evict stale & oldest entries inside _record_recent_pin when hitting max_local_pins=3
+    now = time.monotonic()
+    qfn._recent_pin_activity["k-stale"] = ("x570", now - 120.0)
+    qfn._record_recent_pin("k1", "x570", now)
+    assert "k-stale" not in qfn._recent_pin_activity
+    qfn._record_recent_pin("k2", "x570", now)
+    qfn._record_recent_pin("k3", "x570", now)
+    qfn._record_recent_pin("k4", "gx10", now)
+    assert len(qfn._recent_pin_activity) == 3
+    assert "k1" not in qfn._recent_pin_activity
+
+    # 8 bursty staggered trials with primary_cap=4, inflight=0 between turns -> exact 4 x570 + 4 gx10 split
+    qfn_burst = StickyQfnRouter()
+    monkeypatch.setenv("LOCAL_LLM_PRIMARY_MAX_SLOTS", "4")
+    monkeypatch.setenv("LOCAL_LLM_GX10_MAX_SLOTS", "8")
+    hosts: list[str] = []
+    reasons: list[str] = []
+    for idx in range(8):
+        dec, rel = await qfn_burst.reserve_chat_route(None, f"trial-{idx}")
+        rel()  # simulate completing turn 1 and entering bash gap before next trial starts
+        hosts.append(dec.primary_host)
+        reasons.append(dec.reason)
+    assert hosts == ["x570", "x570", "x570", "x570", "gx10", "gx10", "gx10", "gx10"]
+    assert reasons == [
+        "primary",
+        "primary",
+        "primary",
+        "primary",
+        "overflow",
+        "overflow",
+        "overflow",
+        "overflow",
+    ]
+    # 9th and 10th trials balance across both hosts rather than piling onto one host
+    d9, r9 = await qfn_burst.reserve_chat_route(None, "trial-8")
+    r9()
+    d10, r10 = await qfn_burst.reserve_chat_route(None, "trial-9")
+    r10()
+    assert (d9.primary_host, d10.primary_host) == ("x570", "gx10")
+
+    snap = qfn_burst.dashboard_snapshot()
+    assert snap["active_pin_window_seconds"] == 60
+    by_host = {h["host"]: h for h in snap["hosts"]}
+    assert by_host["x570"]["recent_active_pins"] == 5
+    assert by_host["gx10"]["recent_active_pins"] == 5
+
+    # Changing spillover override clears stale recent pin activity (spillover_bench.py predictability)
+    qfn_burst.set_primary_max_slots_override(2)
+    assert qfn_burst._recent_pin_activity == {}
+    qfn_burst.set_primary_max_slots_override(None)
+    assert qfn_burst._recent_pin_activity == {}
+
+
+@pytest.mark.asyncio
+async def test_romm_mid_swap_400_is_not_running_failover():
+    """HTTP 400 with 'is not running' during x570 RomM preset swap fails over cleanly to gx10."""
+    assert is_failover_eligible_error(503) is True
+    assert is_failover_eligible_error(400, "Model 'x570-llm' is not running") is True
+    assert is_failover_eligible_error(400, "Invalid JSON payload") is False
+    assert is_failover_eligible_error(400, None) is False
+    assert is_failover_eligible_error(404, "is not running") is False
+
+    # 1. Non-streaming chat completion fails over on 400 "is not running"
+    http_chat = AsyncMock()
+    http_chat.post.side_effect = [
+        _json_err(400, '{"error":{"message":"Model x570-llm is not running"}}'),
+        _json_ok("served on gx10 during swap"),
+    ]
+    r_chat = await _post_chat(http_chat, "local-llm", session_id="romm-swap-chat")
+    assert r_chat.status_code == 200
+    assert r_chat.headers["x-llm-backend"] == "gx10"
+    assert r_chat.headers["x-llm-route-reason"] == "failover"
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is True
+    assert [c.kwargs["json"]["model"] for c in http_chat.post.call_args_list] == ["x570-llm", "gx10-llm"]
+
+    # 2. Streaming chat completion fails over on 400 "is not running"
+    rm.sticky_qfn_router.reset()
+    err_400_stream = MagicMock(status_code=400)
+    err_400_stream.aread = AsyncMock(return_value=b'{"error":{"message":"Model x570-llm is not running"}}')
+    err_400_stream.aclose = AsyncMock()
+    ok_stream = MagicMock(status_code=200)
+    ok_stream.aiter_bytes = lambda: _SSEStream(
+        [b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n', b"data: [DONE]\n\n"]
+    )
+    ok_stream.aclose = AsyncMock()
+    http_stream = AsyncMock()
+    http_stream.build_request = MagicMock(return_value=MagicMock())
+    http_stream.send.side_effect = [err_400_stream, ok_stream]
+    r_stream = await _post_chat(http_stream, "local-llm", session_id="romm-swap-stream", stream=True)
+    assert r_stream.status_code == 200
+    assert r_stream.headers["x-llm-backend"] == "gx10"
+    assert r_stream.headers["x-llm-route-reason"] == "failover"
+
+    # 3. Non-streaming & streaming /v1/responses fail over on 400 "is not running",
+    #    and double 400 "is not running" cools down fallback too without leaking raw error text.
+    rm.sticky_qfn_router.reset()
+    http_resp = AsyncMock()
+    http_resp.post.side_effect = [
+        _json_err(400, "Model x570-llm is not running"),
+        _responses_ok("resp gx10"),
+    ]
+    r_resp = await _post_responses(http_resp, "local-llm", session_id="romm-swap-resp")
+    assert r_resp.status_code == 200
+    assert r_resp.headers["x-llm-backend"] == "gx10"
+    assert r_resp.headers["x-llm-route-reason"] == "failover"
+
+    rm.sticky_qfn_router.reset()
+    http_double = AsyncMock()
+    http_double.post.side_effect = [
+        _json_err(400, "Model x570-llm is not running"),
+        _json_err(400, "Model gx10-llm is not running"),
+    ]
+    r_double = await _post_chat(http_double, "local-llm", session_id="romm-swap-double")
+    assert r_double.status_code == 400
+    assert "is not running" not in r_double.text
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is True
+    assert rm.sticky_qfn_router.is_cooled_down("gx10") is True
+
+    # Non-str response.text on error mock stays safe (covers isinstance(..., str) False branch)
+    rm.sticky_qfn_router.reset()
+    non_str_err = MagicMock(status_code=400)
+    non_str_err.text = MagicMock()
+    http_nonstr = AsyncMock()
+    http_nonstr.post.return_value = non_str_err
+    assert (await _post_chat(http_nonstr, "local-llm", session_id="nonstr-chat")).status_code == 400
+    assert (await _post_responses(http_nonstr, "local-llm", session_id="nonstr-resp")).status_code == 400

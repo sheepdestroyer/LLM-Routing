@@ -258,6 +258,14 @@ def test_build_model_suites(sync_engine):
         "openrouter-muse-ember",
         "openrouter-gpt-6.2-sol",
     }
+    or_by_name = {m["model_name"]: m["model_info"] for m in openrouter}
+    for name in ("openrouter-auto", "openrouter-auto-code", "openrouter-muse-ember"):
+        assert or_by_name[name]["cooldown_time"] == 30
+        assert or_by_name[name]["allowed_fails_policy"] == {
+            "TimeoutErrorAllowedFails": 2,
+            "InternalServerErrorAllowedFails": 2,
+            "RateLimitErrorAllowedFails": 2,
+        }
 
     aliases = sync_engine.build_legacy_aliases()
     assert aliases == []

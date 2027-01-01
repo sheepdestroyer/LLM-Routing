@@ -251,6 +251,7 @@ model_list:
     extra_body:
       min_p: 0.005
       top_k: 0
+      reasoning_budget_tokens: 128
     reasoning_effort: low
     request_timeout: 600
   model_name: gx10-llm-hass
@@ -272,6 +273,7 @@ model_list:
     extra_body:
       min_p: 0.005
       top_k: 0
+      reasoning_budget_tokens: 256
     reasoning_effort: low
     request_timeout: 500
   model_name: gx10-llm-vl
@@ -319,6 +321,7 @@ model_list:
     extra_body:
       min_p: 0.005
       top_k: 0
+      reasoning_budget_tokens: 256
     reasoning_effort: low
     # 500 s leaves the x570-llm-vl fallback (reasoning_effort: low, ~6 s/page median) time
     # to answer inside the 600 s client budget of the DIVORCE-IA page reader.
@@ -446,6 +449,37 @@ router_settings:
       ServiceUnavailableErrorRetries: 1
       TimeoutErrorRetries: 0
       RateLimitErrorRetries: 1
+      BadRequestErrorRetries: 0
+      AuthenticationErrorRetries: 0
+      ContentPolicyViolationErrorRetries: 0
+      NotFoundErrorRetries: 0
+      DefaultRetries: 1
+    # OpenRouter cloud pools: retry transient 5xx/429/timeouts without tripping global 300s cooldown blackout.
+    openrouter-auto:
+      InternalServerErrorRetries: 2
+      ServiceUnavailableErrorRetries: 2
+      TimeoutErrorRetries: 1
+      RateLimitErrorRetries: 2
+      BadRequestErrorRetries: 0
+      AuthenticationErrorRetries: 0
+      ContentPolicyViolationErrorRetries: 0
+      NotFoundErrorRetries: 0
+      DefaultRetries: 1
+    openrouter-auto-code:
+      InternalServerErrorRetries: 2
+      ServiceUnavailableErrorRetries: 2
+      TimeoutErrorRetries: 1
+      RateLimitErrorRetries: 2
+      BadRequestErrorRetries: 0
+      AuthenticationErrorRetries: 0
+      ContentPolicyViolationErrorRetries: 0
+      NotFoundErrorRetries: 0
+      DefaultRetries: 1
+    openrouter-muse-ember:
+      InternalServerErrorRetries: 2
+      ServiceUnavailableErrorRetries: 2
+      TimeoutErrorRetries: 1
+      RateLimitErrorRetries: 2
       BadRequestErrorRetries: 0
       AuthenticationErrorRetries: 0
       ContentPolicyViolationErrorRetries: 0

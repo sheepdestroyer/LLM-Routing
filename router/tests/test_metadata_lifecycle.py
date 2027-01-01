@@ -303,7 +303,19 @@ def test_openrouter_registry_omits_derived_metadata_and_preserves_targets():
         "openrouter/meta/muse-ember-1.1",
         "openrouter/openai/gpt-6.2-sol",
     ]
-    assert all(m["model_info"] == {"is_public_model_group": True} for m in models)
+    derived_keys = {"max_input_tokens", "max_tokens", "supports_vision", "input_cost_per_token", "mode"}
+    for m in models:
+        assert not (derived_keys & set(m["model_info"]))
+        assert m["model_info"]["is_public_model_group"] is True
+    by_name = {m["model_name"]: m["model_info"] for m in models}
+    for name in ("openrouter-auto", "openrouter-auto-code", "openrouter-muse-ember"):
+        assert by_name[name]["cooldown_time"] == 30
+        assert by_name[name]["allowed_fails_policy"] == {
+            "TimeoutErrorAllowedFails": 2,
+            "InternalServerErrorAllowedFails": 2,
+            "RateLimitErrorAllowedFails": 2,
+        }
+    assert by_name["openrouter-gpt-6.2-sol"] == {"is_public_model_group": True}
 
 
 @pytest.mark.asyncio
@@ -327,9 +339,15 @@ async def test_legacy_explicit_openrouter_fields_not_overwritten_on_registry_dri
         ]
     }
     assert await sync.upsert_model(target, existing) == ("updated", True)
-    # Only the write-only digest (api_key) joins the id: legacy fields and metadata are untouched.
+    # Only the write-only digest (api_key) and explicit cooldown policy join the id; legacy derived fields and metadata stay untouched.
     assert client.patch.call_args.kwargs["json"]["model_info"] == {
         "id": "existing",
+        "allowed_fails_policy": {
+            "TimeoutErrorAllowedFails": 2,
+            "InternalServerErrorAllowedFails": 2,
+            "RateLimitErrorAllowedFails": 2,
+        },
+        "cooldown_time": 30,
         WRITE_ONLY_DIGEST_KEY: sync.write_only_digest(target["litellm_params"]),
     }
     assert existing[target["model_name"]][0]["model_info"] == legacy
@@ -391,13 +409,25 @@ async def test_fallback_registration_omits_derived_fields(monkeypatch):
         await rm._register_openrouter_models_in_db("test-master-key")
     assert client.post.await_count == 4
     payloads = [call.kwargs["json"] for call in client.post.await_args_list]
-    assert all(payload["model_info"] == {"is_public_model_group": True} for payload in payloads)
     assert [p["model_name"] for p in payloads] == [
         "openrouter-auto",
         "openrouter-auto-code",
         "openrouter-muse-ember",
         "openrouter-gpt-6.2-sol",
     ]
+    derived_keys = {"max_input_tokens", "max_tokens", "supports_vision", "input_cost_per_token", "mode"}
+    for payload in payloads:
+        assert not (derived_keys & set(payload["model_info"]))
+        assert payload["model_info"]["is_public_model_group"] is True
+    by_name = {p["model_name"]: p["model_info"] for p in payloads}
+    for name in ("openrouter-auto", "openrouter-auto-code", "openrouter-muse-ember"):
+        assert by_name[name]["cooldown_time"] == 30
+        assert by_name[name]["allowed_fails_policy"] == {
+            "TimeoutErrorAllowedFails": 2,
+            "InternalServerErrorAllowedFails": 2,
+            "RateLimitErrorAllowedFails": 2,
+        }
+    assert by_name["openrouter-gpt-6.2-sol"] == {"is_public_model_group": True}
 
 
 @pytest.mark.asyncio

@@ -151,7 +151,11 @@ def test_local_llm_vl_retry_timeout_and_cooldown_policy():
     assert dep["model_info"]["cooldown_time"] < config["router_settings"]["cooldown_time"]
     assert dep["litellm_params"]["temperature"] == 1.0
     assert dep["litellm_params"]["top_p"] == 1.0
-    assert dep["litellm_params"]["extra_body"] == {"min_p": 0.005, "top_k": 0}
+    assert dep["litellm_params"]["extra_body"] == {
+        "min_p": 0.005,
+        "top_k": 0,
+        "reasoning_budget_tokens": 256,
+    }
     assert dep["litellm_params"]["reasoning_effort"] == "low"
     assert not {"presence_penalty", "repeat_penalty", "seed"} & set(dep["litellm_params"])
 
