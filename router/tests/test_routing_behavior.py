@@ -524,3 +524,69 @@ def test_proxy_models_header_edge_cases():
         for hdrs in ({}, {"Authorization": "Basic abc"}, {"Authorization": "Bearer   "}):
             r_hdr = client.get("/v1/models", headers=hdrs)
             assert r_hdr.status_code == 200
+
+
+def test_local_session_extra_headers_forwarding_and_merging():
+    """Local backends receive x-session-id via LiteLLM extra_headers; cloud models do not."""
+    from router.main import _apply_local_session_extra_headers
+
+    # Helper unit edge cases: non-local, empty/whitespace, CRLF/NUL injection, merge, case dedup, non-mapping
+    body_cloud: dict = {"model": "openrouter-auto"}
+    _apply_local_session_extra_headers(body_cloud, model_name="openrouter-auto", session_id="sess-1")
+    assert "extra_headers" not in body_cloud
+
+    body_empty: dict = {"model": "x570-llm"}
+    _apply_local_session_extra_headers(body_empty, model_name="x570-llm", session_id="   ")
+    assert "extra_headers" not in body_empty
+
+    body_crlf: dict = {"model": "x570-llm"}
+    _apply_local_session_extra_headers(body_crlf, model_name="x570-llm", session_id="bad\r\nInjected: 1")
+    assert "extra_headers" not in body_crlf
+
+    orig_extra = {"X-Custom": "keep", "X-Session-ID": "stale", 123: "non-str-key"}
+    body_merge: dict = {"model": "x570-llm-vl", "extra_headers": orig_extra}
+    _apply_local_session_extra_headers(body_merge, model_name="x570-llm-vl", session_id="  sess-fresh  ")
+    assert body_merge["extra_headers"] == {"X-Custom": "keep", 123: "non-str-key", "x-session-id": "sess-fresh"}
+    # Original caller dict is never mutated in place
+    assert orig_extra["X-Session-ID"] == "stale"
+
+    body_non_mapping: dict = {"model": "gx10-llm", "extra_headers": "not-a-dict"}
+    _apply_local_session_extra_headers(body_non_mapping, model_name="gx10-llm", session_id="sess-gx10")
+    assert body_non_mapping["extra_headers"] == {"x-session-id": "sess-gx10"}
+
+    # End-to-end /v1/chat/completions forwarding for x570-llm, local-llm, gx10-llm vs openrouter-auto
+    client = TestClient(app)
+    mock_response = MagicMock(status_code=200)
+    mock_response.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_response
+
+    with (
+        patch("router.main.get_http_client", return_value=mock_client),
+        patch("router.main.get_redis", return_value=None),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-key"}),
+    ):
+        for local_model in ("x570-llm", "local-llm", "gx10-llm"):
+            mock_client.post.reset_mock()
+            resp = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": local_model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "extra_headers": {"X-Trace": "t1"},
+                },
+                headers={"Authorization": "Bearer test-key", "X-Session-ID": "dp2-stick-42"},
+            )
+            assert resp.status_code == 200
+            sent = mock_client.post.call_args.kwargs["json"]
+            assert sent["extra_headers"] == {"X-Trace": "t1", "x-session-id": "dp2-stick-42"}
+
+        mock_client.post.reset_mock()
+        resp_cloud = client.post(
+            "/v1/chat/completions",
+            json={"model": "openrouter-auto", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": "Bearer test-key", "X-Session-ID": "dp2-stick-42"},
+        )
+        assert resp_cloud.status_code == 200
+        sent_cloud = mock_client.post.call_args.kwargs["json"]
+        assert "extra_headers" not in sent_cloud

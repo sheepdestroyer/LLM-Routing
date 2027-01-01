@@ -172,3 +172,93 @@ async def test_get_dashboard_data_structure():
         assert mock_http.called
         assert mock_probe.called
         main.sticky_qfn_router.reset()
+
+
+@pytest.mark.asyncio
+async def test_get_dashboard_data_multi_replica_x570_feeds_sticky_qfn():
+    """Multi-replica x570 probe updates StickyQfnRouter replica slots and populates dashboard host fields."""
+    from router import main
+
+    backend_probe = {
+        "x570_llm": {
+            "online": True,
+            "loaded": True,
+            "status": "degraded",
+            "port": ":8087",
+            "detail": "llama-server · 1/2 GPU-0 lease fallback · 512k ctx (q8_0 KV)",
+            "model_label": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL",
+            "max_context": 524288,
+            "aggregate_context": 524288,
+            "context_label": "512k ctx",
+            "kv_format": "q8_0",
+            "slots": [
+                {"id": 0, "replica": 0, "replica_port": ":18087", "is_processing": True, "n_ctx": 524288},
+                {"id": 1, "replica": 0, "replica_port": ":18087", "is_processing": False, "n_ctx": 524288},
+                {"id": 2, "replica": 0, "replica_port": ":18087", "is_processing": False, "n_ctx": 524288},
+                {"id": 3, "replica": 0, "replica_port": ":18087", "is_processing": False, "n_ctx": 524288},
+            ],
+            "live_slots": 4,
+            "active_slots": 1,
+            "replicas": [
+                {"index": 0, "port": ":18087", "online": True, "status": "online", "live_slots": 4, "active_slots": 1},
+                {
+                    "index": 1,
+                    "port": ":18088",
+                    "online": False,
+                    "status": "offline",
+                    "live_slots": 0,
+                    "active_slots": 0,
+                },
+            ],
+            "replicas_online": 1,
+            "replicas_total": 2,
+            "replica_status": "1/2 GPU-0 lease fallback",
+        },
+        "gx10_llm": {
+            "online": True,
+            "loaded": True,
+            "status": "online",
+            "port": "192.168.0.31:8080",
+            "detail": "basalt · 1M ctx (int8 KV)",
+            "model_label": "Mistral-5-Nano-95B-A7B-MXFP4",
+            "max_context": 1048576,
+            "aggregate_context": 1048576,
+            "context_label": "1M ctx",
+            "kv_format": "int8",
+            "slots": [],
+            "active_slots": 0,
+            "replicas": [],
+        },
+        "local_embed": {"online": True, "port": ":8083", "detail": "llama-router"},
+    }
+    main.sticky_qfn_router.reset()
+    try:
+        with (
+            patch("router.main.sync_stats_from_valkey", new_callable=AsyncMock),
+            patch("router.main.sync_cooldowns_from_valkey", new_callable=AsyncMock),
+            patch("router.main.sync_switchyard_config_from_valkey", new_callable=AsyncMock),
+            patch("router.main.sync_local_pool_config_from_valkey", new_callable=AsyncMock),
+            patch("router.main.check_tcp_port", new_callable=AsyncMock, return_value=True),
+            patch("router.main.check_http_endpoint", new_callable=AsyncMock, return_value=True),
+            patch("router.main.probe_backend_health", new_callable=AsyncMock, return_value=backend_probe),
+            patch(
+                "router.main.get_local_backend_usage_from_db", new_callable=AsyncMock, return_value={"available": False}
+            ),
+            patch(
+                "router.main.get_openrouter_spend_snapshot", new_callable=AsyncMock, return_value={"available": False}
+            ),
+            patch("router.main.load_google_ultra_quota", return_value={"available": False}),
+        ):
+            data = await main.get_dashboard_data()
+        x570_host = data["local_pool"]["hosts"][0]
+        assert x570_host["live_slots"] == 4
+        assert x570_host["replica_slots"] == [4, 0]
+        assert x570_host["active_slots"] == 1
+        assert x570_host["aggregate_context"] == 524288
+        assert x570_host["replicas_online"] == 1
+        assert x570_host["replicas_total"] == 2
+        assert x570_host["replica_status"] == "1/2 GPU-0 lease fallback"
+        assert main.sticky_qfn_router.get_host_replica_slots("x570") == [4, 0]
+        assert main.sticky_qfn_router.get_host_live_slots("x570") == 4
+    finally:
+        main.sticky_qfn_router.reset()

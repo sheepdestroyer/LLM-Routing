@@ -15,7 +15,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
@@ -173,6 +173,7 @@ class StickyQfnRouter:
         self._inflight: dict[str, int] = {h: 0 for h in HOSTS}
         self._cooldown_until: dict[str, float] = {h: 0.0 for h in HOSTS}
         self._live_slots: dict[str, int | None] = {h: None for h in HOSTS}
+        self._replica_slots: dict[str, list[int | None]] = {h: [] for h in HOSTS}
         self._primary_max_slots_override: int | None = None
         self._local_pins: dict[str, tuple[str, float]] = {}
         self._recent_pin_activity: dict[str, tuple[str, float]] = {}
@@ -183,6 +184,7 @@ class StickyQfnRouter:
         self._inflight = {h: 0 for h in HOSTS}
         self._cooldown_until = {h: 0.0 for h in HOSTS}
         self._live_slots = {h: None for h in HOSTS}
+        self._replica_slots = {h: [] for h in HOSTS}
         self._primary_max_slots_override = None
         self._local_pins.clear()
         self._recent_pin_activity.clear()
@@ -197,7 +199,27 @@ class StickyQfnRouter:
         """Record live engine slot count probed from backend health/slots (None clears override)."""
         if host not in HOSTS:
             return
+        self._replica_slots[host] = []
         self._live_slots[host] = None if count is None else max(0, int(count))
+
+    def set_host_replica_slots(self, host: str, replica_slots: Sequence[int | None] | None) -> int | None:
+        """Record per-replica live slot counts and update aggregate live_slots for host."""
+        if host not in HOSTS:
+            return None
+        if not replica_slots:
+            self._replica_slots[host] = []
+            self._live_slots[host] = None
+            return None
+        normalized: list[int | None] = [None if count is None else max(0, int(count)) for count in replica_slots]
+        self._replica_slots[host] = normalized
+        known = [count for count in normalized if count is not None]
+        total = sum(known) if known else None
+        self._live_slots[host] = total
+        return total
+
+    def get_host_replica_slots(self, host: str) -> list[int | None]:
+        """Return last known per-replica live slot counts for host."""
+        return list(self._replica_slots.get(host, ()))
 
     def get_host_live_slots(self, host: str) -> int | None:
         """Return last known live engine slot count for host, or None if unknown."""
@@ -506,6 +528,7 @@ class StickyQfnRouter:
                     "max_slots": self.effective_max_slots(host),
                     "configured_max_slots": self.host_max_slots(host),
                     "live_slots": self._live_slots[host],
+                    "replica_slots": list(self._replica_slots[host]),
                     "cooldown_remaining_s": remaining,
                     "active_pins": pin_counts[host],
                     "recent_active_pins": recent_counts[host],

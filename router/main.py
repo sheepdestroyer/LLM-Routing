@@ -51,6 +51,7 @@ try:
         get_openrouter_spend_snapshot,
         load_google_ultra_quota,
         origin_for_sticky_reason,
+        parse_replica_urls,
         probe_backend_health,
         record_local_backend_dispatch,
         record_recent_activity,
@@ -60,7 +61,12 @@ try:
         update_recent_activity_openrouter,
     )
     from router.model_metadata import OpenRouterMetadataSync
-    from router.model_sync import OPENROUTER_COOLDOWN_POLICY, ModelRegistrySync
+    from router.model_sync import (
+        OPENROUTER_COOLDOWN_POLICY,
+        X570_MAX_INPUT_TOKEN_MODELS,
+        ModelRegistrySync,
+        resolve_x570_max_input_tokens,
+    )
     from router.sticky_qfn import (
         CHAT_POOL_FIXED_PRIMARY,
         CHAT_POOL_MODELS,
@@ -110,6 +116,7 @@ except ImportError:  # pragma: no cover
         get_openrouter_spend_snapshot,
         load_google_ultra_quota,
         origin_for_sticky_reason,
+        parse_replica_urls,
         probe_backend_health,
         record_local_backend_dispatch,
         record_recent_activity,
@@ -119,7 +126,12 @@ except ImportError:  # pragma: no cover
         update_recent_activity_openrouter,
     )
     from model_metadata import OpenRouterMetadataSync  # type: ignore[no-redef]
-    from model_sync import OPENROUTER_COOLDOWN_POLICY, ModelRegistrySync  # type: ignore[no-redef]
+    from model_sync import (  # type: ignore[no-redef]
+        OPENROUTER_COOLDOWN_POLICY,
+        X570_MAX_INPUT_TOKEN_MODELS,
+        ModelRegistrySync,
+        resolve_x570_max_input_tokens,
+    )
     from sticky_qfn import (  # type: ignore[no-redef]
         CHAT_POOL_FIXED_PRIMARY,
         CHAT_POOL_MODELS,
@@ -1290,6 +1302,30 @@ OPENROUTER_AUTO_ROUTER_MODELS: frozenset[str] = frozenset(
         "openrouter-auto-code",
     }
 )
+LOCAL_SESSION_HEADER_PREFIXES: tuple[str, ...] = ("x570-llm", "local-llm", "gx10-llm")
+
+
+def _apply_local_session_extra_headers(
+    body_to_send: dict[str, Any],
+    *,
+    model_name: str,
+    session_id: str | None,
+) -> None:
+    """Attach x-session-id via LiteLLM extra_headers for local backends so HAProxy sticks replicas."""
+    if not session_id or not model_name.startswith(LOCAL_SESSION_HEADER_PREFIXES):
+        return
+    cleaned = session_id.strip()
+    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        return
+    existing_raw = body_to_send.get("extra_headers")
+    extra_headers: dict[str, Any] = dict(existing_raw) if isinstance(existing_raw, Mapping) else {}
+    for key in list(extra_headers):
+        if isinstance(key, str) and key.lower() == "x-session-id":
+            extra_headers.pop(key)
+    extra_headers["x-session-id"] = cleaned
+    body_to_send["extra_headers"] = extra_headers
+
+
 _SECRET_IDENTIFIER_RE = re.compile(
     r"(?i)(^|[\s:=])(sk-|pk-|bearer\s|ghp_|gho_|glpat-|xox[baprs]-|aik-|eyJ[A-Za-z0-9_-]{10,})"
 )
@@ -3058,6 +3094,13 @@ ROUTER_CONTEXT_LIMITS: dict[str, int] = {
 DEFAULT_ROUTER_CONTEXT_LIMIT = 262144
 
 
+def _router_context_limit(model_name: str) -> int | None:
+    """Return configured router context limit for model_name, honoring X570_LLM_MAX_INPUT_TOKENS."""
+    if model_name in X570_MAX_INPUT_TOKEN_MODELS:
+        return resolve_x570_max_input_tokens()
+    return ROUTER_CONTEXT_LIMITS.get(model_name)
+
+
 def extract_model_context_length(entry: dict) -> int | None:
     """Extract context length integer from a model entry or its model_info dictionary."""
     for key in ("context_length", "max_input_tokens", "max_tokens"):
@@ -3104,7 +3147,7 @@ async def proxy_models(request: Request = None):  # type: ignore[assignment]
                             ctx = extract_model_context_length(entry)
                             if ctx is not None:
                                 m_id = entry.get("id")
-                                limit = ROUTER_CONTEXT_LIMITS.get(m_id) if isinstance(m_id, str) else None
+                                limit = _router_context_limit(m_id) if isinstance(m_id, str) else None
                                 if limit is not None:
                                     # Never advertise more than the completion pre-screen accepts.
                                     ctx = min(ctx, limit)
@@ -3520,6 +3563,11 @@ async def responses_api(request: Request):
                     model_name=model_name,
                     session_id=_trace_session_id,
                     user_id=_trace_user_id,
+                )
+                _apply_local_session_extra_headers(
+                    body_to_send,
+                    model_name=model_name,
+                    session_id=_trace_session_id,
                 )
                 proxy_start = time.time()
                 logger.info(f"Proxying Responses API request for model={model_name} to {url}")
@@ -3955,7 +4003,7 @@ async def chat_completions(request: Request):
                     body_to_send["model"] = model_name
                     requested_max_tokens = body_to_send.get("max_tokens", 4096)
 
-                    _min_ctx = ROUTER_CONTEXT_LIMITS.get(model_name, DEFAULT_ROUTER_CONTEXT_LIMIT)
+                    _min_ctx = _router_context_limit(model_name) or DEFAULT_ROUTER_CONTEXT_LIMIT
                     _est_input = estimate_prompt_tokens(body_to_send)
                     _safe_max = _min_ctx - _est_input - 2048  # 2K safety margin
                     if _safe_max < 1024:
@@ -3998,6 +4046,11 @@ async def chat_completions(request: Request):
                     session_id=_trace_session_id,
                     user_id=_trace_user_id,
                     proxy_headers=proxy_headers,
+                )
+                _apply_local_session_extra_headers(
+                    body_to_send,
+                    model_name=model_name,
+                    session_id=_trace_session_id,
                 )
 
                 if body.get("stream", False):
@@ -4498,7 +4551,12 @@ async def get_dashboard_data():
         check_http_endpoint(f"http://127.0.0.1:{litellm_port}/"),
         check_http_endpoint(f"http://127.0.0.1:{langfuse_port}"),
         asyncio.wait_for(
-            probe_backend_health(get_llama_client, get_http_client, endpoints=backend_endpoints),
+            probe_backend_health(
+                get_llama_client,
+                get_http_client,
+                endpoints=backend_endpoints,
+                x570_replica_urls=parse_replica_urls(os.getenv("X570_LLM_REPLICA_URLS")),
+            ),
             timeout=5.0,
         ),
         asyncio.wait_for(get_local_backend_usage_from_db(), timeout=3.0),
@@ -4576,8 +4634,15 @@ async def get_dashboard_data():
     # Feed probed live engine slots into StickyQfnRouter before building snapshot
     for host_name, probe_key in (("x570", "x570_llm"), ("gx10", "gx10_llm")):
         probe_info = backend_health.get(probe_key)
-        if isinstance(probe_info, Mapping) and "live_slots" in probe_info:
-            sticky_qfn_router.set_host_live_slots(host_name, probe_info["live_slots"])
+        if isinstance(probe_info, Mapping):
+            replicas_info = probe_info.get("replicas")
+            if isinstance(replicas_info, list) and replicas_info:
+                sticky_qfn_router.set_host_replica_slots(
+                    host_name,
+                    [rep.get("live_slots") if isinstance(rep, Mapping) else None for rep in replicas_info],
+                )
+            elif "live_slots" in probe_info:
+                sticky_qfn_router.set_host_live_slots(host_name, probe_info["live_slots"])
 
     # Merge live engine probe details, 24h/7d DB usage, and persistent dispatch origins into local pool snapshot
     pool_origins = ensure_local_pool_usage(stats)
@@ -4599,9 +4664,15 @@ async def get_dashboard_data():
             DEFAULT_X570_MODEL_LABEL if h_name == "x570" else DEFAULT_GX10_MODEL_LABEL
         )
         host_row["max_context"] = probe_info.get("max_context")
+        host_row["aggregate_context"] = probe_info.get("aggregate_context")
         host_row["context_label"] = probe_info.get("context_label") or ""
         host_row["kv_format"] = probe_info.get("kv_format")
         host_row["slots"] = list(probe_info.get("slots") or [])
+        host_row["active_slots"] = int(probe_info.get("active_slots") or 0)
+        host_row["replicas"] = list(probe_info.get("replicas") or [])
+        host_row["replicas_online"] = probe_info.get("replicas_online")
+        host_row["replicas_total"] = probe_info.get("replicas_total")
+        host_row["replica_status"] = probe_info.get("replica_status") or ""
         host_row["usage_24h"] = local_db_usage.get(f"{h_name}_24h") or {}
         host_row["usage_7d"] = local_db_usage.get(f"{h_name}_7d") or {}
         host_row["origins"] = dict(pool_origins[h_name])

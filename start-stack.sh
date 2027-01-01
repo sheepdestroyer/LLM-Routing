@@ -151,7 +151,7 @@ if [[ "$WORKDIR" =~ /dev/ ]] && [ "$QUADLET_NAMESPACE" = "llm-routing-prod" ] &&
     exit 1
 fi
 
-export POD_NAME ROUTER_PORT LITELLM_PORT LANGFUSE_WEB_PORT LANGFUSE_WORKER_PORT POSTGRES_PORT VALKEY_CACHE_PORT VALKEY_LF_PORT CLICKHOUSE_HTTP_PORT CLICKHOUSE_TCP_PORT CLICKHOUSE_INTERSERVER_PORT MINIO_S3_PORT MINIO_CONSOLE_PORT ROUTER_IMAGE DATA_ROOT LLAMA_CLASSIFIER_URL LLAMA_SERVER_URL X570_LLM_URL GX10_LLM_URL LOCAL_STRATA_URL STRATA_SERVER_URL
+export POD_NAME ROUTER_PORT LITELLM_PORT LANGFUSE_WEB_PORT LANGFUSE_WORKER_PORT POSTGRES_PORT VALKEY_CACHE_PORT VALKEY_LF_PORT CLICKHOUSE_HTTP_PORT CLICKHOUSE_TCP_PORT CLICKHOUSE_INTERSERVER_PORT MINIO_S3_PORT MINIO_CONSOLE_PORT ROUTER_IMAGE DATA_ROOT LLAMA_CLASSIFIER_URL LLAMA_SERVER_URL X570_LLM_URL X570_LLM_REPLICA_URLS X570_LLM_MAX_INPUT_TOKENS GX10_LLM_URL LOCAL_STRATA_URL STRATA_SERVER_URL
 
 # Ensure local volume directories exist on the host for Podman mounts
 mkdir -p "${DATA_ROOT}/valkey-data" "${DATA_ROOT}/postgres-data" "${DATA_ROOT}/langfuse-data" "${DATA_ROOT}/clickhouse-data" "${DATA_ROOT}/redis-lf-data" "${DATA_ROOT}/minio-data" "${DATA_ROOT}/datasets" "${HOME}/.local/state/google-ultra-quota"
@@ -431,7 +431,7 @@ APPLICATION_ENV = {
     "GX10_VL_REASONING_BUDGET_TOKENS", "LANGFUSE_EXPORT_AGGREGATE_KPIS", "LANGFUSE_INIT_USER_PASSWORD",
     "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_TRACING_ENVIRONMENT", "LANGFUSE_WEB_PORT",
     "LANGFUSE_WORKER_PORT", "LLAMA_CLASSIFIER_URL", "LLAMA_SERVER_URL",
-    "GX10_LLM_URL", "X570_LLM_URL",
+    "GX10_LLM_URL", "X570_LLM_MAX_INPUT_TOKENS", "X570_LLM_REPLICA_URLS", "X570_LLM_URL",
     "LOCAL_LLM_ACTIVE_PIN_WINDOW_SECONDS", "LOCAL_LLM_CODING_SCORE", "LOCAL_LLM_COOLDOWN_SECONDS", "LOCAL_LLM_GX10_MAX_SLOTS", "LOCAL_LLM_HASS_PRIMARY", "LOCAL_LLM_PRIMARY_MAX_SLOTS",
     "LOCAL_LLM_STICKY_ROUTING", "LOCAL_LLM_STICKY_TTL_SECONDS",
     "LOCAL_QWEN_COOLDOWN_SECONDS", "LOCAL_QWEN_HASS_PRIMARY", "LOCAL_QWEN_PRIMARY_MAX_SLOTS",
@@ -1028,9 +1028,10 @@ render_litellm_config() {
         -e "s|X570_LLM_URL_PLACEHOLDER|${x570_llm_url}|g" \
         -e "s|FREELLMAPI_URL_PLACEHOLDER|${freellmapi_url}|g" \
         "${WORKDIR}/litellm/config.yaml" > "${rendered_dir}/config.yaml"
-    # Apply optional GX10 Basalt reasoning_budget_tokens overrides from .env onto
-    # static YAML deployments (LiteLLM serves YAML models as db_model=False, which
-    # ModelRegistrySync skips). Non-positive or invalid values keep config.yaml defaults.
+    # Apply optional GX10 Basalt reasoning_budget_tokens and x570 max_input_tokens
+    # overrides from .env onto static YAML deployments (LiteLLM serves YAML models as
+    # db_model=False, which ModelRegistrySync skips). Non-positive or invalid values
+    # keep config.yaml defaults.
     python3 - "${rendered_dir}/config.yaml" <<'PY'
 import os, re, sys
 
@@ -1044,16 +1045,19 @@ def _pos_int(var: str) -> int | None:
         return None
     return val if val > 0 else None
 
-overrides: dict[str, int] = {}
+budget_overrides: dict[str, int] = {}
 vl = _pos_int("GX10_VL_REASONING_BUDGET_TOKENS")
 if vl is not None:
-    overrides["gx10-llm-vl"] = vl
-    overrides["local-llm-vl"] = vl
+    budget_overrides["gx10-llm-vl"] = vl
+    budget_overrides["local-llm-vl"] = vl
 hass = _pos_int("GX10_HASS_REASONING_BUDGET_TOKENS")
 if hass is not None:
-    overrides["gx10-llm-hass"] = hass
+    budget_overrides["gx10-llm-hass"] = hass
 
-if overrides:
+x570_max_input = _pos_int("X570_LLM_MAX_INPUT_TOKENS")
+x570_max_input_models = {"x570-llm", "x570-llm-hass", "x570-llm-vl", "local-llm-x570"}
+
+if budget_overrides or x570_max_input is not None:
     path = sys.argv[1]
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
@@ -1061,14 +1065,23 @@ if overrides:
     out = []
     for part in parts:
         m = re.search(r"(?m)^  model_name:\s*(\S+)\s*$", part)
-        if m and m.group(1) in overrides:
-            budget = overrides[m.group(1)]
-            part = re.sub(
-                r"(?m)^(\s*reasoning_budget_tokens:\s*)\d+(\s*)$",
-                rf"\g<1>{budget}\2",
-                part,
-                count=1,
-            )
+        if m:
+            model_name = m.group(1)
+            if model_name in budget_overrides:
+                budget = budget_overrides[model_name]
+                part = re.sub(
+                    r"(?m)^(\s*reasoning_budget_tokens:\s*)\d+(\s*)$",
+                    rf"\g<1>{budget}\2",
+                    part,
+                    count=1,
+                )
+            if x570_max_input is not None and model_name in x570_max_input_models:
+                part = re.sub(
+                    r"(?m)^(\s*max_input_tokens:\s*)\d+(\s*)$",
+                    rf"\g<1>{x570_max_input}\2",
+                    part,
+                    count=1,
+                )
         out.append(part)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("".join(out))

@@ -1029,3 +1029,248 @@ async def test_local_pool_usage_db_stats_slots_models_and_gpu_lease_states():
         }
     )
     assert "opt-in" in rendered_sy
+
+
+@pytest.mark.asyncio
+async def test_multi_replica_x570_probe_aggregation_and_templates():
+    """X570_LLM_REPLICA_URLS probes DP=2 replicas in parallel and aggregates slots, active slots, status, and n_ctx."""
+    from router.dashboard_telemetry import _aggregate_x570_replicas, parse_replica_urls
+
+    assert parse_replica_urls(None) == []
+    assert parse_replica_urls("   ") == []
+    assert parse_replica_urls("http://127.0.0.1:18087/v1/, , http://127.0.0.1:18088/, http://127.0.0.1:18087") == [
+        "http://127.0.0.1:18087",
+        "http://127.0.0.1:18088",
+    ]
+
+    endpoints = {
+        "x570_llm": "http://127.0.0.1:8087",
+        "gx10_llm": "http://192.168.0.31:8080",
+        "local_embed": "http://127.0.0.1:8083",
+        "local_classifier": "http://127.0.0.1:8086/v1",
+        "local_stt": "http://127.0.0.1:8084/v1",
+        "freellmapi": "http://127.0.0.1:3015/v1",
+        "hindsight": "http://127.0.0.1:8888",
+    }
+
+    def _make_replica_slots(busy_count: int) -> list[dict]:
+        return [
+            {
+                "id": i,
+                "is_processing": i < busy_count,
+                "n_ctx": 524_288,
+                "n_prompt_tokens": 2048 if i < busy_count else 0,
+                "tok_s": 88.5 if i < busy_count else None,
+            }
+            for i in range(4)
+        ]
+
+    # Case 1: 2/2 replicas online (4 + 4 = 8 slots, 3 active, 512k/rep -> 1M agg)
+    mock_llama = AsyncMock()
+    mock_http = AsyncMock()
+    mock_http.get.return_value = MagicMock(status_code=200, json=lambda: {"status": "ok"})
+
+    async def fake_dp2_both_up(url: str, timeout: float = 2.0):
+        if url in ("http://127.0.0.1:18087/health", "http://127.0.0.1:18088/health"):
+            return MagicMock(status_code=200, json=lambda: {"status": "ok"})
+        if url in ("http://127.0.0.1:18087/v1/models", "http://127.0.0.1:18088/v1/models"):
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "data": [
+                        {
+                            "id": "x570-llm",
+                            "context_length": 1_048_576,
+                            "meta": {"n_ctx": 524_288, "n_ctx_train": 1_048_576},
+                            "status": {
+                                "value": "loaded",
+                                "args": ["--ctx-size", "524288", "--cache-type-k", "q8_0", "--parallel", "4"],
+                            },
+                        }
+                    ]
+                },
+            )
+        if url in ("http://127.0.0.1:18087/slots", "http://127.0.0.1:18088/slots"):
+            return MagicMock(status_code=400)
+        if url == "http://127.0.0.1:18087/slots?model=x570-llm":
+            return MagicMock(status_code=200, json=lambda: _make_replica_slots(1))
+        if url == "http://127.0.0.1:18088/slots?model=x570-llm":
+            return MagicMock(status_code=200, json=lambda: _make_replica_slots(2))
+        if "/props?model=x570-llm" in url:
+            return MagicMock(
+                status_code=200,
+                json=lambda: {"model_path": "/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", "total_slots": 4},
+            )
+        if "192.168.0.31:8080/health" in url:
+            return MagicMock(
+                status_code=200, json=lambda: {"service": "basalt", "max_context": 1_048_576, "loaded": True}
+            )
+        if "192.168.0.31:8080/slots" in url:
+            return MagicMock(status_code=200, json=lambda: [])
+        return MagicMock(status_code=200, json=lambda: {"status": "ok"})
+
+    mock_llama.get.side_effect = fake_dp2_both_up
+    with patch.dict(os.environ, {"X570_LLM_REPLICA_URLS": "http://127.0.0.1:18087,http://127.0.0.1:18088"}):
+        res_both = await probe_backend_health(
+            lambda: mock_llama, lambda: mock_http, endpoints=endpoints, force_refresh=True
+        )
+    x570 = res_both["x570_llm"]
+    assert x570["online"] is True
+    assert x570["loaded"] is True
+    assert x570["status"] == "online"
+    assert x570["port"] == ":8087"
+    assert x570["replica_status"] == "2/2 replicas online"
+    assert x570["replicas_online"] == 2
+    assert x570["replicas_total"] == 2
+    assert x570["live_slots"] == 8
+    assert x570["active_slots"] == 3
+    assert len(x570["slots"]) == 8
+    assert x570["slots"][0]["replica"] == 0 and x570["slots"][0]["replica_port"] == ":18087"
+    assert x570["slots"][4]["replica"] == 1 and x570["slots"][4]["replica_port"] == ":18088"
+    assert x570["max_context"] == 524_288
+    assert x570["aggregate_context"] == 1_048_576
+    assert x570["context_label"] == "512k/rep · 1M agg"
+    assert x570["detail"] == "llama-server · 2/2 replicas online · 512k/rep · 1M agg (q8_0 KV)"
+
+    # Case 2: 1/2 GPU-0 lease fallback (replica 1 down during RomM GPU 1 lease -> 4 live slots, status degraded)
+    async def fake_dp2_gpu0_lease(url: str, timeout: float = 2.0):
+        if "18088" in url:
+            raise RuntimeError("connection refused")
+        return await fake_dp2_both_up(url, timeout=timeout)
+
+    mock_llama.get.side_effect = fake_dp2_gpu0_lease
+    res_lease = await probe_backend_health(
+        lambda: mock_llama,
+        lambda: mock_http,
+        endpoints=endpoints,
+        x570_replica_urls=["http://127.0.0.1:18087", "http://127.0.0.1:18088"],
+        force_refresh=True,
+    )
+    x570_lease = res_lease["x570_llm"]
+    assert x570_lease["online"] is True
+    assert x570_lease["status"] == "degraded"
+    assert x570_lease["replica_status"] == "1/2 GPU-0 lease fallback"
+    assert x570_lease["live_slots"] == 4
+    assert x570_lease["active_slots"] == 1
+    assert x570_lease["max_context"] == 524_288
+    assert x570_lease["aggregate_context"] == 524_288
+    assert x570_lease["context_label"] == "512k ctx"
+    assert x570_lease["replicas"][0]["online"] is True
+    assert x570_lease["replicas"][1]["online"] is False
+    assert x570_lease["replicas"][1]["status"] == "offline"
+
+    # Case 3: _aggregate_x570_replicas edge states (GPU-1-only online, loading, unloaded, offline, custom engine, no ctx/kv)
+    rep_down = {
+        "url": "http://127.0.0.1:18087",
+        "port": ":18087",
+        "online": False,
+        "loaded": False,
+        "status": "offline",
+        "payload": {},
+        "model_id": "x570-llm",
+        "model_label": None,
+        "max_context": None,
+        "kv_format": None,
+        "slots": [],
+        "live_slots": 0,
+        "active_slots": 0,
+    }
+    rep_gpu1_custom = {
+        "url": "http://127.0.0.1:18088",
+        "port": ":18088",
+        "online": True,
+        "loaded": True,
+        "status": "online",
+        "payload": {"service": "llama-dp"},
+        "model_id": "x570-llm",
+        "model_label": None,
+        "max_context": 524_288,
+        "kv_format": None,
+        "slots": [],
+        "live_slots": 4,
+        "active_slots": 0,
+    }
+    agg_gpu1_only = _aggregate_x570_replicas([rep_down, rep_gpu1_custom], gateway_base="http://127.0.0.1:8087")
+    assert agg_gpu1_only["status"] == "degraded"
+    assert agg_gpu1_only["replica_status"] == "1/2 replicas online"
+    assert agg_gpu1_only["detail"] == "llama-dp · 1/2 replicas online · 512k ctx"
+
+    rep_online_no_ctx_no_slots = {
+        **rep_gpu1_custom,
+        "payload": "not-a-dict",
+        "max_context": None,
+        "live_slots": None,
+    }
+    agg_minimal = _aggregate_x570_replicas([rep_online_no_ctx_no_slots], gateway_base="http://127.0.0.1:8087")
+    assert agg_minimal["online"] is True
+    assert agg_minimal["live_slots"] is None
+    assert agg_minimal["context_label"] == ""
+    assert agg_minimal["detail"] == "llama-server · 1/1 replicas online"
+
+    agg_loading = _aggregate_x570_replicas(
+        [{**rep_down, "status": "loading"}, rep_down], gateway_base="http://127.0.0.1:8087"
+    )
+    assert agg_loading["online"] is False and agg_loading["status"] == "loading" and agg_loading["live_slots"] == 0
+    assert agg_loading["replica_status"] == "0/2 replicas loading"
+
+    agg_unloaded = _aggregate_x570_replicas(
+        [{**rep_down, "status": "unloaded"}, rep_down], gateway_base="http://127.0.0.1:8087"
+    )
+    assert agg_unloaded["online"] is False and agg_unloaded["status"] == "unloaded" and agg_unloaded["live_slots"] == 0
+    assert agg_unloaded["replica_status"] == "0/2 replicas unloaded"
+
+    agg_offline = _aggregate_x570_replicas([rep_down, rep_down], gateway_base="http://127.0.0.1:8087")
+    assert agg_offline["online"] is False and agg_offline["status"] == "offline" and agg_offline["live_slots"] == 0
+    assert agg_offline["replica_status"] == "0/2 replicas offline"
+
+    # Case 4: Verify Jinja templates render degraded DP=2 replica badges & GPU0·0 slot labels
+    import router.main as rm
+
+    pool_html = rm.templates.get_template("partials/local_pool.html").render(
+        {
+            "data": {
+                "local_pool": {
+                    "enabled": True,
+                    "primary_max_slots": 4,
+                    "sticky_ttl_seconds": 1800,
+                    "hass_primary": "x570",
+                    "db_usage": {"available": False},
+                    "hosts": [
+                        {
+                            "host": "x570",
+                            "model": "x570-llm",
+                            "model_label": x570_lease["model_label"],
+                            "detail": x570_lease["detail"],
+                            "port": ":8087",
+                            "online": True,
+                            "status": "degraded",
+                            "replica_status": x570_lease["replica_status"],
+                            "replicas": x570_lease["replicas"],
+                            "inflight": 1,
+                            "max_slots": 4,
+                            "configured_max_slots": 4,
+                            "active_pins": 1,
+                            "cooldown_remaining_s": 0,
+                            "slots": x570_lease["slots"],
+                        }
+                    ],
+                    "metrics": {},
+                }
+            }
+        }
+    )
+    assert "1/2 GPU-0 lease fallback" in pool_html
+    assert "GPU0 (:18087)" in pool_html
+    assert "GPU1 (:18088)" in pool_html
+    assert "GPU0·0" in pool_html
+
+    groups_degraded = build_health_groups(
+        core_statuses={"litellm": True, "valkey": True, "langfuse": True},
+        backend_health=res_lease,
+        ports={"router": "5000", "litellm": "4000", "valkey": 6379, "langfuse": "3001"},
+    )
+    health_html = rm.templates.get_template("partials/health_map.html").render(
+        {"data": {"health_groups": groups_degraded}}
+    )
+    assert "Degraded" in health_html
+    assert "1/2 GPU-0 lease fallback" in health_html
