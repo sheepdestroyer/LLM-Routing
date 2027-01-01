@@ -1546,3 +1546,77 @@ async def test_sse_stream_disconnect_finalization_and_openrouter_backfill(chunks
         mock_backfill.assert_not_called()
         assert child_span.update.call_args.kwargs["output"] == {"error": "cancelled"}
         assert parent_obs.update.call_args.kwargs["output"]["error"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_cancel_error_during_finally_still_finalizes_and_releases_slot():
+    """Simulate Starlette/anyio cancelling stream_generator inside yield after [DONE] + r.aclose() cancelled."""
+    import router.main as rm
+    from router.main import chat_completions
+
+    class _ChunkIter:
+        def __init__(self, items: list[bytes]) -> None:
+            self._items = list(items)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> bytes:
+            if not self._items:
+                raise StopAsyncIteration
+            return self._items.pop(0)
+
+    chunks = [
+        b'data: {"id":"gen-cancel-1","model":"meta/muse-ember-1.1","usage":{"prompt_tokens":20,"completion_tokens":5,"cost":0.00001}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    mock_stream = MagicMock(status_code=200)
+    mock_stream.aiter_bytes = lambda: _ChunkIter(chunks)
+    mock_stream.aclose = AsyncMock(side_effect=asyncio.CancelledError())
+    mock_http = AsyncMock()
+    mock_http.build_request = MagicMock(return_value=MagicMock())
+    mock_http.send.return_value = mock_stream
+
+    parent_obs = MagicMock()
+    child_span = MagicMock()
+    mock_lf = MagicMock()
+    mock_lf.create_trace_id.return_value = "trace-sse-cancel-1"
+    mock_lf.start_observation.side_effect = [parent_obs, child_span]
+
+    req = MagicMock()
+    req.headers = {"Authorization": "Bearer test-master-key", "x-session-id": "sess-sse-cancel"}
+    req.state = MagicMock(auth_key_alias=None, auth_user_id=None, auth_metadata=None)
+    req.json = AsyncMock(
+        return_value={
+            "model": "local-llm",
+            "stream": True,
+            "messages": [{"role": "user", "content": "cancel test"}],
+        }
+    )
+
+    mock_sw = MagicMock()
+    mock_sw.record_session_usage = AsyncMock()
+    rm.sticky_qfn_router.reset()
+
+    with (
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
+        patch("router.main._authenticate_client_request", new=AsyncMock()),
+        patch("router.main.get_http_client", return_value=mock_http),
+        patch("router.main.save_persisted_stats", new=AsyncMock()),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch("router.main.get_langfuse", return_value=mock_lf),
+        patch("router.main.get_switchyard_engine", return_value=mock_sw),
+        patch("router.main._schedule_openrouter_generation_backfill") as mock_backfill,
+    ):
+        resp = await chat_completions(req)
+        gen = resp.body_iterator
+        await gen.asend(None)
+        await gen.asend(None)
+        with pytest.raises(asyncio.CancelledError):
+            await gen.athrow(asyncio.CancelledError())
+        await asyncio.sleep(0)
+
+    mock_backfill.assert_called_once()
+    mock_sw.record_session_usage.assert_awaited_once()
+    assert "error" not in parent_obs.update.call_args.kwargs["output"]
+    assert rm.sticky_qfn_router._inflight == {"x570": 0, "gx10": 0}
