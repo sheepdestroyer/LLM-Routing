@@ -43,6 +43,11 @@ OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
 RAVEN_FREE_MODEL = "langchain/raven-1:free"
 RAVEN_PAID_MODEL = "langchain/raven-1"
 RAVEN_PAID_SWITCH_UTC = datetime(2027, 1, 1, tzinfo=UTC)
+DEFAULT_SAMPLE_RATE = 0.20
+DEFAULT_HINDSIGHT_MODEL = "google/gemini-decision-2"
+DEFAULT_HINDSIGHT_SHORT_TRACE_TOKEN_LIMIT = 7600
+DEFAULT_FETCH_RECENT_MAX_PAGES = 500
+DEFAULT_FETCH_SCORED_MAX_PAGES = 100
 DEFAULT_FREE_MIN_INTERVAL_S = 1.0
 DEFAULT_RAVEN_MAX_RETRIES = 3
 DEFAULT_RAVEN_BACKOFF_BASE_S = 2.0
@@ -76,13 +81,18 @@ HINDSIGHT_SCORE_NAMES: tuple[str, ...] = (
     "hindsight_consolidation_quality",
     "hindsight_llm_efficiency",
 )
+HINDSIGHT_TRUNCATION_NOTE = (
+    " Note: Hindsight's trace-inspection API may wrap long input/output fields as "
+    '{"_truncated": true, "preview": "..."} for display only; this is API-level preview truncation, '
+    "NOT an LLM failure or truncated model output — when status=success, do NOT penalize the preview wrapper."
+)
 HINDSIGHT_RAVEN_QUESTIONS: dict[str, dict[str, Any]] = {
     "hindsight_extraction_precision": {
         "type": "score",
         "instructions": (
             "Rate memory extraction/fact precision on a 5-level rubric from worst (level 1) to best (level 5): "
             "did the memory LLM extract accurate, durable, non-hallucinated facts from the source input "
-            "without trivial noise or missed critical details?"
+            "without trivial noise or missed critical details?" + HINDSIGHT_TRUNCATION_NOTE
         ),
         "criteria": [
             "Severe hallucinations, fabricated facts, or completely broken/empty extraction",
@@ -97,6 +107,7 @@ HINDSIGHT_RAVEN_QUESTIONS: dict[str, dict[str, Any]] = {
         "instructions": (
             "For memory consolidation or reflection calls, evaluate whether existing observations and new facts "
             "were deduplicated and contradictions resolved accurately. Choose not_applicable for pure extraction calls."
+            + HINDSIGHT_TRUNCATION_NOTE
         ),
         "criteria": {
             "accurate": "Duplicates merged cleanly and contradictions or updates resolved accurately.",
@@ -109,10 +120,11 @@ HINDSIGHT_RAVEN_QUESTIONS: dict[str, dict[str, Any]] = {
         "type": "score",
         "instructions": (
             "Rate memory LLM execution efficiency on a 5-level rubric from worst (level 1) to best (level 5): "
-            "was the structured output valid, concise, and free of truncation, repetition, or excessive reasoning waste?"
+            "was the structured output valid, concise, and free of real model truncation, repetition, or excessive reasoning waste?"
+            + HINDSIGHT_TRUNCATION_NOTE
         ),
         "criteria": [
-            "Failed call, invalid/truncated JSON, or severe repetitive looping",
+            "Failed call, invalid/truncated JSON from the model itself, or severe repetitive looping",
             "Bloated output or excessive reasoning/latency relative to payload size",
             "Adequate valid output with some unnecessary verbosity",
             "Clean, valid structured output with reasonable token and reasoning efficiency",
@@ -146,7 +158,7 @@ VALID_OPENAI_ROLES = frozenset({"system", "developer", "user", "assistant", "too
 PROBE_NAME_MARKERS: tuple[str, ...] = ("litellm-/v1/models", "/v1/models")
 PROBE_USER_IDS: frozenset[str] = frozenset({"verify-script"})
 PROBE_SESSION_PREFIXES: tuple[str, ...] = ("e2e-verify-", "verify-script")
-BENCHMARK_MARKERS: tuple[str, ...] = ("benchmark", "tb41")
+BENCHMARK_MARKERS: tuple[str, ...] = ("benchmark", "tb41", "spill-", "prod-dp2-stick-")
 GENERIC_USER_IDS: frozenset[str] = frozenset({"", "unknown", "default_user_id", "anonymous"})
 AGENT_METADATA_KEYS: frozenset[str] = frozenset(
     {"agent", "agent_name", "hermes", "profile", "tool_call_count", "cron_job", "platform"}
@@ -539,7 +551,7 @@ def fetch_recent_traces(
     *,
     from_timestamp: str,
     limit_per_page: int = 100,
-    max_pages: int = 20,
+    max_pages: int = DEFAULT_FETCH_RECENT_MAX_PAGES,
     timeout_s: float = 20.0,
 ) -> list[dict[str, Any]]:
     """Fetch trace summaries from ``GET /api/public/v2/observations`` (cursor-paginated).
@@ -611,7 +623,7 @@ def fetch_scored_trace_ids(
     *,
     from_timestamp: str,
     score_name: str = PRIMARY_SCORE_NAME,
-    max_pages: int = 20,
+    max_pages: int = DEFAULT_FETCH_SCORED_MAX_PAGES,
     timeout_s: float = 20.0,
 ) -> set[str]:
     """Return trace IDs that already carry ``score_name`` (``GET /api/public/v3/scores``)."""
@@ -1159,6 +1171,55 @@ def resolve_min_interval_s(model: str, explicit: float | None = None) -> float:
     return DEFAULT_FREE_MIN_INTERVAL_S if model.strip().endswith(":free") else 0.0
 
 
+def should_sample_session(
+    telemetry: SessionTelemetry,
+    *,
+    sample_rate: float = DEFAULT_SAMPLE_RATE,
+) -> tuple[bool, str]:
+    """Stratified daily sampling: 100% of error & cloud-spend sessions, deterministic sample_rate for routine local."""
+    if telemetry.error_count > 0:
+        return True, "error"
+    if telemetry.total_cost_usd > 0.0:
+        return True, "cloud_spend"
+    if sample_rate >= 1.0:
+        return True, "routine_full"
+    if sample_rate <= 0.0:
+        return False, "routine_sampled_out"
+    bucket = int(hashlib.sha256(telemetry.session_id.encode("utf-8")).hexdigest()[:8], 16) / 0x100000000
+    if bucket < sample_rate:
+        return True, "routine_sampled"
+    return False, "routine_sampled_out"
+
+
+def select_hindsight_evaluator_model(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    hindsight_model: str = DEFAULT_HINDSIGHT_MODEL,
+    raven_model: str = RAVEN_PAID_MODEL,
+    short_trace_token_limit: int = DEFAULT_HINDSIGHT_SHORT_TRACE_TOKEN_LIMIT,
+) -> tuple[str, bool]:
+    """Select (model, zdr) for a Hindsight trace: ZDR hindsight_model under 7.6K est tokens, else raven_model."""
+    cleaned = hindsight_model.strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return raven_model, False
+    est_tokens = max(1, _serialized_len(messages) // 4)
+    if est_tokens < short_trace_token_limit:
+        use_zdr = not cleaned.startswith("langchain/raven")
+        return cleaned, use_zdr
+    return raven_model, False
+
+
+def _has_hindsight_api_truncation(value: Any) -> bool:
+    """Return True if a Hindsight trace payload carries the API-level _truncated preview wrapper."""
+    if isinstance(value, Mapping):
+        if value.get("_truncated") is True:
+            return True
+        return any(_has_hindsight_api_truncation(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_hindsight_api_truncation(item) for item in value)
+    return False
+
+
 def evaluate_trajectory_raven(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -1166,17 +1227,20 @@ def evaluate_trajectory_raven(
     model: str,
     questions: Mapping[str, Any] = RAVEN_QUESTIONS,
     decisions_url: str = OPENROUTER_DECISIONS_URL,
+    zdr: bool = False,
     timeout_s: float = 60.0,
     max_retries: int = DEFAULT_RAVEN_MAX_RETRIES,
     backoff_base_s: float = DEFAULT_RAVEN_BACKOFF_BASE_S,
     sleep_fn: Callable[[float], Any] = time.sleep,
 ) -> dict[str, Any]:
     """Run a single bundled OpenRouter ``/api/v1/decisions`` call with 429/5xx exponential backoff."""
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "state": list(messages),
         "questions": dict(questions),
     }
+    if zdr:
+        payload["provider"] = {"zdr": True}
     attempts = max(1, max_retries + 1)
     for attempt in range(attempts):
         try:
@@ -1631,6 +1695,8 @@ def build_hindsight_trace_messages(
     )
     if error_text:
         header += f" error={error_text}"
+    if _has_hindsight_api_truncation(item.get("input")) or _has_hindsight_api_truncation(item.get("output")):
+        header += HINDSIGHT_TRUNCATION_NOTE
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": header}]
     raw_input = item.get("input")
@@ -1945,6 +2011,8 @@ def render_digest_markdown(
     skipped_count: int,
     failed_count: int,
     dry_run: bool,
+    sample_rate: float = DEFAULT_SAMPLE_RATE,
+    sampled_out_count: int = 0,
     quota_summary: Mapping[str, Any] | None = None,
     hindsight_summary: Mapping[str, Any] | None = None,
     hindsight_trace_results: Sequence[HindsightTraceEvalResult] = (),
@@ -1958,8 +2026,8 @@ def render_digest_markdown(
     lines = [
         f"# Raven-1 Trajectory Evaluation Digest (last {hours:g}h)",
         "",
-        f"- **Evaluator Model:** `{model}` | **Mode:** {'DRY-RUN (no Langfuse writes)' if dry_run else 'LIVE (scored to Langfuse)'}",
-        f"- **Sessions:** scored={summary['sessions_scored']}, skipped={skipped_count}, failed={failed_count}",
+        f"- **Evaluator Model:** `{model}` | **Mode:** {'DRY-RUN (no Langfuse writes)' if dry_run else 'LIVE (scored to Langfuse)'} | **Routine Sample Rate:** `{sample_rate:.0%}`",
+        f"- **Sessions:** scored={summary['sessions_scored']}, skipped={skipped_count}, sampled_out={sampled_out_count}, failed={failed_count}",
         f"- **Eval Usage:** input_tokens={summary['total_raven_input_tokens']}, cost=${summary['total_raven_cost_usd']:.6f}",
     ]
     if quota_summary is not None:
@@ -2117,6 +2185,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="OpenRouter decision model (default: auto -> langchain/raven-1:free through 2026-12-31, then langchain/raven-1).",
     )
     parser.add_argument(
+        "--sample-rate",
+        type=float,
+        default=DEFAULT_SAMPLE_RATE,
+        help=(
+            f"Stratified sampling rate for routine local sessions in [0.0, 1.0] (default: {DEFAULT_SAMPLE_RATE:.2f}); "
+            "error sessions and cloud-spend sessions are always evaluated at 1.0; pass 1.0 for full on-demand sweeps."
+        ),
+    )
+    parser.add_argument(
+        "--hindsight-model",
+        default=DEFAULT_HINDSIGHT_MODEL,
+        help=(
+            f"ZDR evaluator model for <{DEFAULT_HINDSIGHT_SHORT_TRACE_TOKEN_LIMIT}-token Hindsight traces "
+            f"(default: {DEFAULT_HINDSIGHT_MODEL}; pass 'auto' to always use --model)."
+        ),
+    )
+    parser.add_argument(
         "--notify-email",
         action="store_true",
         help="Email the daily digest via host alert_smtp (skipped in --dry-run).",
@@ -2220,6 +2305,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--hours must be positive")
     if args.limit <= 0:
         parser.error("--limit must be positive")
+    if not (0.0 <= args.sample_rate <= 1.0):
+        parser.error("--sample-rate must be between 0.0 and 1.0")
 
     env_vars = load_env_file(args.env_file) if args.env_file.exists() else {}
     openrouter_key = _env_get(env_vars, "OPENROUTER_API_KEY")
@@ -2260,6 +2347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     results: list[SessionEvalResult] = []
     skipped_count = 0
+    sampled_out_count = 0
     failed_count = 0
 
     for session_id, session_traces in sessions:
@@ -2281,6 +2369,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             telemetry, trajectory = reconstruct_session_trajectory(session_id, details, max_chars=args.max_chars)
             if probe_skip_reason(session_id, details, trajectory) is not None:
                 skipped_count += 1
+                continue
+            include_session, _sample_reason = should_sample_session(telemetry, sample_rate=args.sample_rate)
+            if not include_session:
+                sampled_out_count += 1
                 continue
             _pace_raven_call()
             raw_resp = evaluate_trajectory_raven(trajectory, api_key=openrouter_key, model=model)
@@ -2328,14 +2420,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 continue
             try:
                 hs_msgs = build_hindsight_trace_messages(item, max_chars=args.max_chars)
+                hs_eval_model, hs_use_zdr = select_hindsight_evaluator_model(
+                    hs_msgs,
+                    hindsight_model=args.hindsight_model,
+                    raven_model=model,
+                )
                 _pace_raven_call()
                 raw_hs = evaluate_trajectory_raven(
                     hs_msgs,
                     api_key=openrouter_key,
-                    model=model,
+                    model=hs_eval_model,
                     questions=HINDSIGHT_RAVEN_QUESTIONS,
+                    zdr=hs_use_zdr,
                 )
-                hs_res = parse_hindsight_raven_response(raw_hs, item, model=model)
+                hs_res = parse_hindsight_raven_response(raw_hs, item, model=hs_eval_model)
                 hs_written = 0
                 if not args.dry_run and write_auth is not None:
                     hs_written = post_hindsight_langfuse_scores(
@@ -2377,6 +2475,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         skipped_count=skipped_count,
         failed_count=failed_count,
         dry_run=args.dry_run,
+        sample_rate=args.sample_rate,
+        sampled_out_count=sampled_out_count,
         quota_summary=quota_summary,
         hindsight_summary=hindsight_summary,
         hindsight_trace_results=hindsight_trace_results,
@@ -2400,9 +2500,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.as_json:
         json_payload: dict[str, Any] = {
             "model": model,
+            "hindsight_model": args.hindsight_model,
+            "sample_rate": args.sample_rate,
             "hours": args.hours,
             "dry_run": args.dry_run,
             "skipped_count": skipped_count,
+            "sampled_out_count": sampled_out_count,
             "failed_count": failed_count,
             "emailed": emailed,
             "summary": summarize_eval_results(results),

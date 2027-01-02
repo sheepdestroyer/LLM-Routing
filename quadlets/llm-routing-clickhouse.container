@@ -4,8 +4,8 @@ Description=ClickHouse — Langfuse v3 OLAP trace store (POD_NAME_PLACEHOLDER)
 [Container]
 ContainerName=POD_NAME_PLACEHOLDER-clickhouse-db
 Image=CLICKHOUSE_IMAGE_PLACEHOLDER
-Label=wud.tag.include=^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+-distroless$
-Label="wud.tag.transform=^([0-9]+)[.]([0-9]+)[.]([0-9]+)[.]([0-9]+)-distroless$ => $1.$2.$3-$4"
+Label=wud.tag.include=^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$
+Label="wud.tag.transform=^([0-9]+)[.]([0-9]+)[.]([0-9]+)[.]([0-9]+)$ => $1.$2.$3-$4"
 Pod=llm-routing.pod
 # play-kube injected <pod-name> -> 127.0.0.1 into /etc/hosts; replicate for apps
 # (langfuse 3.222+) that resolve the pod hostname for self/intra-pod calls.
@@ -15,8 +15,10 @@ Group=101
 Environment=CLICKHOUSE_DB=default
 Environment=CLICKHOUSE_USER=clickhouse
 Environment=CLICKHOUSE_PASSWORD=CLICKHOUSE_PASSWORD_PLACEHOLDER
+Environment=CLICKHOUSE_DOCKER_LISTEN_HOST_IPV4=127.0.0.1
+Environment=CLICKHOUSE_DOCKER_LISTEN_HOST_IPV6=::1
 Volume=DATA_ROOT_PLACEHOLDER/clickhouse-data:/var/lib/clickhouse
-Volume=DATA_ROOT_PLACEHOLDER/clickhouse-config/port-override.xml:/etc/clickhouse-server/config.d/port-override.xml
+Volume=DATA_ROOT_PLACEHOLDER/clickhouse-config/port-override.xml:/etc/clickhouse-server/config.d/docker_related_config.xml
 Volume=DATA_ROOT_PLACEHOLDER/clickhouse-config/settings-override.xml:/etc/clickhouse-server/users.d/settings-override.xml
 # catatonit at PID 1 reaps orphaned exec-healthcheck children (see postgres template,
 # incident 2026-10-31) instead of leaving them to the server process.

@@ -74,11 +74,13 @@ try:
         MAX_PRIMARY_MAX_SLOTS,
         MIN_PRIMARY_MAX_SLOTS,
         StickyQfnRouter,
+        is_context_length_exceeded_error,
         is_failover_eligible_error,
         make_pin_session_key,
         parse_primary_max_slots,
     )
     from router.switchyard_engine import (
+        LAN_AUTO_ROUTE,
         MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
         MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
         MIN_SWITCHYARD_AUTO_BASE_THRESHOLD,
@@ -139,11 +141,13 @@ except ImportError:  # pragma: no cover
         MAX_PRIMARY_MAX_SLOTS,
         MIN_PRIMARY_MAX_SLOTS,
         StickyQfnRouter,
+        is_context_length_exceeded_error,
         is_failover_eligible_error,
         make_pin_session_key,
         parse_primary_max_slots,
     )
     from switchyard_engine import (  # type: ignore[no-redef]
+        LAN_AUTO_ROUTE,
         MAX_SWITCHYARD_AUTO_BASE_THRESHOLD,
         MAX_SWITCHYARD_CACHE_AWARE_MAX_PENALTY,
         MIN_SWITCHYARD_AUTO_BASE_THRESHOLD,
@@ -851,21 +855,39 @@ def _count_tokens_heuristic(text: Any) -> float:
 METADATA_OVERHEAD = 50
 
 
+def _estimate_content_tokens(content: Any, *, allow_list_strings: bool = False) -> float:
+    """Recursively estimate token count for string or structured content blocks."""
+    if isinstance(content, str):
+        return _count_tokens_heuristic(content)
+    if isinstance(content, list):
+        subtotal = 0.0
+        for block in content:
+            if allow_list_strings and isinstance(block, str):
+                subtotal += _count_tokens_heuristic(block)
+            elif isinstance(block, dict):
+                text = block.get("text") or block.get("content") or block.get("output") or block.get("arguments")
+                if isinstance(text, str):
+                    subtotal += _count_tokens_heuristic(text)
+                elif isinstance(text, list):
+                    subtotal += _estimate_content_tokens(text)
+        return subtotal
+    return 0.0
+
+
 def estimate_prompt_tokens(body: dict) -> int:
-    """Estimate prompt tokens using a regex-based weighted heuristic for mixed content."""
+    """Estimate prompt tokens using a regex-based weighted heuristic for chat and responses payloads."""
     total = 0.0
     for msg in body.get("messages", []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content") or ""
-        if isinstance(content, str):
-            total += _count_tokens_heuristic(content)
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    text = block.get("text")
-                    if isinstance(text, str):
-                        total += _count_tokens_heuristic(text)
+        if isinstance(msg, dict):
+            total += _estimate_content_tokens(msg.get("content"))
+
+    instructions = body.get("instructions")
+    if isinstance(instructions, str):
+        total += _count_tokens_heuristic(instructions)
+
+    input_field = body.get("input")
+    if input_field is not None:
+        total += _estimate_content_tokens(input_field, allow_list_strings=True)
 
     # Include a flat estimate for system prompt / metadata overhead.
     # Use rounding to avoid truncation bias (e.g., 1.9 -> 1).
@@ -1694,6 +1716,7 @@ async def _execute_with_sticky_qfn(
     trace_session_id: str,
     execute_fn: Callable[..., Any],
     base_response_headers: dict[str, str] | None = None,
+    estimated_input_tokens: int | None = None,
 ) -> Any:
     """Dispatch pooled LAN models via StickyQfnRouter or forward directly otherwise."""
     if not (sticky_qfn_router.enabled and (target_model in CHAT_POOL_MODELS or target_model == HASS_POOL_MODEL)):
@@ -1723,9 +1746,10 @@ async def _execute_with_sticky_qfn(
             pin_session_key,
             primary_host=chat_primary,
             pool=pin_pool,
+            estimated_input_tokens=estimated_input_tokens,
         )
     else:
-        decision = sticky_qfn_router.select_hass_route()
+        decision = sticky_qfn_router.select_hass_route(estimated_input_tokens=estimated_input_tokens)
         release_primary = sticky_qfn_router.acquire(decision.primary_host)
     fb_reason = "failover" if is_chat_pool else "hass_failover"
 
@@ -1749,12 +1773,19 @@ async def _execute_with_sticky_qfn(
         )
     except HTTPException as primary_exc:
         release_primary()
-        if not is_failover_eligible_error(
-            primary_exc.status_code,
-            getattr(primary_exc, "upstream_error_text", None),
-        ):
+        primary_err_text = getattr(primary_exc, "upstream_error_text", None) or (
+            primary_exc.detail if isinstance(primary_exc.detail, str) else None
+        )
+        is_ctx_err = is_context_length_exceeded_error(primary_exc.status_code, primary_err_text)
+        if is_ctx_err:
+            if decision.primary_host != "x570":
+                raise
+            fb_header_reason = "context_overflow" if is_chat_pool else "hass_context_overflow"
+        elif is_failover_eligible_error(primary_exc.status_code, primary_err_text):
+            sticky_qfn_router.mark_transient_failure(decision.primary_host)
+            fb_header_reason = fb_reason
+        else:
             raise
-        sticky_qfn_router.mark_transient_failure(decision.primary_host)
         release_fallback = sticky_qfn_router.acquire(decision.fallback_host)
         try:
             resp = await execute_fn(
@@ -1762,23 +1793,25 @@ async def _execute_with_sticky_qfn(
                 extra_response_headers={
                     **(base_response_headers or {}),
                     "X-LLM-Backend": decision.fallback_host,
-                    "X-LLM-Route-Reason": fb_reason,
+                    "X-LLM-Route-Reason": fb_header_reason,
                 },
                 on_release=release_fallback,
                 on_stream_error=partial(sticky_qfn_router.mark_transient_failure, decision.fallback_host),
             )
         except HTTPException as fb_exc:
             release_fallback()
-            if is_failover_eligible_error(
-                fb_exc.status_code,
-                getattr(fb_exc, "upstream_error_text", None),
+            fb_err_text = getattr(fb_exc, "upstream_error_text", None) or (
+                fb_exc.detail if isinstance(fb_exc.detail, str) else None
+            )
+            if is_failover_eligible_error(fb_exc.status_code, fb_err_text) and not is_context_length_exceeded_error(
+                fb_exc.status_code, fb_err_text
             ):
                 sticky_qfn_router.mark_transient_failure(decision.fallback_host)
             raise
         record_local_backend_dispatch(
             stats,
             host=decision.fallback_host,
-            origin="failover" if is_chat_pool else "hass",
+            origin="overflow" if is_ctx_err and is_chat_pool else ("failover" if is_chat_pool else "hass"),
         )
         if is_chat_pool:
             await _finalize_success_pin(decision.fallback_host, release_fallback)
@@ -3101,6 +3134,59 @@ def _router_context_limit(model_name: str) -> int | None:
     return ROUTER_CONTEXT_LIMITS.get(model_name)
 
 
+def _enforce_context_window_prescreen(
+    body_to_send: dict[str, Any],
+    model_name: str,
+    *,
+    max_tokens_field: str = "max_tokens",
+    default_requested: int | None = 4096,
+) -> int:
+    """Reject prompts exceeding model_name's context window (HTTP 400) and clamp output tokens."""
+    min_ctx = _router_context_limit(model_name) or DEFAULT_ROUTER_CONTEXT_LIMIT
+    est_input = estimate_prompt_tokens(body_to_send)
+    safe_max = min_ctx - est_input - 2048  # 2K safety margin
+    if safe_max < 1024:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Context window exceeded. Estimated input tokens ({est_input}) plus safety margin (2048) "
+                f"exceeds model context limit ({min_ctx})."
+            ),
+        )
+    requested = body_to_send.get(max_tokens_field, default_requested)
+    if isinstance(requested, int) and not isinstance(requested, bool) and requested > safe_max:
+        logger.warning(
+            f"⛔ Clamping {max_tokens_field}: {requested} → {safe_max} "
+            f"(est_input={est_input}, min_ctx={min_ctx}, tier={model_name})"
+        )
+        body_to_send[max_tokens_field] = safe_max
+    return est_input
+
+
+def _responses_body_to_switchyard_payload(body: Mapping[str, Any], *, fallback_user_text: str) -> dict[str, Any]:
+    """Convert an OpenAI /v1/responses request payload into Switchyard chat-message format."""
+    messages: list[dict[str, Any]] = []
+    instructions = body.get("instructions")
+    if isinstance(instructions, str) and instructions.strip():
+        messages.append({"role": "system", "content": instructions})
+    raw_input = body.get("input")
+    if isinstance(raw_input, str) and raw_input.strip():
+        messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        for item in raw_input:
+            if isinstance(item, str) and item.strip():
+                messages.append({"role": "user", "content": item})
+            elif isinstance(item, Mapping) and item.get("role"):
+                messages.append({"role": str(item["role"]), "content": item.get("content") or ""})
+    if not messages:
+        messages.append({"role": "user", "content": fallback_user_text or ""})
+    return {
+        "model": str(body.get("model") or LAN_AUTO_ROUTE),
+        "messages": messages,
+        "stream": bool(body.get("stream", False)),
+    }
+
+
 def extract_model_context_length(entry: dict) -> int | None:
     """Extract context length integer from a model entry or its model_info dictionary."""
     for key in ("context_length", "max_input_tokens", "max_tokens"):
@@ -3164,8 +3250,8 @@ async def proxy_models(request: Request = None):  # type: ignore[assignment]
                     # Dynamic context discovery for Switchyard routes based on local backend targets:
                     switchyard_ctx = (
                         model_contexts.get("local-llm")
-                        or model_contexts.get("x570-llm")
                         or model_contexts.get("gx10-llm")
+                        or model_contexts.get("x570-llm")
                         or 262144
                     )
                     # Inject Switchyard routes at the top of the list.
@@ -3493,10 +3579,64 @@ async def responses_api(request: Request):
 
     _non_streaming_finalized = False
     try:
-        target_model = client_model
-        triage_latency = 0.0
-        was_cache_hit = False
-        raw_classification = f"direct ({client_model})"
+        switchyard_headers: dict[str, str] | None = None
+        switchyard_meta: dict[str, Any] = {}
+        sw_headers_dict = dict(request.headers)
+        request_lan_only = (client_model == LAN_AUTO_ROUTE) or is_lan_only_request(sw_headers_dict, body)
+        client_label = _resolve_client_label(request)
+        if client_model in SWITCHYARD_ROUTES:
+            sw_start = time.monotonic()
+            decision_capture: dict[str, float | None] = {}
+
+            async def _responses_decision_with_capture(req_payload: dict[str, Any]) -> dict[str, Any]:
+                res = await _evaluate_switchyard_decision(
+                    req_payload,
+                    lan_only=request_lan_only,
+                    langfuse_trace_id=langfuse_trace_id,
+                    session_id=_trace_session_id,
+                )
+                decision_capture["capable_score"] = extract_capable_score(res.get("answers") or {})
+                return res
+
+            sw_payload = _responses_body_to_switchyard_payload(body, fallback_user_text=last_user_message)
+            sw_decision = await get_switchyard_engine().decide(
+                client_model,
+                sw_payload,
+                headers=sw_headers_dict,
+                session_id=_trace_session_id,
+                decision_fn=_responses_decision_with_capture,
+            )
+            target_model = sw_decision.selected_model
+            triage_latency = (time.monotonic() - sw_start) * 1000.0
+            was_cache_hit = False
+            raw_classification = f"switchyard:{sw_decision.algorithm}:{sw_decision.selected_model}"
+            switchyard_headers = sw_decision.response_headers()
+            switchyard_meta = {
+                "switchyard_route": sw_decision.route,
+                "switchyard_algorithm": sw_decision.algorithm,
+                "switchyard_lan_only": sw_decision.lan_only,
+            }
+            record_switchyard_decision(
+                stats,
+                SWITCHYARD_ROUTES,
+                route=client_model,
+                selected_model=target_model,
+                algorithm=sw_decision.algorithm,
+                lan_only=sw_decision.lan_only,
+                capable_score=decision_capture.get("capable_score"),
+                cutoff=get_switchyard_threshold_state()["auto_base_threshold"],
+                latency_ms=triage_latency,
+                client=client_label,
+            )
+            logger.info(
+                f"Switchyard responses decision ({client_model}): selected='{target_model}' "
+                f"algo={sw_decision.algorithm} lan_only={sw_decision.lan_only}"
+            )
+        else:
+            target_model = client_model
+            triage_latency = 0.0
+            was_cache_hit = False
+            raw_classification = f"direct ({client_model})"
 
         if parent_obs:
             try:
@@ -3508,6 +3648,8 @@ async def responses_api(request: Request):
                     update_meta["session_id"] = _trace_session_id
                 if _trace_user_id:
                     update_meta["user_id"] = _trace_user_id
+                if switchyard_meta:
+                    update_meta.update(switchyard_meta)
                 parent_obs.update(
                     output={"tier": target_model, "raw": raw_classification},
                     metadata=update_meta,
@@ -3518,6 +3660,11 @@ async def responses_api(request: Request):
         litellm_key = _validate_litellm_master_key()
         client = get_http_client()
         url = f"{LITELLM_URL}/v1/responses"
+        estimated_input_tokens = (
+            estimate_prompt_tokens(body)
+            if (target_model in CHAT_POOL_MODELS or target_model == HASS_POOL_MODEL)
+            else None
+        )
 
         async def execute_responses_proxy(
             model_name: str,
@@ -3546,6 +3693,20 @@ async def responses_api(request: Request):
 
                 body_to_send = body.copy()
                 body_to_send["model"] = model_name
+                try:
+                    _enforce_context_window_prescreen(
+                        body_to_send,
+                        model_name,
+                        max_tokens_field="max_output_tokens",
+                        default_requested=None,
+                    )
+                except HTTPException:
+                    _end_child_span(
+                        litellm_span_obj,
+                        output={"error": "Context window exceeded"},
+                        metadata={"status": "failed"},
+                    )
+                    raise
                 headers = {
                     "Authorization": f"Bearer {litellm_key}",
                     "Content-Type": request.headers.get("content-type", "application/json"),
@@ -3773,7 +3934,14 @@ async def responses_api(request: Request):
                     on_release()
 
         try:
-            return await _execute_with_sticky_qfn(request, target_model, _trace_session_id, execute_responses_proxy)
+            return await _execute_with_sticky_qfn(
+                request,
+                target_model,
+                _trace_session_id,
+                execute_responses_proxy,
+                base_response_headers=switchyard_headers,
+                estimated_input_tokens=estimated_input_tokens,
+            )
         except HTTPException:
             _end_parent_obs(parent_obs, output={"error": "responses_failed", "route": "responses"})
             _close_prop_ctx(_prop_ctx)
@@ -3856,7 +4024,7 @@ async def chat_completions(request: Request):
         switchyard_headers: dict[str, str] | None = None
         switchyard_meta: dict[str, Any] = {}
         sw_headers_dict = dict(request.headers)
-        request_lan_only = is_lan_only_request(sw_headers_dict, body)
+        request_lan_only = (client_model == LAN_AUTO_ROUTE) or is_lan_only_request(sw_headers_dict, body)
         client_label = _resolve_client_label(request)
         if client_model in SWITCHYARD_ROUTES:
             sw_start = time.monotonic()
@@ -4001,22 +4169,12 @@ async def chat_completions(request: Request):
                 try:
                     body_to_send = body.copy()
                     body_to_send["model"] = model_name
-                    requested_max_tokens = body_to_send.get("max_tokens", 4096)
-
-                    _min_ctx = _router_context_limit(model_name) or DEFAULT_ROUTER_CONTEXT_LIMIT
-                    _est_input = estimate_prompt_tokens(body_to_send)
-                    _safe_max = _min_ctx - _est_input - 2048  # 2K safety margin
-                    if _safe_max < 1024:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Context window exceeded. Estimated input tokens ({_est_input}) plus safety margin (2048) exceeds model context limit ({_min_ctx}).",
-                        )
-                    if requested_max_tokens > _safe_max:
-                        logger.warning(
-                            f"⛔ Clamping max_tokens: {requested_max_tokens} → {_safe_max} "
-                            f"(est_input={_est_input}, min_ctx={_min_ctx}, tier={model_name})"
-                        )
-                        body_to_send["max_tokens"] = _safe_max
+                    _enforce_context_window_prescreen(
+                        body_to_send,
+                        model_name,
+                        max_tokens_field="max_tokens",
+                        default_requested=4096,
+                    )
                 except HTTPException:
                     _end_child_span(
                         litellm_span_obj,
@@ -4403,6 +4561,11 @@ async def chat_completions(request: Request):
                 if not handoff_to_stream and on_release is not None:
                     on_release()
 
+        estimated_input_tokens = (
+            estimate_prompt_tokens(body)
+            if (target_model in CHAT_POOL_MODELS or target_model == HASS_POOL_MODEL)
+            else None
+        )
         try:
             if switchyard_headers:
                 return await _execute_with_sticky_qfn(
@@ -4411,8 +4574,15 @@ async def chat_completions(request: Request):
                     _trace_session_id,
                     execute_proxy,
                     base_response_headers=switchyard_headers,
+                    estimated_input_tokens=estimated_input_tokens,
                 )
-            return await _execute_with_sticky_qfn(request, target_model, _trace_session_id, execute_proxy)
+            return await _execute_with_sticky_qfn(
+                request,
+                target_model,
+                _trace_session_id,
+                execute_proxy,
+                estimated_input_tokens=estimated_input_tokens,
+            )
         except HTTPException:
             _end_parent_obs(parent_obs, output={"error": "all_backends_failed", "route": "default_proxy"})
             _close_prop_ctx(_prop_ctx)

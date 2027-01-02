@@ -669,3 +669,108 @@ async def test_responses_api_forwards_local_session_extra_headers():
         resp_cloud = await responses_api(req_cloud)
         assert resp_cloud.status_code == 200
         assert "extra_headers" not in mock_client.post.call_args.kwargs["json"]
+
+
+@pytest.mark.anyio
+async def test_responses_api_lan_auto_switchyard_and_context_prescreen(monkeypatch):
+    """POST /v1/responses resolves route/lan-auto + route/auto, pre-screens context, and routes >512K to gx10-llm."""
+    from router import main as rm
+
+    monkeypatch.setenv("X570_LLM_MAX_INPUT_TOKENS", "524288")
+    rm.sticky_qfn_router.reset()
+
+    # 1. Helper coverage for _responses_body_to_switchyard_payload
+    p1 = rm._responses_body_to_switchyard_payload(
+        {
+            "model": "route/lan-auto",
+            "instructions": "Be brief",
+            "input": ["plain str", {"role": "user", "content": "structured"}, 42],
+        },
+        fallback_user_text="fb",
+    )
+    assert p1["messages"][0] == {"role": "system", "content": "Be brief"}
+    assert p1["messages"][1] == {"role": "user", "content": "plain str"}
+    assert p1["messages"][2] == {"role": "user", "content": "structured"}
+
+    p2 = rm._responses_body_to_switchyard_payload(
+        {"model": "route/lan-auto", "input": "only str"}, fallback_user_text="fb"
+    )
+    assert p2["messages"] == [{"role": "user", "content": "only str"}]
+
+    p3 = rm._responses_body_to_switchyard_payload({"model": "route/lan-auto"}, fallback_user_text="fallback-msg")
+    assert p3["messages"] == [{"role": "user", "content": "fallback-msg"}]
+
+    mock_lite_resp = MagicMock(
+        status_code=200,
+        content=b'{"id":"resp_lan","object":"response","status":"completed","output":[]}',
+        headers={"content-type": "application/json"},
+    )
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_lite_resp
+    mock_parent_obs = MagicMock()
+
+    with (
+        patch("router.main.get_http_client", return_value=mock_client),
+        patch("router.main.sync_cooldowns_from_valkey", new=AsyncMock()),
+        patch("router.main.get_redis", return_value=None),
+        patch("router.main._start_request_trace", return_value=("tr-1", mock_parent_obs, None)),
+        patch("router.main._evaluate_switchyard_decision", new=AsyncMock(return_value={"answers": {}})),
+        patch.dict(os.environ, {"LITELLM_MASTER_KEY": "test-master-key"}),
+    ):
+        # 2. route/lan-auto on /v1/responses sets X-Switchyard-Lan-Only: true and trace metadata
+        req_lan = MagicMock()
+        req_lan.json = AsyncMock(
+            return_value={
+                "model": "route/lan-auto",
+                "input": "Quick local check",
+                "max_output_tokens": 9999999,
+            }
+        )
+        req_lan.headers = {"content-type": "application/json", "Authorization": "Bearer test-token"}
+        req_lan.state = MagicMock(auth_key_alias=None, auth_user_id=None, auth_allowed_models=None, auth_metadata=None)
+        resp_lan = await responses_api(req_lan)
+        assert resp_lan.status_code == 200
+        assert resp_lan.headers["X-Switchyard-Route"] == "route/lan-auto"
+        assert resp_lan.headers["X-Switchyard-Lan-Only"] == "true"
+        sent_lan = mock_client.post.call_args.kwargs["json"]
+        assert sent_lan["model"] in ("x570-llm", "gx10-llm")
+        assert sent_lan["max_output_tokens"] < 9999999
+        parent_meta = mock_parent_obs.update.call_args_list[0].kwargs["metadata"]
+        assert parent_meta["switchyard_route"] == "route/lan-auto"
+        assert parent_meta["switchyard_lan_only"] is True
+
+        # 3. route/auto on /v1/responses exercises decision capture callback
+        req_auto = MagicMock()
+        req_auto.json = AsyncMock(return_value={"model": "route/auto", "input": "Simple question"})
+        req_auto.headers = {"content-type": "application/json", "Authorization": "Bearer test-token"}
+        req_auto.state = MagicMock(auth_key_alias=None, auth_user_id=None, auth_allowed_models=None, auth_metadata=None)
+        resp_auto = await responses_api(req_auto)
+        assert resp_auto.status_code == 200
+        assert resp_auto.headers["X-Switchyard-Route"] == "route/auto"
+
+        # 4. >512K prompt on /v1/responses for local-llm routes directly to gx10-llm (1M)
+        mock_client.post.reset_mock()
+        req_large = MagicMock()
+        req_large.json = AsyncMock(return_value={"model": "local-llm", "input": "big prompt"})
+        req_large.headers = {"content-type": "application/json", "Authorization": "Bearer test-token"}
+        req_large.state = MagicMock(
+            auth_key_alias=None, auth_user_id=None, auth_allowed_models=None, auth_metadata=None
+        )
+        with patch("router.main.estimate_prompt_tokens", return_value=560_000):
+            resp_large = await responses_api(req_large)
+        assert resp_large.status_code == 200
+        assert resp_large.headers["X-LLM-Backend"] == "gx10"
+        assert resp_large.headers["X-LLM-Route-Reason"] == "context_overflow"
+        assert mock_client.post.call_args.kwargs["json"]["model"] == "gx10-llm"
+
+        # 5. Direct x570-llm prompt >512K on /v1/responses rejected by context pre-screen (HTTP 400)
+        req_over = MagicMock()
+        req_over.json = AsyncMock(return_value={"model": "x570-llm", "input": "too big for x570"})
+        req_over.headers = {"content-type": "application/json", "Authorization": "Bearer test-token"}
+        req_over.state = MagicMock(auth_key_alias=None, auth_user_id=None, auth_allowed_models=None, auth_metadata=None)
+        with patch("router.main.estimate_prompt_tokens", return_value=560_000):
+            with pytest.raises(HTTPException) as exc_info:
+                await responses_api(req_over)
+        assert exc_info.value.status_code == 400
+        assert "Context window exceeded" in exc_info.value.detail
+    rm.sticky_qfn_router.reset()
