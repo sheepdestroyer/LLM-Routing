@@ -65,8 +65,6 @@ spec:
       value: LITELLM_UI_USERNAME_PLACEHOLDER
     - name: LITELLM_UI_PASSWORD
       value: LITELLM_UI_PASSWORD_PLACEHOLDER
-    - name: OLLAMA_API_KEY
-      value: OLLAMA_API_KEY_PLACEHOLDER
     - name: OPENROUTER_API_KEY
       value: OPENROUTER_API_KEY_PLACEHOLDER
     - name: FREELLMAPI_API_KEY
@@ -132,8 +130,6 @@ spec:
       value: http://127.0.0.1:LANGFUSE_WEB_PORT_PLACEHOLDER
     - name: LANGFUSE_TRACING_ENVIRONMENT
       value: LANGFUSE_TRACING_ENVIRONMENT_PLACEHOLDER
-    - name: OLLAMA_API_KEY
-      value: OLLAMA_API_KEY_PLACEHOLDER
     - name: PUBLIC_BASE_URL
       value: PUBLIC_BASE_URL_PLACEHOLDER
     - name: ROUTING_DOMAIN
@@ -257,7 +253,11 @@ spec:
       value: clickhouse
     - name: CLICKHOUSE_PASSWORD
       value: CLICKHOUSE_PASSWORD_PLACEHOLDER
-    image: clickhouse/clickhouse-server:26.11.19.9-distroless
+    - name: CLICKHOUSE_DOCKER_LISTEN_HOST_IPV4
+      value: 127.0.0.1
+    - name: CLICKHOUSE_DOCKER_LISTEN_HOST_IPV6
+      value: '::1'
+    image: clickhouse/clickhouse-server:26.12.15.4
     livenessProbe:
       exec:
         command:
@@ -297,7 +297,7 @@ spec:
     volumeMounts:
     - mountPath: /var/lib/clickhouse
       name: clickhouse-storage
-    - mountPath: /etc/clickhouse-server/config.d/port-override.xml
+    - mountPath: /etc/clickhouse-server/config.d/docker_related_config.xml
       name: clickhouse-port-config
       subPath: port-override.xml
     - mountPath: /etc/clickhouse-server/users.d/settings-override.xml

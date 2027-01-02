@@ -16,13 +16,14 @@ from switchyard.translation import TranslationEngine, WireFormat
 
 logger = logging.getLogger("llm-routing-switchyard")
 
+LAN_AUTO_ROUTE = "route/lan-auto"
 SWITCHYARD_ROUTES: tuple[str, ...] = (
     "route/stage-coding",
     "route/plan-execute",
     "route/auto",
+    LAN_AUTO_ROUTE,
     "route/free-overflow",
 )
-LAN_AUTO_ROUTE = "route/lan-auto"
 LAN_RATCHET_ROUTE_PREFIX = "lan:"
 PLAN_EXECUTE_STEPPED_DOWN_PREFIX = "stepped_down:"
 PLAN_EXECUTE_REESCALATED_PREFIX = "re_escalated:"
@@ -402,6 +403,8 @@ def target_tier_rank(
 
 def route_max_tier_rank(route: str) -> int:
     """Return maximum escalation tier rank reachable on the given Switchyard route."""
+    if route == LAN_AUTO_ROUTE:
+        return 0
     return 1 if route == "route/free-overflow" else 2
 
 
@@ -1532,7 +1535,7 @@ class SwitchyardEngine:
     ) -> SwitchyardDecision:
         """Select a target model for route, enforcing fail-closed LAN privacy first."""
         clean_sid = session_id.strip() if isinstance(session_id, str) else ""
-        if is_lan_only_request(headers, body):
+        if route == LAN_AUTO_ROUTE or is_lan_only_request(headers, body):
             return await self._decide_lan_only(route, body, clean_sid=clean_sid)
 
         locked_model: str | None = None

@@ -67,9 +67,13 @@ def test_quadlet_container_healthcmds_and_aligned_versions():
         in minio
     )
 
-    assert "Label=wud.tag.include=^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+-distroless$" in clickhouse
+    assert "Label=wud.tag.include=^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$" in clickhouse
+    assert 'Label="wud.tag.transform=^([0-9]+)[.]([0-9]+)[.]([0-9]+)[.]([0-9]+)$ => $1.$2.$3-$4"' in clickhouse
+    assert "Environment=CLICKHOUSE_DOCKER_LISTEN_HOST_IPV4=127.0.0.1" in clickhouse
+    assert "Environment=CLICKHOUSE_DOCKER_LISTEN_HOST_IPV6=::1" in clickhouse
     assert (
-        'Label="wud.tag.transform=^([0-9]+)[.]([0-9]+)[.]([0-9]+)[.]([0-9]+)-distroless$ => $1.$2.$3-$4"' in clickhouse
+        "Volume=DATA_ROOT_PLACEHOLDER/clickhouse-config/port-override.xml:/etc/clickhouse-server/config.d/docker_related_config.xml"
+        in clickhouse
     )
 
     router = (QUADLETS / "llm-routing-router.container").read_text()
@@ -502,7 +506,8 @@ def test_host_network_services_bind_loopback_only():
     script = (ROOT / "start-stack.sh").read_text()
     gen_block = script[script.index("generate_clickhouse_config()") : script.index("render_litellm_config()")]
     port_xml = gen_block[gen_block.index('port-override.xml" << EOF') : gen_block.index("settings-override.xml")]
-    hosts = re.findall(r"<listen_host>([^<]*)</listen_host>", port_xml)
+    assert '<listen_host replace="1">127.0.0.1</listen_host>' in port_xml
+    hosts = re.findall(r'<listen_host(?:\s+replace="1")?>([^<]*)</listen_host>', port_xml)
     # Two entries are required to override both wildcard entries of the image config.
     assert hosts == ["127.0.0.1", "::1"]
     # Unused wire-protocol listeners (9004/9005) are dropped, not left on shared host ports.

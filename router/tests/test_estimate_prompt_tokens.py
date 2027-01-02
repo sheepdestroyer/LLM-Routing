@@ -64,6 +64,25 @@ from router.main import estimate_prompt_tokens
             50,
             id="unsupported_content_type_ignored",
         ),
+        pytest.param(
+            {
+                "instructions": "word " * 4,  # 4.8
+                "input": [
+                    "word " * 4,  # 4.8
+                    {"role": "user", "content": [{"type": "input_text", "text": "word " * 4}]},  # 4.8
+                    {"type": "function_call_output", "output": "word " * 4},  # 4.8
+                    {"type": "function_call", "arguments": "word " * 4},  # 4.8
+                    123,  # non-str/non-dict ignored
+                ],
+            },
+            50 + 24,  # round(24.0) + 50 = 74
+            id="responses_instructions_and_structured_input",
+        ),
+        pytest.param(
+            {"input": "word " * 4},
+            50 + 5,
+            id="responses_plain_string_input",
+        ),
     ],
 )
 def test_estimate_prompt_tokens(body, expected_tokens):

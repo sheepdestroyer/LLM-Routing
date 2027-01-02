@@ -205,7 +205,7 @@ def origin_for_sticky_reason(reason: str) -> str:
     """Map a StickyQfnRouter route reason into a persistent dispatch origin bucket."""
     if reason in ("primary", "pinned"):
         return "pooled"
-    if reason == "overflow":
+    if reason in ("overflow", "context_overflow"):
         return "overflow"
     if reason.startswith("hass_"):
         return "hass"

@@ -1175,3 +1175,106 @@ def test_sticky_qfn_multi_replica_slots_and_effective_max_slots(monkeypatch):
     qfn.set_host_live_slots("x570", 6)
     assert qfn.get_host_replica_slots("x570") == []
     assert qfn.effective_max_slots("x570") == 6
+
+
+@pytest.mark.asyncio
+async def test_sticky_qfn_context_overflow_routes_to_gx10_and_failover_skips_cooldown(monkeypatch):
+    """Prompts exceeding x570 context route directly to gx10 without pinning x570; 400 context errors fail over without cooldown."""
+    from router.dashboard_telemetry import origin_for_sticky_reason
+    from router.sticky_qfn import is_context_length_exceeded_error, is_failover_eligible_error
+
+    monkeypatch.setenv("X570_LLM_MAX_INPUT_TOKENS", "524288")
+    qfn = StickyQfnRouter()
+
+    # 1. Context error classification
+    assert is_context_length_exceeded_error(400, "exceed_context_size_error: request exceeds limit") is True
+    assert is_context_length_exceeded_error(400, "prompt (550000 tokens) exceeds the available context size") is True
+    assert is_context_length_exceeded_error(400, "Context window exceeded.") is True
+    assert is_context_length_exceeded_error(400, "invalid json") is False
+    assert is_context_length_exceeded_error(500, "exceed_context_size_error") is False
+    assert is_failover_eligible_error(400, "exceed_context_size_error") is True
+    assert origin_for_sticky_reason("context_overflow") == "overflow"
+    assert origin_for_sticky_reason("hass_context_overflow") == "hass"
+
+    # 2. Pre-routing >512K prompts directly to gx10 without pinning x570
+    assert qfn.x570_max_input_tokens() == 524288
+    assert qfn.exceeds_x570_context(None) is False
+    assert qfn.exceeds_x570_context(400_000) is False
+    assert qfn.exceeds_x570_context(522_000) is True
+
+    decision, release = await qfn.reserve_chat_route(
+        None,
+        "sess-large-1",
+        primary_host="x570",
+        estimated_input_tokens=550_000,
+    )
+    release()
+    assert decision.primary_host == "gx10"
+    assert decision.primary_model == "gx10-llm"
+    assert decision.reason == "context_overflow"
+    assert await qfn.get_pin(None, "chat", "sess-large-1") == "gx10"
+    assert qfn.metrics["context_overflow"] == 1
+
+    # Even if a session was previously pinned to x570, a >512K turn moves straight to gx10
+    await qfn.set_pin(None, "chat", "sess-grew", "x570")
+    dec_grew = await qfn.select_chat_route(None, "sess-grew", estimated_input_tokens=560_000)
+    assert dec_grew.primary_host == "gx10"
+    assert dec_grew.reason == "context_overflow"
+    assert await qfn.get_pin(None, "chat", "sess-grew") == "gx10"
+
+    # HASS pool >512K routes straight to gx10-llm-hass
+    hass_dec = qfn.select_hass_route(estimated_input_tokens=560_000)
+    assert hass_dec.primary_host == "gx10"
+    assert hass_dec.primary_model == "gx10-llm-hass"
+    assert hass_dec.reason == "hass_context_overflow"
+    assert qfn.metrics["hass_context_overflow"] == 1
+
+    # 3. Runtime upstream 400 context-length-exceeded from x570 fails over to gx10 WITHOUT tripping x570 cooldown
+    rm.sticky_qfn_router.reset()
+    ctx_400 = MagicMock(
+        status_code=400,
+        text='{"error":{"code":400,"message":"request (530000 tokens) exceeds the available context size (524288)","type":"exceed_context_size_error"}}',
+    )
+    ok_200 = _json_ok("served on gx10")
+    http_ctx_failover = AsyncMock()
+    http_ctx_failover.post.side_effect = [ctx_400, ok_200]
+    r_ctx = await _post_chat(http_ctx_failover, "local-llm", session_id="ctx-400-failover")
+    assert r_ctx.status_code == 200
+    assert r_ctx.headers["X-LLM-Backend"] == "gx10"
+    assert r_ctx.headers["X-LLM-Route-Reason"] == "context_overflow"
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is False
+    assert rm.sticky_qfn_router.is_cooled_down("gx10") is False
+
+    # 4. If gx10 itself returns 400 context-length-exceeded (e.g. >1M), do NOT failover to x570 or trip cooldown
+    rm.sticky_qfn_router.reset()
+    http_gx10_ctx = AsyncMock()
+    http_gx10_ctx.post.return_value = ctx_400
+    r_gx10_ctx = await _post_chat(http_gx10_ctx, "local-llm-gx10", session_id="gx10-ctx-400")
+    assert r_gx10_ctx.status_code == 400
+    assert http_gx10_ctx.post.call_count == 1
+    assert rm.sticky_qfn_router.is_cooled_down("gx10") is False
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is False
+
+    # 5. If both x570 and gx10 return 400 context-length-exceeded, neither host enters cooldown
+    rm.sticky_qfn_router.reset()
+    http_both_ctx = AsyncMock()
+    http_both_ctx.post.side_effect = [ctx_400, ctx_400]
+    r_both_ctx = await _post_chat(http_both_ctx, "local-llm", session_id="both-ctx-400")
+    assert r_both_ctx.status_code == 400
+    assert http_both_ctx.post.call_count == 2
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is False
+    assert rm.sticky_qfn_router.is_cooled_down("gx10") is False
+
+    # 6. Pre-screening >512K on /v1/chat/completions routes directly to gx10-llm in a single upstream call
+    rm.sticky_qfn_router.reset()
+    http_large_chat = AsyncMock()
+    http_large_chat.post.return_value = _json_ok("served on gx10")
+    with patch("router.main.estimate_prompt_tokens", return_value=560_000):
+        r_large = await _post_chat(http_large_chat, "local-llm", session_id="large-chat-560k")
+    assert r_large.status_code == 200
+    assert r_large.headers["X-LLM-Backend"] == "gx10"
+    assert r_large.headers["X-LLM-Route-Reason"] == "context_overflow"
+    assert http_large_chat.post.call_count == 1
+    assert http_large_chat.post.call_args.kwargs["json"]["model"] == "gx10-llm"
+    assert rm.sticky_qfn_router.is_cooled_down("x570") is False
+    rm.sticky_qfn_router.reset()

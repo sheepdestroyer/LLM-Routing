@@ -1817,3 +1817,145 @@ def test_probe_filtering_and_hindsight_langfuse_score_persistence(tmp_path: Path
     probe_out = json.loads(capsys.readouterr().out)
     assert probe_out["skipped_count"] == 2
     assert probe_out["summary"]["sessions_scored"] == 0
+
+
+def test_option5a_stratified_sampling_hindsight_model_and_three_bugfixes(tmp_path, capsys):
+    """Covers Option 5a stratified sampling, ZDR hindsight-model selection, and the 3 Wave A1 bugfixes."""
+    # 1. Bugfix (a): default max_pages raised well above 20 so benchmark bursts never starve real sessions
+    assert mod.DEFAULT_FETCH_RECENT_MAX_PAGES >= 500
+    assert mod.DEFAULT_FETCH_SCORED_MAX_PAGES >= 100
+
+    # 2. Bugfix (b): BENCHMARK_MARKERS filters spill-* and prod-dp2-stick-* probe sessions
+    for marker_sid in ("spill-c4-run-1", "prod-dp2-stick-20270102"):
+        assert mod.probe_skip_reason_from_summary(marker_sid, []) == "benchmark_tag"
+
+    # 3. Bugfix (c): Hindsight API {"_truncated": true, "preview": ...} wrapper annotated in rubric & header
+    for q_cfg in mod.HINDSIGHT_RAVEN_QUESTIONS.values():
+        assert "_truncated" in q_cfg["instructions"]
+    assert mod._has_hindsight_api_truncation({"_truncated": True, "preview": "ok"}) is True
+    assert mod._has_hindsight_api_truncation([{"content": {"_truncated": True, "preview": "..."}}]) is True
+    assert mod._has_hindsight_api_truncation({"nested": {"_truncated": False}}) is False
+    assert mod._has_hindsight_api_truncation("plain") is False
+
+    trunc_item = {
+        "id": "hs-trunc-1",
+        "operation": "consolidate",
+        "scope": "observation",
+        "model": "gx10-llm",
+        "status": "success",
+        "input": [{"role": "user", "content": {"_truncated": True, "preview": "merged facts"}}],
+        "output": {"_truncated": True, "preview": '{"actions": []}'},
+    }
+    trunc_msgs = mod.build_hindsight_trace_messages(trunc_item)
+    assert "API-level preview truncation" in trunc_msgs[0]["content"]
+
+    # 4. Stratified sampling: error & cloud-spend always 1.0; routine local respects sample_rate deterministically
+    def _mk_tel(sid: str, *, errors: int = 0, cost: float = 0.0) -> mod.SessionTelemetry:
+        return mod.SessionTelemetry(
+            session_id=sid,
+            representative_trace_id=f"tr-{sid}",
+            user_id="boy-hermes",
+            trace_count=1,
+            models=("local-llm",),
+            routes=("local-llm",),
+            error_count=errors,
+            prompt_tokens=100,
+            cached_tokens=0,
+            completion_tokens=20,
+            cache_hit_pct=0.0,
+            total_cost_usd=cost,
+            started_at="2027-01-02T00:00:00Z",
+            ended_at="2027-01-02T00:01:00Z",
+        )
+
+    assert mod.should_sample_session(_mk_tel("err-1", errors=1), sample_rate=0.0) == (True, "error")
+    assert mod.should_sample_session(_mk_tel("cloud-1", cost=0.0012), sample_rate=0.0) == (True, "cloud_spend")
+    assert mod.should_sample_session(_mk_tel("full-1"), sample_rate=1.0) == (True, "routine_full")
+    assert mod.should_sample_session(_mk_tel("zero-1"), sample_rate=0.0) == (False, "routine_sampled_out")
+    sampled_results = [mod.should_sample_session(_mk_tel(f"sess-{i}"), sample_rate=0.20) for i in range(50)]
+    assert any(ok and reason == "routine_sampled" for ok, reason in sampled_results)
+    assert any((not ok) and reason == "routine_sampled_out" for ok, reason in sampled_results)
+
+    # 5. Hindsight model selector: <7.6K est tokens -> ZDR google/gemini-decision-2; >=7.6K or 'auto' -> raven
+    short_msgs = [{"role": "user", "content": "short trace"}]
+    long_msgs = [{"role": "user", "content": "x" * 35_000}]
+    assert mod.select_hindsight_evaluator_model(short_msgs) == (mod.DEFAULT_HINDSIGHT_MODEL, True)
+    assert mod.select_hindsight_evaluator_model(long_msgs) == (mod.RAVEN_PAID_MODEL, False)
+    assert mod.select_hindsight_evaluator_model(short_msgs, hindsight_model="auto") == (mod.RAVEN_PAID_MODEL, False)
+    assert mod.select_hindsight_evaluator_model(short_msgs, hindsight_model="langchain/raven-1") == (
+        "langchain/raven-1",
+        False,
+    )
+
+    # 6. evaluate_trajectory_raven attaches provider.zdr when zdr=True
+    captured_payloads = []
+
+    def _fake_http(url, *, method="GET", headers=None, payload=None, timeout_s=30.0):
+        captured_payloads.append(payload)
+        return {"answers": {}}
+
+    with patch.object(mod, "_http_json", side_effect=_fake_http):
+        mod.evaluate_trajectory_raven(short_msgs, api_key="or-k", model=mod.DEFAULT_HINDSIGHT_MODEL, zdr=True)
+    assert captured_payloads[0]["provider"] == {"zdr": True}
+
+    # 7. CLI validation & main() sampled-out accounting with --sample-rate 0.0
+    env_file = tmp_path / "opt5a.env"
+    env_file.write_text(
+        "OPENROUTER_API_KEY=or-k\nLANGFUSE_READ_PUBLIC_KEY=pk-r\nLANGFUSE_READ_SECRET_KEY=sk-r\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        mod.main(["--sample-rate", "1.5"])
+    with pytest.raises(SystemExit):
+        mod.main(["--sample-rate", "-0.1"])
+
+    routine_trace = [
+        {"id": "rt-1", "sessionId": "boy-hermes-routine", "userId": "boy-hermes", "timestamp": "2027-01-02T01:00:00Z"}
+    ]
+    routine_detail = {
+        "id": "rt-1",
+        "sessionId": "boy-hermes-routine",
+        "userId": "boy-hermes",
+        "timestamp": "2027-01-02T01:00:00Z",
+        "tags": [],
+        "scores": [],
+        "observations": [
+            {
+                "id": "obs-rt-1",
+                "type": "GENERATION",
+                "name": "litellm_request",
+                "model": "local-llm",
+                "startTime": "2027-01-02T01:00:00Z",
+                "input": [{"role": "user", "content": "check status"}],
+                "output": {"role": "assistant", "content": "all healthy"},
+            }
+        ],
+    }
+    with (
+        patch.object(mod, "fetch_recent_traces", return_value=routine_trace),
+        patch.object(mod, "fetch_scored_trace_ids", return_value=set()),
+        patch.object(mod, "fetch_trace_detail", return_value=routine_detail),
+        patch.object(mod, "evaluate_trajectory_raven") as mock_eval_5a,
+        patch.object(mod, "fetch_hindsight_summary", return_value=None),
+    ):
+        rc_s0 = mod.main(
+            [
+                "--dry-run",
+                "--sample-rate",
+                "0.0",
+                "--no-hindsight-trace-eval",
+                "--json",
+                "--env-file",
+                str(env_file),
+                "--state-file",
+                str(tmp_path / "s0-state.json"),
+                "--quota-log",
+                str(tmp_path / "missing-quota.jsonl"),
+            ]
+        )
+    assert rc_s0 == 0
+    assert mock_eval_5a.call_count == 0
+    out_s0 = json.loads(capsys.readouterr().out)
+    assert out_s0["sampled_out_count"] == 1
+    assert out_s0["sample_rate"] == 0.0
+    assert out_s0["hindsight_model"] == mod.DEFAULT_HINDSIGHT_MODEL

@@ -41,18 +41,29 @@ HASS_TARGETS: dict[str, str] = {
 
 _TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 _MODEL_UNAVAILABLE_400_MARKERS: tuple[str, ...] = ("is not running",)
+_CONTEXT_EXCEEDED_400_MARKERS: tuple[str, ...] = (
+    "exceed_context_size_error",
+    "exceeds the available context size",
+    "context window exceeded",
+    "maximum context length",
+    "context_length_exceeded",
+)
 _FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 MIN_PRIMARY_MAX_SLOTS = 1
 MAX_PRIMARY_MAX_SLOTS = 16
 DEFAULT_ACTIVE_PIN_WINDOW_SECONDS = 60
+DEFAULT_X570_CONTEXT_LIMIT = 1_048_576
+DEFAULT_CONTEXT_SAFETY_MARGIN = 3072
 _ROUTE_REASONS: tuple[str, ...] = (
     "pinned",
     "primary",
     "overflow",
+    "context_overflow",
     "failover_cooldown",
     "failover",
     "hass_primary",
     "hass_failover",
+    "hass_context_overflow",
 )
 
 
@@ -95,14 +106,25 @@ def is_transient_status(status_code: int) -> bool:
     return status_code in _TRANSIENT_STATUS_CODES
 
 
-def is_failover_eligible_error(status_code: int, error_text: str | None = None) -> bool:
-    """Return True when an upstream error justifies LAN failover + cooldown.
+def is_context_length_exceeded_error(status_code: int, error_text: str | None = None) -> bool:
+    """Return True for HTTP 400 errors caused by exceeding a host's context window."""
+    if status_code == 400 and error_text:
+        lower = error_text.lower()
+        return any(marker in lower for marker in _CONTEXT_EXCEEDED_400_MARKERS)
+    return False
 
-    Covers standard transient HTTP status codes (408/429/5xx) plus HTTP 400
-    responses indicating a llama.cpp router-mode model swap (e.g. 'is not running'
-    during x570 RomM dual <-> gpu0 preset reloads).
+
+def is_failover_eligible_error(status_code: int, error_text: str | None = None) -> bool:
+    """Return True when an upstream error justifies LAN failover.
+
+    Covers standard transient HTTP status codes (408/429/5xx), HTTP 400
+    context-length-exceeded responses (failover to larger-context peer without
+    tripping cooldown), and HTTP 400 responses indicating a llama.cpp
+    router-mode model swap (e.g. 'is not running' during x570 RomM reloads).
     """
     if is_transient_status(status_code):
+        return True
+    if is_context_length_exceeded_error(status_code, error_text):
         return True
     if status_code == 400 and error_text:
         lower = error_text.lower()
@@ -283,6 +305,21 @@ class StickyQfnRouter:
         val = (os.getenv("LOCAL_LLM_HASS_PRIMARY") or os.getenv("LOCAL_QWEN_HASS_PRIMARY") or "x570").strip().lower()
         return val if val in HOSTS else "x570"
 
+    def x570_max_input_tokens(self) -> int:
+        """Return configured x570 context window limit (X570_LLM_MAX_INPUT_TOKENS, default 1M)."""
+        return _env_pos_int("X570_LLM_MAX_INPUT_TOKENS", DEFAULT_X570_CONTEXT_LIMIT)
+
+    def exceeds_x570_context(
+        self,
+        estimated_input_tokens: int | None,
+        *,
+        safety_margin: int = DEFAULT_CONTEXT_SAFETY_MARGIN,
+    ) -> bool:
+        """Return True when estimated_input_tokens + safety_margin exceeds x570's context window."""
+        return (
+            estimated_input_tokens is not None and estimated_input_tokens + safety_margin > self.x570_max_input_tokens()
+        )
+
     def is_cooled_down(self, host: str) -> bool:
         """Return True while host is inside its transient-failure cooldown window."""
         return time.monotonic() < self._cooldown_until[host]
@@ -392,8 +429,16 @@ class StickyQfnRouter:
                 logger.warning("Sticky QFN Redis set_pin failed (pool=%s): %s", pool, type(exc).__name__)
 
     def _plan_chat_decision(
-        self, pinned: str | None, *, primary_host: str = "x570"
+        self,
+        pinned: str | None,
+        *,
+        primary_host: str = "x570",
+        estimated_input_tokens: int | None = None,
     ) -> tuple[RouteDecision, str | None, str]:
+        if self.exceeds_x570_context(estimated_input_tokens):
+            decision = RouteDecision("gx10", "x570", CHAT_TARGETS["gx10"], CHAT_TARGETS["x570"], "context_overflow")
+            return decision, "gx10", "context_overflow"
+
         if pinned is not None:
             fb = _peer(pinned)
             if not self.is_cooled_down(pinned) and self.effective_max_slots(pinned) > 0:
@@ -437,9 +482,14 @@ class StickyQfnRouter:
         acquire_slot: bool,
         primary_host: str = "x570",
         pool: str = "chat",
+        estimated_input_tokens: int | None = None,
     ) -> tuple[RouteDecision, Callable[[], None] | None]:
         pinned = await self.get_pin(redis, pool, session_id)
-        decision, pin_target, metric_key = self._plan_chat_decision(pinned, primary_host=primary_host)
+        decision, pin_target, metric_key = self._plan_chat_decision(
+            pinned,
+            primary_host=primary_host,
+            estimated_input_tokens=estimated_input_tokens,
+        )
         release = self.acquire(decision.primary_host) if acquire_slot else None
         self.metrics[metric_key] += 1
         if pin_target is not None:
@@ -458,6 +508,7 @@ class StickyQfnRouter:
         *,
         primary_host: str = "x570",
         pool: str = "chat",
+        estimated_input_tokens: int | None = None,
     ) -> tuple[RouteDecision, Callable[[], None]]:
         """Atomically plan, acquire the primary slot, and persist the pin for a chat request."""
         decision, release = await self._resolve_chat_route(
@@ -466,6 +517,7 @@ class StickyQfnRouter:
             acquire_slot=True,
             primary_host=primary_host,
             pool=pool,
+            estimated_input_tokens=estimated_input_tokens,
         )
         assert release is not None
         return decision, release
@@ -477,6 +529,7 @@ class StickyQfnRouter:
         *,
         primary_host: str = "x570",
         pool: str = "chat",
+        estimated_input_tokens: int | None = None,
     ) -> RouteDecision:
         """Select primary and fallback chat targets honoring sticky pins, slots, and cooldowns."""
         decision, _ = await self._resolve_chat_route(
@@ -485,6 +538,7 @@ class StickyQfnRouter:
             acquire_slot=False,
             primary_host=primary_host,
             pool=pool,
+            estimated_input_tokens=estimated_input_tokens,
         )
         return decision
 
@@ -493,8 +547,11 @@ class StickyQfnRouter:
         await self.set_pin(redis, pool, session_id, host)
         self.metrics["failover"] += 1
 
-    def select_hass_route(self) -> RouteDecision:
-        """Select primary and fallback HASS targets honoring cooldowns and live engine slots."""
+    def select_hass_route(self, *, estimated_input_tokens: int | None = None) -> RouteDecision:
+        """Select primary and fallback HASS targets honoring context limits, cooldowns, and live engine slots."""
+        if self.exceeds_x570_context(estimated_input_tokens):
+            self.metrics["hass_context_overflow"] += 1
+            return RouteDecision("gx10", "x570", HASS_TARGETS["gx10"], HASS_TARGETS["x570"], "hass_context_overflow")
         primary = self.hass_primary()
         fallback = _peer(primary)
         primary_unavail = self.is_cooled_down(primary) or self.effective_max_slots(primary) == 0

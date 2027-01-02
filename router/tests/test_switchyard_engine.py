@@ -1640,3 +1640,35 @@ async def test_plan_execute_one_shot_step_down_and_option_7a_lan_and_4tier(monke
         decision_fn=lambda _r: _prob_dec(0.85),
     )
     assert d_high.selected_model == "openrouter-auto"
+
+
+@pytest.mark.asyncio
+async def test_route_lan_auto_is_public_and_unconditionally_lan_only():
+    """route/lan-auto is a public SWITCHYARD_ROUTES member and always enforces lan_only=True with zero cloud egress."""
+    from router.switchyard_engine import LAN_AUTO_ROUTE, route_max_tier_rank
+
+    assert LAN_AUTO_ROUTE in SWITCHYARD_ROUTES
+    assert route_max_tier_rank(LAN_AUTO_ROUTE) == 0
+
+    engine = SwitchyardEngine(litellm_url="http://127.0.0.1:4010", router_url="http://127.0.0.1:5010")
+    cloud_called = False
+
+    async def fail_cloud(_req):
+        nonlocal cloud_called
+        cloud_called = True
+        return {}
+
+    dec = await engine.decide(
+        LAN_AUTO_ROUTE,
+        {"messages": [{"role": "user", "content": "hello strictly local"}]},
+        headers={},
+        session_id="lan-auto-pub-1",
+        decision_fn=fail_cloud,
+    )
+    assert not cloud_called
+    assert dec.route == LAN_AUTO_ROUTE
+    assert dec.lan_only is True
+    assert dec.selected_model in ("local-llm-x570", "local-llm-gx10")
+    headers = dec.response_headers()
+    assert headers["X-Switchyard-Route"] == LAN_AUTO_ROUTE
+    assert headers["X-Switchyard-Lan-Only"] == "true"
